@@ -295,7 +295,7 @@ def collect_session(run, *, runs_root=None, native_reader=None, since=None, unti
                     connection.execute('PRAGMA query_only=ON')
                     connection.execute('BEGIN')
                     copied_actions = source_rows.copied_actions(directory, warnings)
-                    for row in connection.execute("SELECT * FROM actions WHERE kind='message' ORDER BY id"):
+                    for row in connection.execute("SELECT * FROM actions WHERE kind IN ('message','note') ORDER BY id"):
                         if source_rows.action_key(dict(row)) in copied_actions:
                             continue
                         delivery = {'queued': '等待发送', 'waiting': '等待提交', 'submitted': '已提交', 'error': '发送失败'}.get(row['status'], '')

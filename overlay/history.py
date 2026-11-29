@@ -30,7 +30,7 @@ def user_messages(directory):
         return []
     try:
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.2)) as db:
-            return db.execute("SELECT id,text,status,wall FROM actions WHERE kind='message' ORDER BY id DESC LIMIT 60").fetchall()
+            return db.execute("SELECT id,text,status,wall FROM actions WHERE kind IN ('message','note') ORDER BY id DESC LIMIT 60").fetchall()
     except sqlite3.Error:
         return []
 

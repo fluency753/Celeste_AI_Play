@@ -29,7 +29,7 @@ class RunControl:
             db.close()
 
     def enqueue(self, kind, text=""):
-        if kind not in {"message", "pause", "resume", "fast", "effort", "detach", "goal", "goal_clear", "stop", "cutscene_mode",
+        if kind not in {"message", "note", "pause", "resume", "fast", "effort", "detach", "goal", "goal_clear", "stop", "cutscene_mode",
                         "interrupt", "park", "chapters", "sim_update", "act_limit", "chapter_reset", "action_permissions", "bridge_reload",
                         "detour", "playback"}:
             raise ValueError("未知控制指令")
@@ -75,7 +75,7 @@ class RunControl:
             raise ValueError("Fast 模式须为 on 或 off")
         if kind == 'effort' and not valid_effort(text):
             raise ValueError('推理强度须为自动或有效档位')
-        if kind == "message" and not 1 <= len(text) <= 4000:
+        if kind in {"message", "note"} and not 1 <= len(text) <= 4000:
             raise ValueError("提示须为 1–4000 个字符")
         with self._db() as db:
             cursor = db.execute("INSERT INTO actions VALUES(NULL,?,?,?,?,?)", (kind, text, "queued", "等待主控接收", time.time()))
@@ -162,7 +162,8 @@ class RunControl:
             row = db.execute("SELECT data FROM state WHERE id=1").fetchone()
             state = json.loads(row[0]) if row else {}
             actions = [dict(row) for row in db.execute("SELECT * FROM actions ORDER BY id DESC LIMIT 60")]
-            messages = [{**row, "id": "user:" + str(row["id"]), "role": "user"} for row in actions if row["kind"] == "message"]
+            # note：不打断当前操作的留言，随智能体下一次工具调用（或下一轮消息）送达，历史里与普通消息一样显示
+            messages = [{**row, "id": "user:" + str(row["id"]), "role": "user"} for row in actions if row["kind"] in ("message", "note")]
             messages += [{**dict(row), "role": "assistant", "status": "submitted"} for row in
                          db.execute("SELECT * FROM replies ORDER BY wall DESC LIMIT 60")]
             messages.sort(key=lambda message: message["wall"])

@@ -15,6 +15,10 @@ GUIDE_REREAD = ('（系统·指南提醒）上下文刚完成压缩，之前读�
                 '遵守当前暂停或仅聊天状态，不因此自行恢复游戏。')
 
 
+# 不打断当前操作的用户留言（控制指令 note）：随智能体下一次工具调用的结果送达；这一轮没有再调用工具时，随下一轮消息送达。
+USER_MESSAGE = '（用户留言·不打断当前操作）\n'
+
+
 class NoteReminders:
     def __init__(self, workspace, threshold, user_note=None):
         self.path = Path(workspace) / 'notes.md' if workspace is not None else None
@@ -25,6 +29,7 @@ class NoteReminders:
         self.cycle = 0
         self.seen = set()
         self.pending = {}
+        self.delivered = []        # 已随工具结果送达的用户留言编号，由控制循环回写状态
         self.warned = False
         self.percent = None
         self.updated = False
@@ -137,6 +142,26 @@ class NoteReminders:
             for (kind, cycle), value in offered:
                 if self.pending.get(kind) == (cycle, value):
                     self.pending.pop(kind, None)
+                    if kind.startswith('user:'):
+                        self.delivered.append(kind.removeprefix('user:'))
+
+    def user_message(self, ident, text):
+        """排一条不打断的用户留言；同一编号只排一次。"""
+        with self.lock:
+            self.pending['user:' + str(ident)] = (self.cycle, USER_MESSAGE + str(text).strip())
+
+    def take_delivered(self):
+        with self.lock:
+            done, self.delivered = self.delivered, []
+            return done
+
+    def withdraw_user_messages(self):
+        """取出还没送达的用户留言（下一轮消息开头时带上），返回 [(编号, 正文)]。"""
+        with self.lock:
+            taken = [(kind.removeprefix('user:'), text) for kind, (_, text) in self.pending.items() if kind.startswith('user:')]
+            for ident, _ in taken:
+                self.pending.pop('user:' + ident, None)
+            return taken
 
     def take(self):
         offered = self.peek()

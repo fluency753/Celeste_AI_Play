@@ -395,7 +395,7 @@ class Analysis:
                     entry = dict(entry)
                     if self.source_rows.action_key(entry) in copied_actions:
                         continue
-                    if entry.get('kind') == 'message':
+                    if entry.get('kind') in ('message', 'note'):
                         continue
                     self.event(self.context(directory), 'control.requested', entry.get('wall'), str(db) + '#actions', entry.get('id'),
                                {key: entry.get(key) for key in ('id', 'kind', 'text', 'status', 'detail')}

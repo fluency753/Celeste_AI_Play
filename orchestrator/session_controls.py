@@ -17,6 +17,21 @@ from .token_drift import TOKEN_CHANGES, token_observe_notice
 from .run_log import log_exception
 
 
+def held_notes(owner):
+    """这一轮结束前没再调用工具、还没送达的不打断留言（控制指令 note）：随下一轮消息送达，不再等工具调用。"""
+    notes = getattr(owner, 'note_reminders', None)
+    held = notes.withdraw_user_messages() if notes is not None else []
+    for ident, _ in held:
+        mark_note(owner, ident, '已随下一轮消息送达')
+    return '\n\n'.join(text for _, text in held)
+
+
+def mark_note(owner, ident, detail):
+    control = getattr(owner, 'control', None)
+    if control is not None:
+        control.mark(int(ident) if str(ident).isdigit() else ident, 'submitted', detail)
+
+
 @dataclass(frozen=True)
 class RuntimeCapabilities:
     fast: bool = False
@@ -447,7 +462,12 @@ class SessionControls:
             parts = [supplied, notice]
         else:
             parts = [supplied or fallback]
-        return '\n\n'.join(part for part in [context, *parts, token_observe_notice(self.session)] if part)
+        return '\n\n'.join(part for part in [context, *parts, held_notes(self), token_observe_notice(self.session)] if part)
+
+    def _mark_delivered_notes(self):
+        notes = getattr(self, 'note_reminders', None)
+        for ident in (notes.take_delivered() if notes is not None else ()):
+            mark_note(self, ident, '已随工具结果送达（未打断当前操作）')
 
     async def _stopped_reason(self):
         if self.interrupted_for_resume:
@@ -511,7 +531,7 @@ class SessionControls:
             self.metrics.refresh_wall_budget()
             self.control.heartbeat(paused=self.paused and not self.pausing,
                 phase="pausing" if self.pausing else "chatting" if self.turn_active else "idle",
-                session_id=self.session_id, chat_only=self.chat_only,
+                session_id=self.session_id, chat_only=self.chat_only, note_control=True,
                 **self._fast_status(),
                 **self._effort_status(), **self._goal_status(), **self._cutscene_status(), **self._chapter_status(), **self._sim_status(), **self._act_limit_status(), **self._chapter_reset_status(), **self._detour_status(), **self._bridge_reload_status(), **self._playback_status())
             await asyncio.sleep(.5)
@@ -629,6 +649,10 @@ class SessionControls:
                         elif row["kind"] == "message":
                             self.pending_messages.append(row)
                             self.control.mark(row["id"], "waiting", "等待提交给当前会话")
+                        elif row["kind"] == "note":
+                            # 不打断：不中断当前这一轮、不打断前台命令，随下一次工具调用的结果送达
+                            self.note_reminders.user_message(row["id"], row["text"])
+                            self.control.mark(row["id"], "waiting", "等待随智能体下一次工具调用送达（不打断当前操作）")
                         elif row["kind"] == "park":
                             if not self._can_park():
                                 raise ValueError("请先暂停试玩、等当前轮次结束，并确认使用了独立存档槽")
@@ -752,6 +776,7 @@ class SessionControls:
                     finally:
                         if row["kind"] == "pause":
                             self.pausing = False
+                self._mark_delivered_notes()
                 if self.turn_active and self.turn_id and not self.turn_done.is_set():
                     await self._yield_for_fast_change()
                     for row in list(self.pending_messages):
@@ -774,7 +799,7 @@ class SessionControls:
                             self.control.mark(row["id"], "waiting", "等待下一轮提交")
                             await self._interrupt_user()
                 self.control.heartbeat(paused=self.paused, phase="chatting" if self.turn_active else "idle",
-                    session_id=self.session_id, chat_only=self.chat_only,
+                    session_id=self.session_id, chat_only=self.chat_only, note_control=True,
                     **self._fast_status(),
                     **self._effort_status(), **self._goal_status(), **self._cutscene_status(), **self._chapter_status(), **self._sim_status(), **self._act_limit_status(), **self._chapter_reset_status(), **self._detour_status(), **self._bridge_reload_status(), **self._playback_status())
                 await asyncio.sleep(.1)
