@@ -40,7 +40,7 @@ def speedrun_tool_hotkey_notice(hello):
     if state is None:
         return ('[run] 桥接早于 1.22.1：装了 Speedrun Tool 时，接管期间它的快捷键仍会被手柄（包括虚拟手柄）'
                 '或游戏窗口在前台时的键盘触发，读档、传送房间、刷出望远镜等会改动受控的关卡。请更新桥接 Mod。')
-    return ('[run] 装了 Speedrun Tool，但桥接没能在接管期间停用它的快捷键（Speedrun Tool 版本不认得）：手柄或键盘'
+    return ('[run] 装了 Speedrun Tool，但桥接没能在接管期间停用它的快捷键（桥接不认得这个 Speedrun Tool 版本；3.29.7 起需要桥接 1.22.2）：手柄或键盘'
             '仍可能触发读档、传送房间、刷出望远镜等，改动受控的关卡。运行期间请别碰手柄与游戏窗口，或在 Speedrun Tool 设置里关掉快捷键。')
 
 
