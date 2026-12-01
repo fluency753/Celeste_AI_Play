@@ -98,12 +98,12 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1 -Check     # 只检查各�
 
 | 组成 | 位置 | 作用 |
 | --- | --- | --- |
-| 桥接 Mod CelesteAIBridge（1.22.1） | `game-bridge/`，运行在游戏进程内（Everest Mod） | 逐帧暂停与放行、注入按键、提取状态与碰撞箱、截图、画游戏内 HUD 与规划回放、录像专用的游戏声音、新建存档 |
+| 桥接 Mod CelesteAIBridge（1.23.0） | `game-bridge/`，运行在游戏进程内（Everest Mod） | 逐帧暂停与放行、注入按键、提取状态与碰撞箱、截图、画游戏内 HUD 与规划回放、录像专用的游戏声音、新建存档 |
 | 常驻核心 CelesteAIRuntime（1.1.3） | `game-runtime/`，Everest Mod | 持有冻结、连接（带连接口令）、录制时钟与录音资源；桥接逻辑可以在不重启游戏的情况下受控重载（见 [docs/BRIDGE_RELOAD.md](docs/BRIDGE_RELOAD.md)） |
 | 主控 | `orchestrator/`，本机 Python | 唯一同时连接游戏、智能体、HUD 与 OBS 的组件：游戏工具服务、决策循环、执行与自动重试、规划回放、录制、换章、额度与断网等待、中断续跑 |
 | 智能体容器 | `agent-container/`，Docker 镜像 `celeste-agent:0.1` | 容器里的执行器只能连所用模型平台与主控端口；智能体自写的程序在零网络沙箱里运行，看不到令牌与密钥 |
 | 知识库 | `kb/`，只读挂进容器 | 物理常量、机制规则、技巧与数据格式；只讲游戏规则，不讲关卡怎么过 |
-| HUD 与控制台 | `overlay/` | 游戏内 HUD 的绘制、网页 HUD、桌面控制台（`CelesteAIConsole.exe`，1.49.1） |
+| HUD 与控制台 | `overlay/` | 游戏内 HUD 的绘制、网页 HUD、桌面控制台（`CelesteAIConsole.exe`，1.50.0） |
 | OBS 锁步插件 | `obs-plugin/` | 只把游玩帧（和规划回放帧）交给 ffmpeg 编码 |
 | 部署与诊断 | `setup.ps1`、`tools/` | 部署向导、桥接与插件构建、OBS 配置、状态查看、测试客户端 |
 
@@ -184,6 +184,7 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1 -Check     # 只检查各�
 | [docs/DEPLOY.md](docs/DEPLOY.md) | 部署说明：环境要求、一键部署、手动部署、全部命令与开关、配置文件、端口与隔离、接入其他平台、更新与卸载 |
 | [docs/USAGE.md](docs/USAGE.md) | 使用说明（详细）：每个功能的原理与参数、HUD、录制、模拟器、续跑、控制台、可调参数、提示词、配置与预置配置 |
 | [docs/DESIGN.md](docs/DESIGN.md) | 设计文档：整体框架、实现原理、提速方案 |
+| [docs/MOD_CAMPAIGN_GOALS.md](docs/MOD_CAMPAIGN_GOALS.md) | Mod campaign 地图目录、目标和放行设计 |
 | [docs/LIVE_ADAPTATION.md](docs/LIVE_ADAPTATION.md) | Codex 执行器（GPT）、直播、可交互网页 HUD、独立游戏声音、存档选择与剧情控制 |
 | [docs/CODEX_CONTAINER.md](docs/CODEX_CONTAINER.md) | Codex 执行器在容器里的运行方式与账号登录 |
 | [docs/BRIDGE_RELOAD.md](docs/BRIDGE_RELOAD.md) | 桥接受控重载：不重启游戏更新桥接逻辑 |

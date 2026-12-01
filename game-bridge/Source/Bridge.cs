@@ -21,7 +21,7 @@ namespace CelesteAI.Bridge;
 /// 任务完成后回报并恢复对应场景的空闲策略。加载场景自动走完。
 /// </summary>
 internal static class Bridge {
-    public const string Version = "1.22.1";
+    public const string Version = "1.23.0";
     private sealed record ChapterCapture(object? Capture);
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Session, ChapterCapture> chapterCaptures = new();
     private static object captureEpoch = new();
@@ -794,6 +794,7 @@ internal static class Bridge {
                     w.WriteNumber("record_audio_tracks", RecordingAudio.TrackCount);
                     w.WriteBoolean("create_save", true);
                     w.WriteBoolean("checkpoints", true);
+                    w.WriteNumber("campaign_catalog", CampaignCatalog.Format);
                     w.WriteBoolean("load_room_modes", true);
                     w.WriteBoolean("speedrun_practice_room", true);
                     w.WriteBoolean("speedrun_goto_room", true);
@@ -1003,6 +1004,13 @@ internal static class Bridge {
                 IpcServer.Send(Reply.Ok(req.Id, WriteAreas));
                 break;
 
+            case "campaign_catalog":
+                if (AreaData.Areas is not { Count: > 0 })
+                    IpcServer.Send(Reply.Error(req.Id, "campaign catalog is not ready; wait for the game's content loader"));
+                else
+                    IpcServer.Send(Reply.Ok(req.Id, CampaignCatalog.Write));
+                break;
+
             case "enter_checkpoint":
                 // 按段通关：进入某个官方章节（A 面）的某个检查点，与在选章面板里选它相同；没到过的检查点也能进
                 EnterCheckpoint(req.Id, a);
@@ -1031,7 +1039,7 @@ internal static class Bridge {
     private static bool IsOfficial(AreaData? area) => area != null && (area.ToKey().SID ?? "").StartsWith("Celeste/")
         && area.Mode is { Length: > 0 } && area.Mode[0] != null;
 
-    private static string CleanName(string? key, Language? language = null) =>
+    internal static string CleanName(string? key, Language? language = null) =>
         string.IsNullOrEmpty(key) ? "" : Dialog.Has(key, language) ? Dialog.Clean(key, language) : key;
 
     private static void WriteAreas(Utf8JsonWriter w) {
@@ -1055,23 +1063,27 @@ internal static class Bridge {
             else if (area.Interlude) w.WriteNull("chapter_number");
             Names(area.Name);
             w.WriteStartArray("checkpoints");
-            w.WriteStartObject();                       // 0：章节开头
-            w.WriteNumber("index", 0);
-            w.WriteString("level", mode.MapData?.StartLevel()?.Name ?? "");
-            Names("overworld_start");
-            w.WriteEndObject();
-            CheckpointData[] checkpoints = mode.Checkpoints ?? Array.Empty<CheckpointData>();
-            for (int i = 0; i < checkpoints.Length; i++) {
-                w.WriteStartObject();
-                w.WriteNumber("index", i + 1);
-                w.WriteString("level", checkpoints[i].Level);
-                Names(checkpoints[i].Name);
-                w.WriteEndObject();
-            }
+            WriteCheckpoints(w, mode, Names);
             w.WriteEndArray();
             w.WriteEndObject();
         }
         w.WriteEndArray();
+    }
+
+    internal static void WriteCheckpoints(Utf8JsonWriter w, ModeProperties mode, Action<string?> names) {
+        w.WriteStartObject();
+        w.WriteNumber("index", 0);
+        w.WriteString("level", mode.MapData?.StartLevel()?.Name ?? "");
+        names("overworld_start");
+        w.WriteEndObject();
+        CheckpointData[] checkpoints = mode.Checkpoints ?? Array.Empty<CheckpointData>();
+        for (int i = 0; i < checkpoints.Length; i++) {
+            w.WriteStartObject();
+            w.WriteNumber("index", i + 1);
+            w.WriteString("level", checkpoints[i].Level);
+            names(checkpoints[i].Name);
+            w.WriteEndObject();
+        }
     }
 
     private static void EnterCheckpoint(long id, JsonElement a) {

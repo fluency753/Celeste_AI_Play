@@ -25,7 +25,7 @@ from pathlib import Path
 
 DEFAULT_PORT = 47774
 # 只读、重发无副作用的指令：连接在等回复时断开（例如被别的客户端挤掉），重连后可以安全地重发
-READ_ONLY = frozenset({"hello", "observe", "areas"})
+READ_ONLY = frozenset({"hello", "observe", "areas", "campaign_catalog"})
 # 常驻核心 1.1.0 起：监听后把随机口令写进用户主目录下的 .celeste-ai-play（1.1.2 之前在本机应用数据目录），
 # 连接的第一行要先报口令（见 IpcServer.cs）。
 # 测试用这个环境变量把口令目录换到别处，不碰本机真实的口令文件。
