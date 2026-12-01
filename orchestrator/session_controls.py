@@ -394,10 +394,10 @@ class SessionControls:
             raise ValueError(note)
         return await self._validate_effort(value)
 
-    def _public_message(self, ident, text):
+    def _public_message(self, ident, text, *, wall=None):
         from .telemetry import publish
         if text.strip():
-            publish(self.run_dir, 'public:' + str(ident), text)
+            publish(self.run_dir, 'public:' + str(ident), text, wall=wall)
             if self.control:
                 self.control.reply(str(ident), text)
 

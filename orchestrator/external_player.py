@@ -6,6 +6,7 @@ import time
 
 from .run_log import log_exception
 from .session_controls import SessionControls
+from .prompting import continue_play_prompt
 
 
 class ExternalPlayer(SessionControls):
@@ -21,6 +22,8 @@ class ExternalPlayer(SessionControls):
         self.ready = False
         self.budget_reached = False
         self.desktop = self.wake_task = None
+        self.desktop_turn = None
+        self.public_ids = set()
         if getattr(cfg, 'external_player_wake', False):
             from .desktop_wake import DesktopWake
             self.desktop = DesktopWake(cfg.external_player, cfg.workspace_dir, run_dir)
@@ -42,61 +45,139 @@ class ExternalPlayer(SessionControls):
             return '主控正在接回游戏与录像，请等工具服务就绪后重试。'
         if self._deadline_reached():
             return '现实时间预算已用完，本次游戏工具未执行。'
+        if self.desktop is not None and self.pause_at is not None and (self.wake_task is not None or not self.paused):
+            return '主控正在等待已绑定的桌面会话开始，本次游戏工具未执行。'
         return super()._tool_guard(name, arguments)
 
     async def _interrupt_user(self):
         # The desktop owns its turn. SessionControls still closes the game gate and waits for its tool lock.
-        if self.wake_task is not None:
+        self._cancel_wake(self.wake_task)
+
+    def _cancel_wake(self, task):
+        if task is not None and task is self.wake_task and not self.wake_cancelled:
             self.wake_cancelled = True
-            self.wake_task.cancel()
+            task.cancel()
+
+    def _agent_pause(self, *args, **kwargs):
+        paused = super()._agent_pause(*args, **kwargs)
+        if paused and (task := self.wake_task) is not None:
+            task.get_loop().call_soon_threadsafe(self._cancel_wake, task)
+        return paused
 
     async def _resume_control(self, row):
+        if self.wake_task is not None:
+            raise ValueError('正在等待原桌面会话启动，请勿重复继续')
         if self.desktop is None or not self.paused:
             await super()._resume_control(row)
             return
-        if self.wake_task is not None:
-            raise ValueError('正在等待原桌面会话启动，请勿重复继续')
         self.control.mark(row['id'], 'waiting', '等待原桌面会话启动，预算保持暂停')
-        self.wake_action = row['id']
+        self._wake(row['id'])
+
+    def _wake(self, action=None):
+        self.wake_action = action
         self.wake_cancelled = False
         self.wake_observed = False
-        self.wake_task = asyncio.create_task(self.desktop.start())
+        self.desktop.confirmed_turn = None
+        def permitted():
+            return (not self.wake_cancelled and self._play_can_continue()
+                    and (action is not None or not self.paused))
+
+        text = '继续' if action is not None else continue_play_prompt(self.cfg)
+        self.wake_task = asyncio.create_task(self.desktop.start(text, attach=action is not None, permitted=permitted))
+
+    def _play_can_continue(self):
+        return not (self.stop_requested or self.pausing or self.session.done or self.goal_finishing
+                    or self.session.goals.stop_motion.is_set() or self._deadline_reached()
+                    or self.session.game_exit_notice())
+
+    def _wake_failed(self, reason):
+        if self.wake_observed:
+            return
+        if self.wake_action is not None:
+            self.control.mark(self.wake_action, 'error', reason)
+            self.wake_action = None
+        elif not self.paused and self._play_can_continue():
+            self._agent_pause(reason, kind='error', category='external_dependency')
 
     async def _sync_desktop(self):
-        if self.wake_task is None and self.paused:
+        if self.wake_task is None and self.desktop_turn is None:
             return
-        try:
-            active = await self.desktop.active_turn()
-        except (RuntimeError, OSError) as exc:
-            active = False
-            log_exception('[run] 无法读取桌面轮次状态', exc, stack=False)
-        if (active and self.wake_task is not None and not self.wake_observed and not self.wake_cancelled
-                and not self.stop_requested and not self.pausing):
-            self._resume_play()
+        if (self.wake_task is not None and not self.wake_observed and not self.wake_cancelled
+                and (confirmed := self.desktop.confirmed_turn) and self._play_can_continue()
+                and (self.wake_action is not None or not self.paused)):
+            if self.desktop_turn != confirmed:
+                self.public_ids.clear()
+            self.desktop_turn = confirmed
             self.wake_observed = True
-            self.control.mark(self.wake_action, 'submitted', '已确认原桌面会话开始，恢复计时')
+        try:
+            active, terminal, messages = (await self.desktop.status(self.desktop_turn) if self.desktop_turn is not None
+                                          else (None, None, []))
+        except (RuntimeError, OSError) as exc:
+            log_exception('[run] 无法读取桌面轮次状态', exc, stack=False)
+            if self.wake_task is not None and self.wake_action is not None:
+                self.control.mark(self.wake_action, 'error', str(exc))
+                self.wake_action = None
+            if self.wake_task is not None:
+                await self._interrupt_user()
+            if not self.paused:
+                self._agent_pause('无法核对桌面会话轮次，试玩已暂停。', kind='error',
+                                  category='external_dependency', error=exc)
+            self.desktop_turn = None
+            return
+        if (self.wake_task is not None and self.wake_observed and self.pause_at is not None
+                and active == self.desktop_turn and self._play_can_continue() and not self.wake_cancelled
+                and (not self.paused or self.wake_action is not None)):
+            self._resume_play()
+            if self.wake_action is not None:
+                self.control.mark(self.wake_action, 'submitted', '已确认原桌面会话开始，恢复计时')
+                self.wake_action = None
+        for ident, text, wall in messages:
+            if ident not in self.public_ids:
+                self._public_message(ident, text, wall=wall)
+                self.public_ids.add(ident)
         if self.wake_task is not None and self.wake_task.done():
+            if (not self.wake_observed and not self.wake_cancelled and self.desktop.confirmed_turn
+                    and self._play_can_continue() and (self.wake_action is not None or not self.paused)):
+                return  # Confirmation arrived during the log read. Process that turn on the next poll.
             task, self.wake_task = self.wake_task, None
             try:
                 task.result()
                 if not self.wake_observed:
-                    raise ValueError('桌面会话当前没有运行的轮次，预算保持暂停')
+                    self._wake_failed('桌面会话启动未确认，预算保持暂停')
             except asyncio.CancelledError:
-                if not self.wake_observed:
-                    self.control.mark(self.wake_action, 'error', '已取消唤起，预算保持暂停')
+                self._wake_failed('已取消唤起，预算保持暂停')
             except TimeoutError:
-                if not self.wake_observed:
-                    self.control.mark(self.wake_action, 'error', '未在时限内确认桌面会话开始，预算保持暂停')
+                self._wake_failed('未在时限内确认桌面会话开始，预算保持暂停')
             except Exception as exc:
                 if self.wake_observed:
                     log_exception('[run] 桌面唤起后清理队列失败', exc)
                 else:
-                    self.control.mark(self.wake_action, 'error', str(exc))
-        if not self.paused and not active:
-            self.paused = True
+                    self._wake_failed(str(exc))
+        if self.desktop_turn is None or active == self.desktop_turn or not self._play_can_continue():
+            return
+        if self.pause_at is None:
             self.pause_at = time.monotonic()
-            self.metrics.pause()
-            self.metrics.update(status='paused')
+            self.metrics.pause(status='thinking')
+        if self.wake_task is not None:
+            return
+        completed = terminal == 'task_complete' and active is False
+        if self.paused:
+            if not self.wake_observed or self.wake_cancelled or self.wake_action is None:
+                return
+            if not completed:
+                self.control.mark(self.wake_action, 'error', '桌面试玩轮次在恢复前中断，试玩保持暂停')
+                self.wake_action = self.desktop_turn = None
+                return
+            self.control.mark(self.wake_action, 'submitted', '已确认原桌面会话运行并结束本轮')
+            self.wake_action = None
+            self._resume_play()
+            self.pause_at = time.monotonic()
+            self.metrics.pause(status='thinking')
+        self.desktop_turn = None
+        if completed:
+            self._wake()
+        else:
+            self._agent_pause('桌面试玩轮次中断或被替换，试玩已暂停。', kind='error', category='external_dependency')
 
     def _can_park(self):
         return False
@@ -138,10 +219,10 @@ class ExternalPlayer(SessionControls):
                             return self.stop_reason
                         self.retain_for_resume = True
                         return '现实时间预算用完'
-                if self.desktop is not None:
-                    await self._sync_desktop()
                 if not self.paused and (gone := self.session.game_exit_notice()):
                     self._agent_pause(gone, kind='error', category='external_dependency')
+                if self.desktop is not None:
+                    await self._sync_desktop()
                 await asyncio.sleep(.1)
         except Exception:
             if not self.session.done:
@@ -154,7 +235,7 @@ class ExternalPlayer(SessionControls):
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             if self.wake_task is not None:
-                self.wake_task.cancel()
+                self._cancel_wake(self.wake_task)
                 await asyncio.gather(self.wake_task, return_exceptions=True)
             async with self.action_lock:
                 await asyncio.to_thread(self._wait_for_bridge_boundary)

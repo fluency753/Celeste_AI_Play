@@ -3,8 +3,8 @@ import json
 import time
 
 
-def publish(directory, ident, text, *, role='assistant', kind='解说'):
-    event = {'id': str(ident), 'text': text, 'role': role, 'kind': kind, 'wall': time.time()}
+def publish(directory, ident, text, *, role='assistant', kind='解说', wall=None):
+    event = {'id': str(ident), 'text': text, 'role': role, 'kind': kind, 'wall': time.time() if wall is None else wall}
     with (directory / 'public_events.jsonl').open('a', encoding='utf-8') as stream:
         stream.write(json.dumps(event, ensure_ascii=False) + '\n')
 

@@ -285,21 +285,28 @@ class ExternalPlayerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(capture.retained)
                 self.assertFalse(load_json(directory / 'summary.json')['game_released'])
 
-    async def test_desktop_wake_gates_budget_until_turn_starts_and_pauses_at_idle(self):
-        started = asyncio.Event()
+    async def test_desktop_wake_gates_budget_and_continues_normal_turn(self):
+        from overlay.history import read_history
+        started = [asyncio.Event(), asyncio.Event()]
+        cleanup = asyncio.Event()
         active = None
+        terminal = {}
 
         class Desktop:
             def __init__(self, *_args):
-                self.calls = 0
+                self.calls = []
 
-            async def start(self):
-                self.calls += 1
-                await started.wait()
-                return active
+            async def start(self, text='继续', *, attach=True, permitted=lambda: True):
+                index = len(self.calls)
+                self.calls.append((text, attach))
+                await started[index].wait()
+                self.confirmed_turn = active
+                if index == 0:
+                    await cleanup.wait()
+                return self.confirmed_turn
 
-            async def active_turn(self):
-                return active
+            async def status(self, turn):
+                return active, terminal.get(turn), [('one', '公开消息', 1.0)] if turn == 'current-turn' else []
 
         self.cfg.external_player_wake = True
         desktop = Desktop()
@@ -307,19 +314,43 @@ class ExternalPlayerTests(unittest.IsolatedAsyncioTestCase):
             async with self.controller() as (task, directory, _, _):
                 control = RunControl(directory)
                 control.enqueue('resume', '')
-                await self.wait_for(lambda: desktop.calls == 1)
+                await self.wait_for(lambda: len(desktop.calls) == 1)
                 control.enqueue('resume', '')
                 await self.wait_for(lambda: not control.pending())
-                self.assertEqual(desktop.calls, 1)
+                self.assertEqual(len(desktop.calls), 1)
                 self.assertTrue(control.snapshot()['paused'])
                 self.assertEqual(load_json(directory / 'metrics.json')['wall_budget_remaining_s'], self.cfg.budget_seconds)
                 active = 'current-turn'
-                started.set()
+                started[0].set()
                 await self.wait_for(lambda: not control.snapshot()['paused'])
                 async with mcp(self.cfg.mcp_port) as client:
                     response = await client.call_tool('observe', {'detail': 'time'})
                     self.assertIn('remaining_seconds', json.loads(response.content[0].text)['real'])
+                self.assertEqual([item['text'] for item in read_history(directory, {})], ['公开消息'])
+                terminal['current-turn'] = 'task_complete'
                 active = False
+                async with mcp(self.cfg.mcp_port) as client:
+                    async def game_gate_closed():
+                        response = await client.call_tool('observe', {'detail': 'time'})
+                        return '等待已绑定的桌面会话' in response.content[0].text
+                    async with asyncio.timeout(3):
+                        while not await game_gate_closed():
+                            await asyncio.sleep(.05)
+                self.assertEqual(len(desktop.calls), 1)
+                cleanup.set()
+                await self.wait_for(lambda: len(desktop.calls) == 2)
+                self.assertIn('主控系统消息｜自动续轮', desktop.calls[1][0])
+                self.assertFalse(desktop.calls[1][1])
+                self.assertFalse(control.snapshot()['paused'])
+                async with mcp(self.cfg.mcp_port) as client:
+                    response = await client.call_tool('observe', {'detail': 'time'})
+                    self.assertIn('等待已绑定的桌面会话', response.content[0].text)
+                control.enqueue('pause', '')
                 await self.wait_for(lambda: control.snapshot()['paused'])
+                active = 'unrelated-chat'
+                started[1].set()
+                await asyncio.sleep(.4)
+                self.assertTrue(control.snapshot()['paused'])
+                self.assertEqual(len(desktop.calls), 2)
                 control.enqueue('stop', '')
                 await asyncio.wait_for(task, 8)

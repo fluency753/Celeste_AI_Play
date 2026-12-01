@@ -180,6 +180,8 @@ def run_history(directory, metrics, limit):
 
 
 def history_identity(state):
+    if isinstance(external := state.get("external_player"), str) and external:
+        return ("external", external), state.get("agent")
     ident, provider = state.get("session_id"), state.get("provider")
     if (state.get("engine") in ("claude", "codex") and isinstance(ident, str) and ident
             and (provider is None or isinstance(provider, str))):
@@ -215,8 +217,21 @@ def read_history(directory, metrics, limit=12):
         if history_identity(state) != identity:
             break
         seen.add(previous)
-        earlier = run_history(previous, read_object(previous / "metrics.json"), limit - len(items))
-        items = [{**item, "id": f"{previous.name}:{item['id']}"} for item in earlier] + items
+        previous_metrics = read_object(previous / "metrics.json")
+        if state.get("external_player"):
+            earlier = run_history(previous, previous_metrics, limit)
+            known = {item['id'] for item in items}
+            for item in earlier:
+                ident = item['id']
+                if ident.startswith('public:'):
+                    if ident not in known:
+                        items.append(item)
+                else:
+                    items.append({**item, 'id': f"{previous.name}:{ident}"})
+            items = sorted(items, key=lambda item: (item['wall'], item['id']))[-limit:]
+        else:
+            earlier = run_history(previous, previous_metrics, limit - len(items))
+            items = [{**item, "id": f"{previous.name}:{item['id']}"} for item in earlier] + items
         if len(items) == limit:
             break
     return items

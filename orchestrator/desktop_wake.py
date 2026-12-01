@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict, deque
 import json
 import os
 from pathlib import Path
@@ -13,11 +14,24 @@ from .codex_rpc import CodexRPC
 WINDOWS = os.name == 'nt'
 
 
+async def _settle(operation):
+    """Keep an in-flight queue mutation alive until it has a result or times out."""
+    task = asyncio.create_task(operation)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+
+
 class TurnLog:
     def __init__(self, path):
         self.path = Path(path)
         self.offset = 0
         self.active = None
+        self.terminals = OrderedDict()
+        self.inputs = OrderedDict()
+        self.messages = deque(maxlen=240)
         self.pending = b''
         self.identity = None
         self.lock = threading.Lock()
@@ -25,6 +39,22 @@ class TurnLog:
     def read(self):
         with self.lock:
             return self._read()
+
+    def status(self, turn):
+        with self.lock:
+            active = self._read()
+            return active, self.terminals.get(turn), [row[1:] for row in self.messages if row[0] == turn]
+
+    def queued_turn(self, client_id):
+        with self.lock:
+            self._read()
+            return self.inputs.get(client_id)
+
+    @staticmethod
+    def _remember(entries, key, value):
+        entries[key] = value
+        if len(entries) > 32:
+            entries.popitem(last=False)
 
     def _read(self):
         with self.path.open('rb') as stream:
@@ -41,7 +71,8 @@ class TurnLog:
                 self.offset = stream.tell()
                 *records, self.pending = (self.pending + chunk).split(b'\n')
                 for raw in records:
-                    if not any(marker in raw for marker in (b'"task_started"', b'"task_complete"', b'"turn_aborted"')):
+                    if not any(marker in raw for marker in (b'"task_started"', b'"task_complete"', b'"turn_aborted"',
+                                                            b'"AgentMessage"', b'"UserMessage"', b'"error"')):
                         continue
                     try:
                         row = json.loads(raw)
@@ -50,10 +81,27 @@ class TurnLog:
                     if row.get('type') != 'event_msg':
                         continue
                     event = row['payload']
-                    if event['type'] == 'task_started':
-                        self.active = event['turn_id']
-                    elif event['type'] in {'task_complete', 'turn_aborted'} and (self.active == event.get('turn_id') or self.active is None):
+                    kind, turn = event.get('type'), event.get('turn_id')
+                    if kind == 'task_started':
+                        self.active = turn
+                    elif kind in {'task_complete', 'turn_aborted'} and self.active in (turn, None):
                         self.active = False
+                        if self.terminals.get(turn) != 'error':
+                            self._remember(self.terminals, turn, kind)
+                    elif kind == 'error' and self.active and turn in (None, self.active) and not event.get('will_retry'):
+                        self._remember(self.terminals, self.active, 'error')
+                        self.active = False
+                    elif kind == 'item_completed' and turn and (item := event.get('item')):
+                        if item.get('type') == 'UserMessage' and item.get('client_id'):
+                            self._remember(self.inputs, item['client_id'], turn)
+                        elif (item.get('type') == 'AgentMessage' and item.get('id')
+                              and item.get('phase') in {'commentary', 'final_answer'}):
+                            text = ''.join(part['text'] for part in item.get('content', [])
+                                           if part.get('type') == 'Text' and isinstance(part.get('text'), str))
+                            if text.strip():
+                                when = event.get('completed_at_ms')
+                                self.messages.append((turn, item['id'], text,
+                                                      when / 1000 if isinstance(when, (int, float)) else None))
         return self.active
 
 
@@ -62,14 +110,15 @@ class DesktopWake:
         self.thread, self.workspace = thread, workspace
         self.run_dir = run_dir
         self.turns = None
+        self.confirmed_turn = None
 
     async def request(self, method, **params):
         return await self.rpc.request(method, {'threadId': self.thread, **params}, timeout=8)
 
-    async def start(self):
+    async def start(self, text='继续', *, attach=True, permitted=lambda: True):
         if not WINDOWS:
             raise RuntimeError('当前桌面唤起入口需要 Windows Codex')
-        self.turns = None
+        self.confirmed_turn = None
         self.rpc = CodexRPC(self.run_dir / 'desktop-wake', require_login=False)
         queued_id = client_id = None
         try:
@@ -77,32 +126,48 @@ class DesktopWake:
             thread = (await self.request('thread/read', includeTurns=False))['thread']
             if thread['id'] != self.thread or Path(thread['cwd']).resolve() != self.workspace.resolve() or not thread.get('path'):
                 raise RuntimeError('桌面会话的 ID、工作区或日志不匹配，未发出继续指令')
-            self.turns = TurnLog(thread['path'])
+            if self.turns is None:
+                self.turns = TurnLog(thread['path'])
+            elif self.turns.path != Path(thread['path']):
+                raise RuntimeError('桌面会话日志路径已变化')
+            if not permitted():
+                raise asyncio.CancelledError
             if active := await asyncio.to_thread(self.turns.read):
+                if not attach:
+                    raise RuntimeError('原桌面会话已启动其他轮次，自动续轮已暂停')
+                self.confirmed_turn = active
                 return active
             if (await self.request('thread/queue/list', limit=1))['data']:
                 raise RuntimeError('原桌面会话已有排队输入，请在桌面处理后继续')
+            if not permitted():
+                raise asyncio.CancelledError
             client_id = str(uuid.uuid4())
-            result = await self.request('thread/queue/add', clientUserMessageId=client_id,
-                                        input=[{'type': 'text', 'text': '继续'}])
+            result = await _settle(self.request('thread/queue/add', clientUserMessageId=client_id,
+                                                input=[{'type': 'text', 'text': text}]))
             queued_id = result['queuedSubmission']['id']
             head = (await self.request('thread/queue/list', limit=1))['data']
             if head and head[0]['id'] != queued_id:
                 raise RuntimeError('桌面队列已变化，未唤起其他排队输入')
+            if not permitted():
+                raise asyncio.CancelledError
             await asyncio.to_thread(os.startfile, f'codex://threads/wake/{self.thread}')
             async with asyncio.timeout(25):
-                while not (active := await asyncio.to_thread(self.turns.read)):
+                while not (active := await asyncio.to_thread(self.turns.queued_turn, client_id)):
                     await asyncio.sleep(.2)
+            self.confirmed_turn = active
             return active
         finally:
-            try:
-                if client_id and not queued_id:
-                    rows = (await self.request('thread/queue/list'))['data']
-                    queued_id = next((row['id'] for row in rows if row.get('clientUserMessageId') == client_id), None)
-                if queued_id:
-                    await self.request('thread/queue/delete', queuedSubmissionId=queued_id)
-            finally:
-                await self.rpc.close()
+            await _settle(self._cleanup_queue(queued_id, client_id))
 
-    async def active_turn(self):
-        return await asyncio.to_thread(self.turns.read) if self.turns else None
+    async def _cleanup_queue(self, queued_id, client_id):
+        try:
+            if client_id and not queued_id:
+                rows = (await self.request('thread/queue/list'))['data']
+                queued_id = next((row['id'] for row in rows if row.get('clientUserMessageId') == client_id), None)
+            if queued_id:
+                await self.request('thread/queue/delete', queuedSubmissionId=queued_id)
+        finally:
+            await self.rpc.close()
+
+    async def status(self, turn):
+        return await asyncio.to_thread(self.turns.status, turn) if self.turns else (None, None, [])

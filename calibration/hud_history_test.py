@@ -52,6 +52,26 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(data[0]["text"], "消息 68")
         self.assertEqual(data[-1]["text"], "消息 79")
 
+    def test_desktop_resume_keeps_public_replies_once_and_only_with_same_binding(self):
+        from orchestrator.telemetry import publish
+
+        other, old, current = (self.root / name for name in ("other", "old", "current"))
+        state = {"engine": "codex", "session_id": None, "agent": "fixture", "external_player": "desktop"}
+        for directory, binding in ((other, {**state, "external_player": "other"}),
+                                   (old, {**state, "resumed_from": str(other)}),
+                                   (current, {**state, "resumed_from": str(old)})):
+            directory.mkdir()
+            (directory / "run_state.json").write_text(json.dumps(binding), encoding="utf-8")
+        publish(other, "public:outside", "其他会话", wall=1)
+        publish(old, "public:old", "前一段", wall=2)
+        publish(old, "public:attached", "接管同一轮", wall=3)
+        publish(old, "act:1:0", "上一段动作", wall=3.5, kind="尝试")
+        publish(current, "public:attached", "接管同一轮", wall=3)
+        publish(current, "public:new", "新一轮", wall=4)
+        publish(current, "act:1:0", "当前动作", wall=5, kind="尝试")
+        self.assertEqual([item["id"] for item in read_history(current, {})],
+                         ["public:old", "public:attached", "old:act:1:0", "public:new", "act:1:0"])
+
     def test_initial_history_read_skips_old_bytes_and_waits_for_complete_tail(self):
         path = self.root / "tail.jsonl"
         path.write_bytes(b'{"old":true}\n' + b'x' * TAIL_BYTES + b'\n{"recent":true}\n{"partial":')
