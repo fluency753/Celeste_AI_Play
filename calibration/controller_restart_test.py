@@ -7,7 +7,7 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from orchestrator import controller_restart as restart
 from orchestrator.control import RunControl
@@ -356,29 +356,45 @@ class RestartTests(unittest.TestCase):
         self.assertEqual(len(self.calls),1)
 
     def test_partial_run_state_and_mutex_release_are_waited_for(self):
-        original=self.control
-        pending=[]
-        original_launch=self.launch
-        def starting(args,**kwargs):
-            result=original_launch(args,**kwargs)
-            pending.append((self.new/'run_state.json').read_text(encoding='utf-8'))
-            (self.new/'run_state.json').write_text('{', encoding='utf-8')
+        original_read = restart.read
+        pending_state = None
+        partial_reads = []
+
+        def starting(args, **kwargs):
+            nonlocal pending_state
+            result = self.launch(args, **kwargs)
+            path = self.new / 'run_state.json'
+            pending_state = original_read(path)
+            path.write_text('{', encoding='utf-8')
             return result
-        def update(port,payload=None):
-            result=original(port,payload)
-            if pending:
-                text=pending.pop()
-                timer=threading.Timer(.05,lambda:(self.new/'run_state.json').write_text(text, encoding='utf-8'))
-                timer.start();self.addCleanup(timer.join)
-            return result
-        checks=[]
+
+        def read(path):
+            nonlocal pending_state
+            if pending_state is not None and path == self.new / 'run_state.json':
+                try:
+                    return original_read(path)
+                except ValueError:
+                    partial_reads.append(path)
+                    write_json(path, pending_state)
+                    pending_state = None
+                    raise
+            return original_read(path)
+
+        checks = []
         def lease():
             checks.append(1)
-            if len(checks)==1:raise RuntimeError('busy')
+            if len(checks) == 1:
+                raise RuntimeError('busy')
             return nullcontext()
-        with patch.object(restart,'control',update),patch.object(restart,'launch',starting),patch.object(restart,'controller_lease',lease):
-            self.assertEqual(self.execute()['phase'],'finished')
-        self.assertGreaterEqual(len(checks),2)
+
+        clock = Mock(time=restart.time.time)
+        clock.monotonic.side_effect = lambda: clock.sleep.call_count * .2
+        with (patch.object(restart, 'read', read), patch.object(restart, 'launch', starting),
+              patch.object(restart, 'controller_lease', lease), patch.object(restart, 'time', clock)):
+            self.assertEqual(self.execute()['phase'], 'finished')
+        self.assertEqual(partial_reads, [self.new / 'run_state.json'])
+        self.assertGreaterEqual(len(checks), 2)
+        self.assertEqual(clock.sleep.call_count, 2)
 
     def test_cli_restart_over_real_http_with_isolated_external_processes(self):
         from tools.restart_controller import main
