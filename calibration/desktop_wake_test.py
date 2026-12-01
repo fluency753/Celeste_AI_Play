@@ -103,7 +103,7 @@ class DesktopWakeTests(unittest.IsolatedAsyncioTestCase):
                             await desktop.start()
                     else:
                         self.assertEqual(await desktop.start(), 'round')
-                        self.assertEqual(await desktop.status('round'), (False, 'task_complete', []))
+                        self.assertEqual(await desktop.status('round'), (False, 'task_complete', [], False))
                 self.assertEqual(deleted, ['ours'])
 
     def test_only_emits_completed_public_messages_for_requested_turn(self):
@@ -117,7 +117,38 @@ class DesktopWakeTests(unittest.IsolatedAsyncioTestCase):
             stream.write(event('item_completed', 'other',
                                item={'type': 'AgentMessage', 'phase': 'final_answer', 'id': 'other',
                                      'content': [{'type': 'Text', 'text': '场外'}]}))
-        self.assertEqual(TurnLog(self.log).status('round'), ('round', None, [('message', 'public', '状态', 1.0)]))
+            stream.write(event('item_completed', 'other', item={'type': 'McpToolCall', 'id': 'elsewhere'}))
+        tail = TurnLog(self.log)
+        self.assertEqual(tail.status('round'), ('round', None, [('message', 'public', '状态', 1.0)], False))
+        with self.log.open('ab') as stream:
+            stream.write(event('item_completed', item={'type': 'CommandExecution', 'id': 'research'}))
+        self.assertTrue(tail.status('round')[3])
+
+    def test_recognizes_desktop_tool_calls_and_scopes_raw_records_to_active_turn(self):
+        def response(kind, **fields):
+            return json.dumps({'type': 'response_item', 'payload': dict(fields, type=kind)}).encode() + b'\n'
+
+        with self.log.open('ab') as stream:
+            stream.write(response('function_call', call_id='outside'))
+            stream.write(event('task_started', 'empty'))
+            stream.write(response('custom_tool_call_output', call_id='past-call'))
+            stream.write(response('function_call', call_id='other',
+                                  internal_chat_message_metadata_passthrough={'turn_id': 'another'}))
+            stream.write(event('item_started', 'empty', item={'type': 'Extension', 'kind': 'other'}))
+            stream.write(event('item_completed', 'empty', item={'type': 'CommandExecution', 'source': 'user_shell'}))
+            stream.write(event('task_complete', 'empty'))
+            stream.write(event('task_started', 'shell'))
+            stream.write(response('custom_tool_call', call_id='exec'))
+            stream.write(event('task_complete', 'shell'))
+            stream.write(event('task_started', 'discovery'))
+            stream.write(response('tool_search_call'))
+            stream.write(event('task_complete', 'discovery'))
+            stream.write(event('item_completed', 'search', item={'type': 'Extension', 'kind': 'web.search'}))
+            stream.write(event('item_completed', 'subagent', item={'type': 'CollabAgentToolCall'}))
+        tail = TurnLog(self.log)
+        self.assertFalse(tail.status('empty')[3])
+        for turn in ('shell', 'discovery', 'search', 'subagent'):
+            self.assertTrue(tail.status(turn)[3], turn)
 
     def test_compaction_lifecycle_uses_only_structured_public_items(self):
         item = {'type': 'ContextCompaction', 'id': 'compact'}
@@ -128,7 +159,7 @@ class DesktopWakeTests(unittest.IsolatedAsyncioTestCase):
             stream.write(event('item_completed', completed_at_ms=3000, item=item))
             stream.write(event('item_completed', 'unrelated', item={'type': 'ContextCompaction', 'id': 'other'}))
         self.assertEqual(TurnLog(self.log).status('round'), ('round', None, [
-            ('compaction_started', 'compact', None, 1.0), ('compaction_completed', 'compact', None, 3.0)]))
+            ('compaction_started', 'compact', None, 1.0), ('compaction_completed', 'compact', None, 3.0)], False))
 
     async def test_cancellation_during_queue_cleanup_completes_owned_delete(self):
         deleting, release = asyncio.Event(), asyncio.Event()

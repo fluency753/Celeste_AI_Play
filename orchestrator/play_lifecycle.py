@@ -4,6 +4,9 @@ from __future__ import annotations
 import time
 
 
+MAX_IDLE_TURNS = 3
+
+
 class PlayLifecycle:
     def _play_budget_remaining(self):
         return self.cfg.budget_seconds - self.metrics.elapsed()

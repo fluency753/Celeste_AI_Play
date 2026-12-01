@@ -12,6 +12,12 @@ import uuid
 from .codex_rpc import CodexRPC
 
 WINDOWS = os.name == 'nt'
+TOOL_ITEMS = {'CommandExecution', 'FileChange', 'McpToolCall', 'DynamicToolCall',
+              'WebSearch', 'ImageView', 'ImageGeneration', 'CollabAgentToolCall', 'CollabToolCall'}
+RESPONSE_CALLS = {'function_call', 'custom_tool_call'}
+TURN_MARKERS = tuple(json.dumps(kind).encode() for kind in (
+    *TOOL_ITEMS, *RESPONSE_CALLS, 'tool_search_call', 'web.search', 'task_started', 'task_complete', 'turn_aborted', 'AgentMessage',
+    'UserMessage', 'ContextCompaction', 'error'))
 
 
 async def _settle(operation):
@@ -31,6 +37,7 @@ class TurnLog:
         self.active = None
         self.terminals = OrderedDict()
         self.inputs = OrderedDict()
+        self.tool_turns = OrderedDict()
         self.public_items = deque(maxlen=240)
         self.pending = b''
         self.identity = None
@@ -43,7 +50,8 @@ class TurnLog:
     def status(self, turn):
         with self.lock:
             active = self._read()
-            return active, self.terminals.get(turn), [row[1:] for row in self.public_items if row[0] == turn]
+            return (active, self.terminals.get(turn), [row[1:] for row in self.public_items if row[0] == turn],
+                    turn in self.tool_turns)
 
     def queued_turn(self, client_id):
         with self.lock:
@@ -71,12 +79,21 @@ class TurnLog:
                 self.offset = stream.tell()
                 *records, self.pending = (self.pending + chunk).split(b'\n')
                 for raw in records:
-                    if not any(marker in raw for marker in (b'"task_started"', b'"task_complete"', b'"turn_aborted"',
-                                                            b'"AgentMessage"', b'"UserMessage"', b'"ContextCompaction"', b'"error"')):
+                    if not any(marker in raw for marker in TURN_MARKERS):
                         continue
                     try:
                         row = json.loads(raw)
                     except (ValueError, UnicodeError):
+                        continue
+                    if row.get('type') == 'response_item' and self.active:
+                        call = row['payload']
+                        kind = call.get('type')
+                        metadata = call.get('internal_chat_message_metadata_passthrough') or {}
+                        turn = metadata.get('turn_id') or call.get('turn_id') or self.active
+                        if (turn == self.active
+                                and (kind == 'tool_search_call'
+                                     or kind in RESPONSE_CALLS and isinstance(call.get('call_id'), str))):
+                            self._remember(self.tool_turns, self.active, True)
                         continue
                     if row.get('type') != 'event_msg':
                         continue
@@ -99,6 +116,9 @@ class TurnLog:
         kind, ident = item.get('type'), item.get('id')
         stamp = event.get('completed_at_ms' if completed else 'started_at_ms')
         wall = stamp / 1000 if isinstance(stamp, (int, float)) else None
+        if (kind == 'Extension' and item.get('kind') == 'web.search'
+                or kind in TOOL_ITEMS and not (kind == 'CommandExecution' and item.get('source') == 'user_shell')):
+            self._remember(self.tool_turns, turn, True)
         if kind == 'ContextCompaction' and ident:
             phase = 'compaction_completed' if completed else 'compaction_started'
             self.public_items.append((turn, phase, ident, None, wall))
@@ -178,4 +198,4 @@ class DesktopWake:
             await self.rpc.close()
 
     async def status(self, turn):
-        return await asyncio.to_thread(self.turns.status, turn) if self.turns else (None, None, [])
+        return await asyncio.to_thread(self.turns.status, turn) if self.turns else (None, None, [], False)

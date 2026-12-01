@@ -17,6 +17,7 @@ from mcp.client.streamable_http import streamable_http_client
 from calibration.speedrun_attempt_test import CITY, SpeedrunBridge
 from orchestrator import run
 from orchestrator.control import RunControl
+from orchestrator.external_player import ExternalPlayer
 from orchestrator.session_store import load_json
 
 
@@ -347,7 +348,7 @@ class ExternalPlayerTests(unittest.IsolatedAsyncioTestCase):
                 return self.confirmed_turn
 
             async def status(self, turn):
-                return active, terminal.get(turn), list(public) if turn == 'current-turn' else []
+                return (active, terminal.get(turn), list(public) if turn == 'current-turn' else [], True)
 
         self.cfg.external_player_wake = True
         desktop = Desktop()
@@ -403,4 +404,43 @@ class ExternalPlayerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(control.snapshot()['paused'])
                 self.assertEqual(len(desktop.calls), 2)
                 control.enqueue('stop', '')
+                await asyncio.wait_for(task, 8)
+
+    async def test_desktop_three_consecutive_idle_turns_pause_and_do_not_wake_again(self):
+        class Desktop:
+            confirmed_turn = None
+            calls = 0
+
+            async def start(self, *_args, **_kwargs):
+                self.calls += 1
+                self.confirmed_turn = str(self.calls)
+                return self.confirmed_turn
+
+            async def status(self, turn):
+                # The desktop can complete a short turn before the next poll.
+                return False, 'task_complete', [], turn == '2'
+
+        self.cfg.external_player_wake = True
+        desktop = Desktop()
+        with (patch('orchestrator.desktop_wake.DesktopWake', return_value=desktop),
+              patch.object(ExternalPlayer, '_failure_callback') as callback):
+            async with self.controller() as (task, directory, _, _):
+                control = RunControl(directory)
+                control.enqueue('resume')
+                await self.wait_for(lambda: (directory / 'public_events.jsonl').is_file())
+                await self.wait_for(lambda: control.snapshot()['paused'])
+                paused_metrics = load_json(directory / 'metrics.json')
+                self.assertEqual(paused_metrics['status'], 'paused')
+                self.assertIn('连续 3 轮没有调用工具', (directory / 'public_events.jsonl').read_text(encoding='utf-8'))
+                callback.assert_not_called()
+                await asyncio.sleep(.3)
+                self.assertEqual(desktop.calls, 5)
+                self.assertEqual(load_json(directory / 'metrics.json')['wall_budget_remaining_s'],
+                                 paused_metrics['wall_budget_remaining_s'])
+                control.enqueue('resume')
+                await self.wait_for(lambda: (directory / 'public_events.jsonl').read_text(
+                    encoding='utf-8').count('连续 3 轮没有调用工具') == 2)
+                self.assertEqual(desktop.calls, 8)
+                callback.assert_not_called()
+                control.enqueue('interrupt')
                 await asyncio.wait_for(task, 8)

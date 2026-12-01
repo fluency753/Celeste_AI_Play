@@ -46,6 +46,7 @@ from .game_session import GameSession
 from .kb_study import KbStudy
 from .metrics import Metrics
 from .execution import execution_environment, workspace_capabilities
+from .play_lifecycle import MAX_IDLE_TURNS
 from .session_controls import RuntimeCapabilities, SessionControls
 from .session_store import load_json, write_json
 from .prompting import (play_prompt, study_prompt, resume_prompt, net_resume_prompt, model_resume_prompt,
@@ -776,8 +777,8 @@ class ClaudeRunner(SessionControls):
                     return True
                 self.idle_turns = (self.idle_turns + 1 if self._tool_calls_this_turn == 0
                                    and not self.user_interrupted and not self.paused and not self.chat_only else 0)
-                if self.idle_turns >= 3:
-                    self.stop_reason = "连续 3 轮没有调用工具"
+                if self.idle_turns >= MAX_IDLE_TURNS:
+                    self.stop_reason = f"连续 {MAX_IDLE_TURNS} 轮没有调用工具"
                     return True
                 note = await self._switch_effort() if self.metrics.state.effort_pending else ""
                 next_prompt = self._continue_turn_prompt()

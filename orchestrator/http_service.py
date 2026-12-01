@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 
 import uvicorn
@@ -32,8 +32,56 @@ class _LifespanOwner:
         self.app = app
         self.tasks = set()
         self.error = None
+        self.streams = set()
+        self.stopping = False
+
+    def stop_streams(self):
+        self.stopping = True
+        for stream in self.streams:
+            if not stream.done():
+                stream.set_result(None)
 
     async def __call__(self, scope, receive, send):
+        if scope['type'] == 'http':
+            disconnect = asyncio.get_running_loop().create_future()
+            streaming = closing = False
+
+            async def send_stream(message):
+                nonlocal streaming
+                if message['type'] == 'http.response.start':
+                    streaming = any(name == b'content-type' and value.startswith(b'text/event-stream')
+                                    for name, value in message['headers'])
+                    if streaming:
+                        self.streams.add(disconnect)
+                        if self.stopping and not disconnect.done():
+                            disconnect.set_result(None)
+                elif message['type'] == 'http.response.body' and not message.get('more_body'):
+                    streaming = False
+                    self.streams.discard(disconnect)
+                await send(message)
+
+            async def receive_stream():
+                nonlocal closing
+                read = asyncio.create_task(receive())
+                try:
+                    await asyncio.wait({read, disconnect}, return_when=asyncio.FIRST_COMPLETED)
+                    if read.done():
+                        return read.result()
+                    closing = True
+                    return {'type': 'http.disconnect'}
+                finally:
+                    if not read.done():
+                        read.cancel()
+                    await asyncio.gather(read, return_exceptions=True)
+
+            try:
+                await self.app(scope, receive_stream, send_stream)
+                if closing and streaming:
+                    # Finish the client's HTTP body when the SSE iterator exits.
+                    await send({'type': 'http.response.body', 'body': b''})
+            finally:
+                self.streams.discard(disconnect)
+            return
         if scope['type'] != 'lifespan':
             return await self.app(scope, receive, send)
         task = asyncio.current_task()
@@ -50,6 +98,10 @@ class _LifespanOwner:
 
 
 async def _serve(server, label):
+    # An embedded listener must leave process signals to its host. The SSE
+    # library otherwise discovers one listener via SIGTERM and drains every
+    # stream on the loop when that listener stops.
+    server.capture_signals = nullcontext
     try:
         await server.serve()
     except SystemExit as error:
@@ -85,6 +137,7 @@ async def _ready(server, task, owner, timeout, label):
 
 async def _stop(server, task, owner, timeout, label):
     server.should_exit = True
+    owner.stop_streams()
     cancelled = False
     try:
         await asyncio.wait({task}, timeout=timeout)

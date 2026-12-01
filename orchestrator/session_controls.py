@@ -497,7 +497,7 @@ class SessionControls(PlayLifecycle):
 
     def _agent_pause(self, reason, *, kind='blockage', category=None, error=None):
         """智能体用 stop_run 报告任务阻塞（在工具线程里调用）：与用户在 HUD 暂停相同，试玩暂停、章节内保持冻结，菜单正常运行，
-        由用户在 HUD 继续或停止；只是不打断当前轮（工具结果已让智能体结束本轮）。"""
+        由用户在 HUD 继续或停止；只是不打断当前轮（工具结果已让智能体结束本轮）。kind 为 None 时仅暂停，不触发故障回调。"""
         if getattr(self, 'prepare_only', False) or self.chat_only:
             return False
         self.paused = True
@@ -506,7 +506,8 @@ class SessionControls(PlayLifecycle):
             self.metrics.pause()
         self.metrics.update(status='paused')
         report = getattr(self.session, 'agent_stop', None) or {}
-        self._failure_callback(reason, kind=kind, category=category or report.get('category'), error=error)
+        if kind is not None:
+            self._failure_callback(reason, kind=kind, category=category or report.get('category'), error=error)
         return True
 
     def _workspace_notice(self):

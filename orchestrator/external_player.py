@@ -5,7 +5,9 @@ import asyncio
 import time
 
 from .run_log import log_exception
+from .play_lifecycle import MAX_IDLE_TURNS
 from .session_controls import SessionControls
+from .telemetry import publish
 
 
 class ExternalPlayer(SessionControls):
@@ -22,6 +24,7 @@ class ExternalPlayer(SessionControls):
         self.budget_reached = False
         self.desktop = self.wake_task = None
         self.desktop_turn = None
+        self.idle_turns = 0
         self.public_ids = set()
         if getattr(cfg, 'external_player_wake', False):
             from .desktop_wake import DesktopWake
@@ -67,6 +70,7 @@ class ExternalPlayer(SessionControls):
             await super()._resume_control(row)
             return
         self.control.mark(row['id'], 'waiting', '等待原桌面会话启动，预算保持暂停')
+        self.idle_turns = 0
         self._wake(row['id'], attach_only=row.get('text') == 'attach-active')
 
     def _wake(self, action=None, *, attach_only=False):
@@ -106,8 +110,8 @@ class ExternalPlayer(SessionControls):
             self.desktop_turn = confirmed
             self.wake_observed = True
         try:
-            active, terminal, messages = (await self.desktop.status(self.desktop_turn) if self.desktop_turn is not None
-                                          else (None, None, []))
+            active, terminal, messages, used_tools = (await self.desktop.status(self.desktop_turn)
+                if self.desktop_turn is not None else (None, None, [], False))
         except (RuntimeError, OSError) as exc:
             log_exception('[run] 无法读取桌面轮次状态', exc, stack=False)
             if self.wake_task is not None and self.wake_action is not None:
@@ -174,8 +178,17 @@ class ExternalPlayer(SessionControls):
             self.wake_action = None
             self._resume_play()
             self._hold_play_time('thinking')
-        self.desktop_turn = None
+        turn, self.desktop_turn = self.desktop_turn, None
         if completed:
+            self.idle_turns = 0 if used_tools else self.idle_turns + 1
+            if self.idle_turns >= MAX_IDLE_TURNS:
+                reason = f'桌面 Player 连续 {MAX_IDLE_TURNS} 轮没有调用工具，试玩已暂停。'
+                self._agent_pause(reason, kind=None)
+                try:
+                    publish(self.run_dir, f'system:idle-turns:{turn}', reason, role='system', kind='系统')
+                except OSError as error:
+                    log_exception('[run] ' + reason + '无法写入 HUD', error, stack=False)
+                return
             self._wake()
         else:
             self._agent_pause('桌面试玩轮次中断或被替换，试玩已暂停。', kind='error', category='external_dependency')
