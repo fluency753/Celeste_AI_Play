@@ -69,6 +69,7 @@ internal static class StateExtractor {
         w.WriteBoolean("frozen", Bridge.Frozen);
         w.WriteString("scene", Engine.Scene?.GetType().Name ?? "none");
         w.WriteString("input_format", Bridge.CurrentInput.Tas ? "celeste_tas" : "celeste_ai");
+        MapTaskBoundary.Write(w);
         StoryText.Write(w, Engine.Scene);
         w.WriteString("storyInput", StoryText.InputNode(Engine.Scene));
         w.WriteString("storyDecision", StoryText.DecisionNode(Engine.Scene));
@@ -98,6 +99,7 @@ internal static class StateExtractor {
         if (Engine.Scene is AreaComplete { Session: { } session }) {
             w.WriteStartObject("completion");
             w.WriteString("sid", session.Area.SID);
+            w.WriteNumber("mode", (int)session.Area.Mode);
             w.WriteString("side", session.Area.Mode switch { AreaMode.Normal => "A", AreaMode.BSide => "B", _ => "C" });
             w.WriteString("room", session.Level);
             w.WriteNumber("chapterTimeTicks", session.Time);
@@ -151,6 +153,7 @@ internal static class StateExtractor {
         w.WriteStartObject("menu");
         w.WriteString("current", overworld.Current?.GetType().Name);
         w.WriteString("next", overworld.Next?.GetType().Name);
+        w.WriteBoolean("ready", SceneControl.MenuReady(overworld));
         if (overworld.Current is OuiMainMenu main) {
             // Buttons are created when the menu is entered; this snapshot is also
             // written from the game loop (step results), where a throw is fatal.
@@ -257,6 +260,7 @@ internal static class StateExtractor {
         Session s = level.Session;
         w.WriteStartObject("level");
         w.WriteString("sid", s.Area.SID);
+        w.WriteNumber("mode", (int)s.Area.Mode);
         w.WriteNumber("chapter", s.Area.ChapterIndex);
         w.WriteString("side", s.Area.Mode switch { AreaMode.Normal => "A", AreaMode.BSide => "B", _ => "C" });
         w.WriteString("room", s.Level);

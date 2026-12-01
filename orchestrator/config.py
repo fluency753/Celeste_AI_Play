@@ -248,6 +248,7 @@ class RunConfig:
     allow_detour: bool = False      # 计划外地图：章节／顺序范围下允许 agent 自行去别的已解锁官方地图，计划不变（见 detour.py）
     save_slot: int | None = None    # 存档身份由槽位决定，名称可以重复
     cutscene_mode: str = 'auto'     # auto 自动跳过；agent 自行决定观看、推进或跳过
+    map_task: dict | None = None
     play_scope: str = 'chapter'     # chapter / campaign / visited; independent of stop goals
     completion_policy: str = 'stop'  # stop at the end of the plan, or continue exploring
     visited_maps: list | None = None  # fixed SID + side permission snapshot, bound to save_slot

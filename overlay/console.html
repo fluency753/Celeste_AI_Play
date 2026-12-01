@@ -484,6 +484,31 @@
       </fieldset>
 
       <fieldset>
+        <legend>运行时地图任务</legend>
+        <label class="inline-check"><input id="mapTaskEnabled" type="checkbox"> 使用已加载地图设置任务</label>
+        <div id="mapTaskEditor" hidden>
+          <div class="controls">
+            <button class="btn small" type="button" id="loadMapCatalog">读取游戏地图</button>
+            <span class="note" id="mapCatalogNote" role="status"></span>
+          </div>
+          <div class="row" style="margin-top:8px">
+            <label class="field">地图<select id="mapTaskMap"></select></label>
+            <label class="field">条件<select id="mapTaskKind">
+              <option value="clear">通关地图</option><option value="enter">进入地图</option>
+              <option value="room">到达房间</option><option value="lobby">完成 lobby</option>
+            </select></label>
+            <label class="field" id="mapTaskRoomField" hidden>房间名<input id="mapTaskRoom" type="text"></label>
+          </div>
+          <div class="controls" style="margin:8px 0">
+            <button class="btn small" type="button" id="addMapGoal">追加到目标列表</button>
+            <button class="btn small" type="button" id="setMapStart">设为起点</button>
+            <button class="btn small" type="button" id="setMapCampaign">允许所选地图的 campaign</button>
+          </div>
+          <label class="field">任务配置<textarea id="mapTask" rows="8" spellcheck="false"></textarea></label>
+          <p class="hint">按列表顺序验收。跨图任务可在配置中指定起点和 campaign，lobby 的完成条件可填入 proof。</p>
+        </div>
+      </fieldset>
+      <fieldset>
         <legend>游玩模式</legend>
         <div class="modes" role="radiogroup" aria-label="游玩模式">
           <button type="button" class="mode" role="radio" data-mode="explore" aria-checked="true">
@@ -672,6 +697,11 @@
         <button class="btn" type="button" id="interruptRun" title="结束这次运行、保存录像，游戏保持冻结，之后可以续跑">中断（保持冻结，可续跑）</button>
       </div>
       <p class="hint" id="controlStatus"></p>
+      <details class="more" style="margin-top:14px" id="mapTaskBox" hidden open>
+        <summary>运行时地图任务</summary>
+        <p class="hint" id="mapTaskProgress"></p>
+        <div id="mapTaskRequests"></div>
+      </details>
       <details class="more" style="margin-top:14px" id="planBox" hidden>
         <summary>要通关的范围 <span class="aside" id="planSummary"></span></summary>
         <p class="hint" style="margin-top:6px" id="planHint">正在玩的这一段不变；点选之后要玩的段（按官方顺序）。和当前这一段紧接着的段连续玩，不紧接着的由主控直接送过去。都不选 = 当前这一段完成后结束。改完后主控会告诉智能体。</p>
@@ -1657,7 +1687,20 @@ function updateSummary() {
   const existing = (ui.options.saves || []).find(s => `slot:${s.slot}` === saveValue);
   $("sumSave").textContent = saveValue === "new" ? `新建：${$("newSave").value.trim() || "（还没填名字）"}`
     : existing ? `${existing.name}（槽位 ${existing.slot}）` : (ui.options.saves_error ? "读不到存档列表" : "—");
-  $("sumChapters").replaceChildren(...(ui.chapters.length || ui.sides.length ? chapterText(false) : ["还没选"]));
+  if ($("mapTaskEnabled").checked) {
+    $("sumMap").textContent = "已加载地图";
+    try {
+      const goals = readMapTask().goals;
+      $("sumChapters").textContent = goals?.length ? goals.map(goal => {
+        const row = ui.taskMaps?.find(row => row.sid === goal.map.sid && row.mode === goal.map.mode);
+        return row ? [row.name_zh || row.name, row.side_label].filter(Boolean).join(" ") : goal.map.sid;
+      }).join(" → ") : "还没添加目标";
+    } catch {
+      $("sumChapters").textContent = "任务配置有误";
+    }
+  } else {
+    $("sumChapters").replaceChildren(...(ui.chapters.length || ui.sides.length ? chapterText(false) : ["还没选"]));
+  }
   const list = ui.kb[ui.mode];
   if (list) {
     const own = list.documents.filter(d => !d.opt_in), extra = list.documents.filter(d => d.opt_in);
@@ -1737,6 +1780,93 @@ function tuneCount() {
 function numberOrNull(id) { const v = $(id).value.trim(); return v === "" ? null : Number(v); }
 function withDefault(id, key) { const v = numberOrNull(id); return v == null ? ui.options.defaults[key] : v; }
 
+function readMapTask() {
+  try { return JSON.parse($("mapTask").value || '{"goals":[]}'); }
+  catch { throw new Error("地图任务配置不是有效的 JSON"); }
+}
+
+async function loadMapTaskCatalog() {
+  const button = $("loadMapCatalog");
+  const select = $("mapTaskMap");
+  const note = $("mapCatalogNote");
+  button.disabled = true;
+  try {
+    const query = new URLSearchParams({ bridge_port: $("bridgePort").value || 47774,
+                                         mcp_port: $("mcpPort").value || 47780 });
+    const response = await fetch("/api/console/campaign-catalog?" + query);
+    const catalog = await response.json();
+    if (!response.ok) throw new Error(catalog.error || "无法读取地图目录");
+    ui.taskMaps = catalog.maps;
+    select.replaceChildren(...ui.taskMaps.map((row, index) => new Option(
+      [row.lobby_name || row.level_set, row.name_zh || row.name || row.sid, row.side_label || row.side,
+       row.lobby_role === "heart_side" ? "Heart Side" : "", row.sid].filter(Boolean).join(" · "), index)));
+    note.textContent = "已读取 " + ui.taskMaps.length + " 个地图入口";
+    updateSummary();
+  } catch (e) {
+    note.textContent = e.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function editMapTask(action) {
+  const row = ui.taskMaps?.[$("mapTaskMap").value];
+  const note = $("mapCatalogNote");
+  if (!row) { note.textContent = "请先读取并选择一张地图"; return; }
+  try {
+    const task = readMapTask();
+    const map = { sid: row.sid, mode: row.mode };
+    if (action === "start") {
+      task.start = map;
+    } else if (action === "campaign") {
+      if (!task.start) throw new Error("请先指定跨图起点");
+      task.campaign = row.collab ? { kind: "collab", id: row.collab } : { kind: "level_set", id: row.level_set };
+    } else {
+      const kind = $("mapTaskKind").value;
+      const goal = { kind, map };
+      if (kind === "room") {
+        goal.room = $("mapTaskRoom").value.trim();
+        if (!goal.room) throw new Error("请填写实际房间名");
+      }
+      task.goals.push(goal);
+    }
+    $("mapTask").value = JSON.stringify(task, null, 2);
+    note.textContent = "";
+    updateSummary();
+    schedulePreview();
+  } catch (e) {
+    note.textContent = e.message;
+  }
+}
+
+function renderMapTask(task) {
+  $("mapTaskBox").hidden = !task;
+  if (!task) return;
+  const state = task.completed ? "已达成" : task.unverifiable ? "无法自动核验 lobby 完成"
+    : task.started ? "目标 " + Math.min(task.index + 1, task.total) + " / " + task.total : "等待进入起点";
+  $("mapTaskProgress").textContent = state + " · " + (task.name || task.goal.map.sid) + " · " + task.goal.kind;
+  const list = $("mapTaskRequests");
+  const signature = JSON.stringify(task.requests);
+  if (list.dataset.requests === signature) return;
+  list.dataset.requests = signature;
+  list.replaceChildren(...task.requests.map(request => {
+    const row = document.createElement("div");
+    row.className = "controls";
+    const label = document.createElement("span");
+    label.textContent = request.name + " · " + request.map.sid + " · mode " + request.map.mode + " · " + request.reason;
+    row.append(label);
+    for (const approve of [true, false]) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "btn small";
+      button.textContent = approve ? "批准" : "拒绝";
+      button.addEventListener("click", () => sendControl("map_task_entry", JSON.stringify({ id: request.id, approve })));
+      row.append(button);
+    }
+    return row;
+  }));
+}
+
 function formOptions() {
   const [engine, provider] = ($("runtime").value || "claude:anthropic").split(":");
   const saveValue = $("save").value;
@@ -1762,10 +1892,11 @@ function formOptions() {
     study: $("study").checked, limit_planning: $("limitPlanning").checked, quota_wait: $("quotaWait").checked,
     keep_obs_open: $("keepObs").checked, start_paused: $("startPaused").checked,
     action_permissions: {restart_chapter: $("allowRestartChapter").checked, return_to_map: $("allowReturnToMap").checked, save_quit: $("allowSaveQuit").checked},
-    allow_detour: $("allowDetour").checked,
+    allow_detour: $("allowDetour").checked && !$("mapTaskEnabled").checked,
+    map_task: $("mapTaskEnabled").checked ? readMapTask() : null,
     cutscene_mode: $("cutsceneAgent").checked ? "agent" : "auto", chapters: ui.chapters, segments: ui.sides.length ? null : selectedSegments(), sides: ui.sides, save,
     max_minutes: Number($("maxMinutes").value), autocompact: $("autocompact").value.trim(), map: ui.map,
-    speedrun_target_seconds: ui.mode === "speedrun" ? ($("speedrunTarget").value || null) : null,
+    speedrun_target_seconds: ui.mode === "speedrun" && !$("mapTaskEnabled").checked ? ($("speedrunTarget").value || null) : null,
     summit_epilogue: $("summitEpilogue").checked,
     runtime: $("runMode").value, study_minutes: withDefault("studyMinutes", "study_minutes"),
     max_usage: numberOrNull("maxUsage"), quota_wait_max_hours: withDefault("quotaHours", "quota_wait_max_hours"),
@@ -1905,6 +2036,11 @@ function applyProfileForm(form) {
   const d = ui.options.defaults, has = (k) => Object.prototype.hasOwnProperty.call(form, k);
   const pick = (id, value) => { if ([...$(id).options].some(o => o.value === value)) { $(id).value = value; return true; } return false; };
   const check = (id, value) => { if (typeof value === "boolean" && !$(id).disabled) $(id).checked = value; };
+  if (has("map_task")) {
+    $("mapTaskEnabled").checked = !!form.map_task;
+    $("mapTask").value = form.map_task ? JSON.stringify(form.map_task, null, 2) : "";
+    $("mapTaskEditor").hidden = !form.map_task;
+  }
   if (has("agent")) $("agent").value = form.agent || "";
   if (form.mode === "speedrun" || form.mode === "explore") ui.mode = form.mode;    // boot 里按 ui.mode 切换显示
   for (const [key, id] of [["live", "live"], ["sim", "sim"], ["sim_assist", "simAssist"], ["stiffness", "stiffness"], ["token_drift", "tokenDrift"],
@@ -1966,7 +2102,7 @@ const USAGE_DEFAULTS = { max_usage: null, quota_wait: true, quota_wait_max_hours
 // 本次运行的设置（与 orchestrator/machine_settings.RUN_GROUPS 相同，calibration/run_pins_test.py 核对）：按组固定在配置里，
 // 没固定的组记住上次填写的；直播与录屏各自记住；调试项每次回到默认
 const RUN_GROUPS = { model: ["engine", "provider", "model", "effort"], agent: ["agent"],
-  chapters: ["map", "chapters", "segments", "sides", "seg_off", "summit_epilogue", "speedrun_target_seconds"], save: ["save"], max_minutes: ["max_minutes"],
+  chapters: ["map", "chapters", "segments", "sides", "seg_off", "summit_epilogue", "speedrun_target_seconds", "map_task"], save: ["save"], max_minutes: ["max_minutes"],
   start_paused: ["start_paused"], autocompact: ["autocompact"] };
 const PIN_LABELS = { model: "模型", agent: "标签", chapters: "章节", save: "存档", max_minutes: "时限",
   start_paused: "先暂停", autocompact: "压缩窗口" };
@@ -2425,7 +2561,7 @@ function renderControls() {
   $("stopRun").disabled = !connected || !c.goals_enabled;
   $("interruptRun").hidden = !c.interrupt_control;
   $("interruptRun").disabled = !connected;
-  $("goalBox").hidden = !c.goals_enabled;
+  $("goalBox").hidden = !c.goals_enabled || !!c.chapter_plan?.map_task;
   renderPlan(c);
   $("send").disabled = !connected;
   const engine = ui.status && ui.status.run && ui.status.run.state && ui.status.run.state.engine;
@@ -2438,6 +2574,7 @@ function renderControls() {
 
 // 运行中改之后要通关的范围（按段）：已完成（绿）、正在玩（金）与之前的段不能改，之后的段点选
 function renderPlan(c) {
+  renderMapTask(c.chapter_plan?.map_task);
   const plan = c.chapter_plan, box = $("planBox");
   box.hidden = !(c.chapters_control && plan && running());
   if (box.hidden) { ui.planDraft = null; return; }
@@ -3825,6 +3962,18 @@ $("saveGameDir").addEventListener("click", saveGameDir);
 $("createInstance").addEventListener("click", createInstance);
 $("launchInstance").addEventListener("click", launchInstance);
 $("celesteDir").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); saveGameDir(); } });
+$("mapTaskEnabled").addEventListener("change", () => {
+  $("mapTaskEditor").hidden = !$("mapTaskEnabled").checked;
+  updateSummary();
+});
+$("mapTask").addEventListener("input", updateSummary);
+$("mapTaskKind").addEventListener("change", () => {
+  $("mapTaskRoomField").hidden = $("mapTaskKind").value !== "room";
+});
+$("loadMapCatalog").addEventListener("click", loadMapTaskCatalog);
+$("addMapGoal").addEventListener("click", () => editMapTask("goal"));
+$("setMapStart").addEventListener("click", () => editMapTask("start"));
+$("setMapCampaign").addEventListener("click", () => editMapTask("campaign"));
 $("setup").addEventListener("input", schedulePreview);
 $("exploreUnlimited").addEventListener("change", () => { $("exploreSeconds").disabled = $("exploreUnlimited").checked; });
 $("setup").addEventListener("change", schedulePreview);

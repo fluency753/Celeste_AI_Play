@@ -14,7 +14,7 @@ internal static class CampaignCatalog {
     public static void Write(Utf8JsonWriter writer) {
         // Bind the optional published exports locally. MonoMod's global import
         // registry would retain the Bridge type after a hot reload.
-        var helper = Everest.Modules.FirstOrDefault(module => module.Metadata.Name == "CollabUtils2");
+        var helper = CampaignMods.Loaded("CollabUtils2");
         Type? exports = helper?.GetType().Assembly.GetType("Celeste.Mod.CollabUtils2.LobbyHelper+ModExports");
         if (exports?.GetCustomAttribute<ModExportNameAttribute>()?.Name != "CollabUtils2.LobbyHelper")
             exports = null;
@@ -28,6 +28,8 @@ internal static class CampaignCatalog {
         var lobbyForMap = Export<Func<string, string?>>("GetLobbyForMap");
         var lobbyForGym = Export<Func<string, string?>>("GetLobbyForGym");
         var isHeartSide = Export<Func<string, bool>>("IsHeartSide");
+        var entrances = CampaignMods.AltEntrances();
+        var knownCollabRules = CampaignMods.KnownCollabRules(helper);
         Dialog.Languages.TryGetValue("schinese", out Language? chinese);
         writer.WriteNumber("catalog_version", Format);
         writer.WriteStartArray("maps");
@@ -36,7 +38,9 @@ internal static class CampaignCatalog {
             string sid = area.SID;
             string? collab = collabFor?.Invoke(sid);
             string? gymLobby = lobbyForGym?.Invoke(sid);
-            string? mapLobby = lobbyForMap?.Invoke(sid);
+            entrances.TryGetValue(sid, out var entrance);
+            var parent = entrance?.ParentSid;
+            string? mapLobby = lobbyForMap?.Invoke(sid) ?? (parent != null ? lobbyForMap?.Invoke(parent) : null);
             bool isLobby = isCollabLobby?.Invoke(sid) == true;
             string? lobby = isLobby ? sid : gymLobby ?? mapLobby;
             string? role = isLobby ? "lobby" : gymLobby != null ? "gym" : mapLobby != null
@@ -53,6 +57,16 @@ internal static class CampaignCatalog {
                 writer.WriteString("collab", collab);
                 writer.WriteString("lobby_sid", lobby);
                 writer.WriteString("lobby_role", role);
+                if (lobby != null && AreaData.Get(lobby) is { } lobbyArea)
+                    writer.WriteString("lobby_name", Bridge.CleanName(lobbyArea.Name, chinese));
+                if (knownCollabRules && role == "heart_side" && nativeMode == 0)
+                    writer.WriteString("clears_lobby_sid", lobby);
+                if (nativeMode == 0 && entrance != null) {
+                    writer.WriteString("panel_sid", entrance.ParentSid);
+                    writer.WriteString("side_label", Bridge.CleanName(entrance.Label, chinese));
+                } else if (nativeMode is 1 or 2) {
+                    writer.WriteString("side_label", nativeMode == 1 ? "B面" : "C面");
+                }
                 writer.WriteStartArray("checkpoints");
                 Bridge.WriteCheckpoints(writer, mode, key => writer.WriteString("name", Bridge.CleanName(key)));
                 writer.WriteEndArray();

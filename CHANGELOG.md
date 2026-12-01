@@ -4,6 +4,9 @@
 
 ## 2026-12-01
 
+- **项目 1.51.0 / Bridge 1.24.0：已加载地图的顺序目标和地图放行。** 控制台支持从运行时目录选择入场、到房间、通关或完成 lobby。主控按 SID 和原生 mode 清点事实，严格的投稿图目标只开放目标与返回 lobby，Heart Side 和 lobby 可在所属范围内探索。支持跨图起点、campaign、具体地图预授权和 Player 申请越界。Alt Sides Helper 的选项显示实际 SID。Collab Utils 2 1.13.6 的 Heart Side 通关可同时验收其 lobby。7A 默认接尾声，也支持只验收 7A 时仍放行原生尾声跳转。续跑保留目标、事实和授权。语义与配置见 [Mod campaign 目标与地图放行](docs/MOD_CAMPAIGN_GOALS.md)。Runtime、OBS 插件及镜像不变，功能在本开发分支验证。
+  验证：标准 Everest 6642 构建 Bridge 与 Runtime，启动器文件版本 1.51.0。隔离实例读取 Alt Sides Helper、Collab Utils 2 和 TempleTrials 的原生目录，实测越界继续存档被拦截、真实入场事件只消费一次、地图申请及批准走主控工具。隔离 Heart Side 关卡原生通关后回到就绪结算面板，同一事件验收两个目标。自动化覆盖顺序结算、尾声、同图不同面、事件重放及落盘失败。
+
 - **项目 1.50.0 / Bridge 1.23.0：导出游戏实际加载的地图目录。** 目录包含 SID、原生 mode、LevelSet、地图名称和各面的检查点。加载 Collab Utils 2 时附带它提供的 lobby 归属、地图类别和 collab ID。可用 `tools/dump_campaign_catalog.py` 在空闲实例读取。此阶段用于准备 Mod 目标配置，官图检查点和已有目标入口继续按原规则运行。Runtime、OBS 插件与容器镜像沿用现有版本。
   验证：标准 Everest 6642 构建 Bridge 与 Runtime，启动器版本为 1.50.0；37 项专项回归通过。隔离实例用实际 Collab Utils 2 加载测试地图，导出 lobby、同一投稿图的 A/B 面和 Heart Side，并逐项对照 11 份官图检查点。
 

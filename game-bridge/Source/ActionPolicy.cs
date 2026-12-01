@@ -44,6 +44,13 @@ internal sealed class ActionPolicy {
     public ActionBlock? CheckMenu(TextMenu.Item item) {
         NoteScene(Engine.Scene);
         string? action = ChapterResetGuard.ActionOf(item);
+        if (MapTaskBoundary.Bound && CampaignMods.TryLobbyAction(item, out var lobbyAction, out var target)) {
+            if (lobbyAction == null) return null;
+            if (target is not { } area || !MapTaskBoundary.Allow(area, SaveData.Instance?.FileSlot))
+                return new("entry_blocked", "map_task.lobby_return", lobbyAction,
+                    "Return destination is unknown or outside the map task scope");
+            action = lobbyAction;
+        }
         bool completed = Engine.Scene is Level { Completed: true };
         if (action == ChapterResetGuard.SettingsAction) {
             // Key bindings, grab mode, assists and the bridge's own mod settings would break input and simulation.

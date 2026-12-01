@@ -160,7 +160,11 @@ internal sealed class StepJob {
 
     // Loading frames do not consume the input plan. They still have to stop a
     // restore job at the first chapter scene, before its remaining menu inputs.
+    private readonly long mapTaskCursor = MapTaskBoundary.Cursor;
+
     public bool CheckChapterLoaded() {
+        if (StopReason == null && MapTaskBoundary.Cursor != mapTaskCursor)
+            StopReason = "map_task_boundary";
         if (StopReason == null && stopOn.Contains("menu_prompt") && ReloadBoundary.LoaderPrompt(Engine.Scene))
             StopReason = "menu_prompt";
         // Owner maintenance can wait through an automatic loader to any scene
@@ -171,21 +175,27 @@ internal sealed class StepJob {
                 (ReloadBoundary.LoaderPrompt(Engine.Scene) || Engine.Scene is Level or IntroVignette or LevelEnter && !Bridge.IsLoading())) {
             StopReason = "chapter_loaded";
         }
-        return StopReason is "chapter_loaded" or "reload_ready" or "menu_prompt";
+        return StopReason is "chapter_loaded" or "reload_ready" or "menu_prompt" or "map_task_boundary";
     }
 
     public bool AllowMapEntry(OuiChapterPanel panel, string? checkpoint) {
-        if (policy.Entry == null) return true;
+        if (policy.Entry == null && !MapTaskBoundary.Bound) return true;
+        return AllowAreaEntry(PanelDestination(panel, checkpoint), SaveData.Instance?.FileSlot);
+    }
+
+    internal static AreaKey PanelDestination(OuiChapterPanel panel, string? checkpoint) {
         // Match StartRoutine's destination resolution without changing the panel.
         AreaKey area = panel.Area;
         int split = checkpoint?.IndexOf('|') ?? -1;
         if (split >= 0) area = AreaData.Get(checkpoint!.Substring(0, split))?.ToKey(area.Mode) ?? area;
-        return AllowAreaEntry(area, SaveData.Instance?.FileSlot);
+        return area;
     }
 
     public bool AllowSaveEntry(SaveData? save, int slot) {
-        if (policy.Entry == null) return true;
-        if (!Check(policy.Entry.CheckSlot(slot))) return false;
+        if (!MapTaskBoundary.AllowSlot(slot))
+            return Check(new("entry_blocked", "target.save_slot", "enter_map", "Save is outside the map task scope", null, slot));
+        if (policy.Entry == null && !MapTaskBoundary.Bound) return true;
+        if (!Check(policy.Entry?.CheckSlot(slot))) return false;
         // File slots hold deserialized data before SaveData.Start initializes
         // the safe fields. Neither reading nor denying may switch the save.
         var session = save?.CurrentSession_Safe ?? save?.CurrentSession;
@@ -216,6 +226,9 @@ internal sealed class StepJob {
     }
 
     public bool AllowAreaEntry(AreaKey area, int? slot) {
+        if (!MapTaskBoundary.Allow(area, slot))
+            return Check(new("entry_blocked", "map_task.scope", "enter_map",
+                "Destination is outside the map task scope", null, new { sid = area.SID, mode = (int)area.Mode }));
         if (policy.Entry == null) return true;
         return Check(policy.Entry.Check(area.SID, slot,
             area.Mode switch { AreaMode.Normal => "A", AreaMode.BSide => "B", _ => "C" }));

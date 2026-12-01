@@ -21,7 +21,7 @@ namespace CelesteAI.Bridge;
 /// 任务完成后回报并恢复对应场景的空闲策略。加载场景自动走完。
 /// </summary>
 internal static class Bridge {
-    public const string Version = "1.23.0";
+    public const string Version = "1.24.0";
     private sealed record ChapterCapture(object? Capture);
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Session, ChapterCapture> chapterCaptures = new();
     private static object captureEpoch = new();
@@ -48,18 +48,25 @@ internal static class Bridge {
     public static bool Frozen => Active && (BridgeRuntime.HoldingReload || reloadBoundaryHeld ||
         (SceneControl.FreezeWhenIdle(Engine.Scene) && job == null && !IsLoading()));
     public static bool OwnsInput => Active && reloadBoundaryHeld || SceneControl.OwnInput(Active, Engine.Scene, job != null);
-    private static bool AdvanceWhenIdle => !reloadBoundaryHeld && (!SceneControl.FreezeWhenIdle(Engine.Scene) || IsLoading());
+    private static bool AdvanceWhenIdle => !reloadBoundaryHeld && !MapTaskBoundary.OutsideCurrentLevel() && (!SceneControl.FreezeWhenIdle(Engine.Scene) || IsLoading());
     private static bool reloadBoundaryHeld;
     public static bool FeedInputThisFrame { get => BridgeRuntime.FeedInputThisFrame; private set => BridgeRuntime.FeedInputThisFrame = value; }
     public static InputFrame CurrentInput { get => BridgeRuntime.CurrentInput; private set => BridgeRuntime.CurrentInput = value; }
     public static bool AllowMenuConfirmation(TextMenu.Item item) =>
         job?.AllowMenuConfirmation(item) ?? true;
     public static bool AllowMapEntry(OuiChapterPanel panel, string? checkpoint) =>
-        job?.AllowMapEntry(panel, checkpoint) ?? true;
-    public static bool AllowSaveEntry(OuiFileSelectSlot slot) =>
-        job?.AllowSaveEntry(slot.SaveData, slot.FileSlot) ?? true;
-    public static bool AllowNewSave(OuiFileSelectSlot slot) => job?.AllowNewSave(slot.FileSlot) ?? true;
-    public static bool AllowAreaEntry(AreaKey area) => job?.AllowAreaEntry(area, SaveData.Instance?.FileSlot) ?? true;
+        job?.AllowMapEntry(panel, checkpoint) ?? (!MapTaskBoundary.Bound ||
+            MapTaskBoundary.Allow(StepJob.PanelDestination(panel, checkpoint), SaveData.Instance?.FileSlot));
+    public static bool AllowSaveEntry(OuiFileSelectSlot slot) {
+        if (job != null) return job.AllowSaveEntry(slot.SaveData, slot.FileSlot);
+        if (!MapTaskBoundary.AllowSlot(slot.FileSlot)) return false;
+        var session = slot.SaveData?.CurrentSession_Safe ?? slot.SaveData?.CurrentSession;
+        if (session?.InArea == true && !MapTaskBoundary.Allow(session.Area, slot.FileSlot)) return false;
+        return true;
+    }
+    public static bool AllowNewSave(OuiFileSelectSlot slot) => !MapTaskBoundary.Bound && (job?.AllowNewSave(slot.FileSlot) ?? true);
+    public static bool AllowAreaEntry(AreaKey area) => job?.AllowAreaEntry(area, SaveData.Instance?.FileSlot) ??
+        MapTaskBoundary.Allow(area, SaveData.Instance?.FileSlot);
     internal static bool NativeAreaEntryEnabled => job?.NativeAreaEntryEnabled == true;
     internal static bool AllowNativeAreaEntry(int slot) => job?.AllowNativeAreaEntry(slot) ?? true;
     internal static void NoteNativeAreaEntry() => job?.NoteNativeAreaEntry();
@@ -106,7 +113,7 @@ internal static class Bridge {
             sfxPausedByUs, lockstepEngaged, presentationModePending, DrawFrameMarker, idleTokens, identity,
             SceneControl.FreezeChapterSelect, SceneControl.FreezeFileSelect, SceneControl.FreezeMainMenu,
             RecordOnlyChapters, RecordingChapterActive, recordingHasFrame, recordingNrt, recordingSid, recordingSide,
-            recordingAudioFailure });
+            recordingAudioFailure, mapTask = MapTaskBoundary.Export() });
         reloadBoundaryHeld = false;
         return data;
     }
@@ -115,6 +122,7 @@ internal static class Bridge {
         using JsonDocument document = JsonDocument.Parse(data);
         JsonElement state = document.RootElement;
         if (state.GetProperty("schema").GetInt32() != 1) throw new InvalidOperationException("Unsupported bridge reload state");
+        if (state.TryGetProperty("mapTask", out var mapTask)) MapTaskBoundary.Restore(mapTask);
         if (state.TryGetProperty("identity", out var identity)) {
             ReloadBoundary.Verify(identity);
         } else {
@@ -554,6 +562,7 @@ internal static class Bridge {
 
     public static void Deactivate() {
         reloadBoundaryHeld = false;
+        MapTaskBoundary.Clear();
         RecordingAudio.Stop();
         if (job != null) {
             job.Cancel();
@@ -607,6 +616,7 @@ internal static class Bridge {
                     (ReferenceEquals(chapterBefore, current) ? atChapterStart : current.Time == 0)
                     ? captureEpoch : null));
             }
+            MapTaskBoundary.SampleScene(Engine.Scene);
             job?.NoteScene(Engine.Scene);
             if (captureThisFrame) {
                 BeginCapturedFrame();
@@ -795,6 +805,7 @@ internal static class Bridge {
                     w.WriteBoolean("create_save", true);
                     w.WriteBoolean("checkpoints", true);
                     w.WriteNumber("campaign_catalog", CampaignCatalog.Format);
+                    w.WriteBoolean("map_task", MapEntryGuard.Available);
                     w.WriteBoolean("load_room_modes", true);
                     w.WriteBoolean("speedrun_practice_room", true);
                     w.WriteBoolean("speedrun_goto_room", true);
@@ -889,6 +900,7 @@ internal static class Bridge {
                 break;
 
             case "activate":
+                if (a.TryGetProperty("map_task", out var taskAdmission)) MapTaskBoundary.Bind(taskAdmission);
                 SceneControl.FreezeChapterSelect = GetBool(a, "freeze_chapter_select", SceneControl.FreezeChapterSelect);
                 SceneControl.FreezeFileSelect = GetBool(a, "freeze_file_select", SceneControl.FreezeFileSelect);
                 SceneControl.FreezeMainMenu = GetBool(a, "freeze_main_menu", SceneControl.FreezeMainMenu);
@@ -900,6 +912,14 @@ internal static class Bridge {
                     Log.Info("bridge activated");
                 }
                 SendObservation(req.Id, a, defaultImage: false);
+                break;
+
+            case "map_task_admission":
+                if (!Active || job != null) throw new InvalidOperationException("map task admission requires an idle active bridge");
+                MapTaskBoundary.Bind(a);
+                if (a.TryGetProperty("watermark", out var watermark))
+                    MapTaskBoundary.Acknowledge(GetString(a, "epoch", ""), watermark.GetInt64());
+                IpcServer.Send(Reply.Ok(req.Id));
                 break;
 
             case "deactivate":
@@ -1383,6 +1403,10 @@ internal static class Bridge {
         }
         if (job != null || Playback.Running) {
             IpcServer.Send(Reply.Error(id, "busy: a step or a playback is already running"));
+            return;
+        }
+        if (MapTaskBoundary.OutsideCurrentLevel()) {
+            IpcServer.Send(Reply.Error(id, "Current Level is outside the map task scope; no input sent"));
             return;
         }
         if (!a.TryGetProperty("inputs", out JsonElement inputs)) {

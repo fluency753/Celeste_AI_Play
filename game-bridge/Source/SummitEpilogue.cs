@@ -21,6 +21,9 @@ internal static class SummitEpilogue {
         return new(save.FileSlot, session.Time, session.StartedFromBeginning, Bridge.RecordedFromChapterStart(session));
     }
 
+    internal static bool IsNativeDestination(Session target, int slot) =>
+        Finishes.TryGetValue(target, out var finish) && finish.Slot == slot;
+
     internal static void Remember(Session target, Finish finish) => Finishes.AddOrUpdate(target, finish);
 
     internal static void Write(Utf8JsonWriter writer, Scene? scene) {

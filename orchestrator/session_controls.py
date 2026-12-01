@@ -550,6 +550,8 @@ class SessionControls:
                                 await self._check_goal()
                                 self.control.mark(row["id"], "submitted", "已停止游戏，正在保存录像")
                             else:
+                                if getattr(self.session, 'map_task', None):
+                                    raise ValueError('地图任务使用原生目标条件')
                                 if row["kind"] == "goal_clear":
                                     self.session.goals.clear()
                                     note = notification('goal_clear', facts="用户已清除自定义目标及停止条件，撤回先前自定义要求；保留主控最初指定的章节范围。", cfg=self.cfg)
@@ -564,6 +566,12 @@ class SessionControls:
                                     self.control.mark(row["id"], "waiting", "目标已生效，正在通知 agent")
                                 else:
                                     self.control.mark(row["id"], "submitted", "目标条件已满足，正在保存录像")
+                        elif row["kind"] == "map_task_entry":
+                            if self.session is None or not getattr(self.session, 'map_task', None):
+                                raise ValueError('当前没有进行中的地图任务')
+                            request = json.loads(row['text'])
+                            await asyncio.to_thread(self.session.resolve_map_entry, request['id'], request['approve'])
+                            self.control.mark(row['id'], 'submitted', '已批准地图申请' if request['approve'] else '已拒绝地图申请')
                         elif row["kind"] == "chapters":
                             if self.session is None or self.session.done or self.chat_only:
                                 raise ValueError("当前没有在试玩，不能改章节")
@@ -701,6 +709,8 @@ class SessionControls:
                             self.control.set_fast(self.fast_mode)
                             self.control.mark(row["id"], "submitted", "Fast 设置已保存，等待模型换轮" if self.turn_active else "Fast 设置已保存，下次模型请求生效")
                         elif row['kind']=='cutscene_mode':
+                            if getattr(self.session, 'map_task', None):
+                                raise ValueError('地图任务由 Player 操作剧情与路线')
                             if row['text'] == 'agent' and not getattr(self.session, 'cutscene_tool', True):
                                 raise ValueError('本次运行没有开放剧情工具，剧情由主控自动跳过')
                             if row['text'] == 'agent' and not getattr(self.session, 'story_input_supported', True):
@@ -754,6 +764,12 @@ class SessionControls:
                                 raise RuntimeError('游戏操作已归还并保持暂停，但模型中断未确认：' + str(interrupt_error)) from interrupt_error
                             self.control.mark(row["id"], "submitted", "当前动作已结束，试玩已暂停")
                         elif row["kind"] == "resume":
+                            if reason := getattr(self.session, '_map_task_scope_fault', None):
+                                raise ValueError(reason)
+                            if getattr(self.session, '_map_task_sync_fault', None):
+                                await asyncio.to_thread(self.session.recheck_map_task)
+                                if reason := (self.session._map_task_sync_fault or getattr(self.session, '_map_task_scope_fault', None)):
+                                    raise ValueError(reason)
                             if self.token_drift is not None and self.token_drift.unknown:
                                 raise ValueError('Token 推进执行范围未确认，请先人工核验 token_drift.json；保持暂停，不自动重放。')
                             if getattr(self, '_bridge_reload_failed', False):
@@ -969,13 +985,14 @@ class SessionControls:
                 and type(getattr(self.cfg, 'save_slot', None)) is int)
 
     def _cutscene_status(self):
-        return {'cutscene_control':getattr(self.session, 'cutscene_tool', True),
+        return {'cutscene_control':getattr(self.session, 'cutscene_tool', True) and not getattr(self.session, 'map_task', None),
                 'cutscene_mode':self.control.cutscene_preference() or self.cfg.cutscene_mode}
 
     def _chapter_status(self):
         if self.session is None or not hasattr(self.session, "chapter_plan") or self.chat_only:
             return {"chapters_control": False}
-        return {"chapters_control": not self.session.done, "chapter_plan": self.session.chapter_plan()}
+        return {"chapters_control": not self.session.done and not getattr(self.session, 'map_task', None),
+                "chapter_plan": self.session.chapter_plan()}
 
     def _goal_status(self):
         if self.session is None or not hasattr(self.session, "goals"):

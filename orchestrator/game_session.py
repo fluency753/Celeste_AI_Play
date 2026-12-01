@@ -430,6 +430,7 @@ class GameSession:
         self._stop_confirmation = None
         self._stop_motion_revision = 0
         self.goals = GoalManager(run_dir)
+        self.map_task = getattr(cfg, '_map_task_runtime', None)
         self._goal_progress = {}
         self._entered_level = False
         self.start_sid: str | None = None
@@ -553,8 +554,10 @@ class GameSession:
         self.client.after_step = self._after_step
         self.client.cancel_check = lambda: self.goals.immediate or (self.goals.stop_motion.is_set() and self.done_reason != "章节完成") or (self._token_advancing and (self._token_cancel.is_set() or not self.token_guard()))
         from .chapter_recording import menu_options
+        task = getattr(self, "map_task", None)
         reply = self.client.call("activate", entities=False, tiles=False, continuous_music=self.cfg.continuous_music,
-                                 **menu_options(self.cfg))
+                                 **menu_options(self.cfg),
+                                 **({'map_task': task.admission()} if task else {}))
         obs = reply["obs"]
         self._restore_held_input(obs.get("frame"))
         if self.cfg.token_drift and self.token_menu is not None:
@@ -578,6 +581,8 @@ class GameSession:
         if self.speedrun_target_ticks is not None and slot is None:
             raise RuntimeError('整章速通计时目标需要已核实的存档槽位')
         self.cfg.save_slot = slot
+        if task:
+            self._commit_map_task(obs, connecting=True)
         if getattr(self.cfg, 'resume_pending', False) and not self.chapter_finished and self._at_planned_epilogue(obs):
             self._navigation = ChapterNavigation.start([self.piece, *self.chapter_queue], pending=True)
         self._restore_transition_wait(obs)
@@ -607,21 +612,25 @@ class GameSession:
             # 续跑追加了新计划：上一个计划最后那段会话的计时不累加进新计划的第一截（没开过计划外地图时两项都是 0）
             self.metrics.update(plan_banked_ticks=0, plan_session_ticks=0)
         self._note_map(obs)
-        if self.speedrun_target_ticks is None:
+        if getattr(self, 'map_task', None):
+            self._pending_complete = False
+        elif self.speedrun_target_ticks is None:
             self._pending_complete = (self._pending_complete or bool((obs.get('level') or {}).get('completed'))) \
                 and not self._in_detour() and not self._invalid_speedrun_time(obs)
         else:
             self._pending_complete = (self._pending_complete and not self._in_detour()
                                       and self._qualified_speedrun_ticks() is not None
                                       and (obs.get('scene') != 'Level' or bool((obs.get('level') or {}).get('completed'))))
-        if self.cfg.play_scope != 'visited' and self.piece is None and not self.chapter_finished:        # 没指定章节（进入选章页当前选中的章节）：按游戏里的章节整章玩
+        if self.cfg.play_scope not in ('visited', 'map_task') and self.piece is None and not self.chapter_finished:        # 没指定章节（进入选章页当前选中的章节）：按游戏里的章节整章玩
             chapter = next((i for i, s in CHAPTER_SIDS.items() if s == (obs.get('level') or {}).get('sid')), None)
             if chapter is not None:
                 self.piece = Piece(chapter)
         parked_menu = getattr(self.cfg, '_parked_source', None) and self._at_chapter_menu(obs)
         timed_result = self.speedrun_target_ticks is not None and self._timed_finish(obs) is not None
         timed_menu = self.speedrun_target_ticks is not None and self._at_chapter_menu(obs)
-        if obs.get("scene") != "Level" and not (self._summit_source(obs) or self._planned_epilogue(obs)) and not parked_menu and not timed_menu and not timed_result and not self._speedrun_retry_ending(obs) and not (self.cfg.cutscene_mode == 'agent' and (
+        task_settlement = task and task.state.get('settling') and obs.get('scene') in END_SCENES | {'LevelExitToLobby'}
+        task_loader = task and obs.get('scene') in {'LevelEnter', 'IntroVignette', 'LevelLoader'}
+        if obs.get("scene") != "Level" and not (task_settlement or task_loader) and not (self._summit_source(obs) or self._planned_epilogue(obs)) and not parked_menu and not timed_menu and not timed_result and not self._speedrun_retry_ending(obs) and not (self.cfg.cutscene_mode == 'agent' and (
                 story_pending(obs) or ((self._pending_complete or self.chapter_finished or self._in_detour()) and obs.get('scene') in END_SCENES)
                 or (obs.get('scene') == 'Overworld' and (obs.get('menu') or {}).get('current') in {'OuiChapterSelect','OuiChapterPanel'}))):
             raise RuntimeError(f"当前不在关卡内（scene={obs.get('scene')}），请先进入存档")
@@ -717,6 +726,9 @@ class GameSession:
             if not getattr(self, 'map_entry_set_supported', False) or self.cfg.visited_maps is None or self.cfg.save_slot is None:
                 raise ActError('自由探索地图许可尚未核定或桥接不支持，未发送输入')
             return step_options(self.cfg, maps=self.cfg.visited_maps, slot=self.cfg.save_slot)
+        if getattr(self, 'map_task', None):
+            self._flush_map_task_admission()
+            return step_options(self.cfg, slot=self.cfg.save_slot)
         piece = self.navigation.target
         chapter = piece.chapter if piece else self.cfg.chapter
         if (chapter is not None or self.cfg.save_slot is not None) and not self.entry_guard_supported:
@@ -901,6 +913,10 @@ class GameSession:
             self._remember_held_input(args, reply, before_obs=before_obs)
         self._note_first_goal_entry(reply.get('obs') or {})
         self._save_transition_wait(reply.get('obs') or {})
+        if getattr(self, 'map_task', None) and obs:
+            self._commit_map_task(obs)
+            if reason := (getattr(self, '_map_task_scope_fault', None) or getattr(self, '_map_task_sync_fault', None)):
+                result['map_task_fault'] = reason
 
     def _remember_held_input(self, args: dict, reply: dict, *, before_obs=None) -> None:
         """桥接每次推进之后：记下最后真正喂给游戏的那一帧按键（主控的自动推进也算），并存进运行目录供续跑接上。
@@ -1290,7 +1306,8 @@ class GameSession:
             reload_observation = getattr(self, 'reload_observation_required', False)
             if not reload_observation and not self.done:
                 self._note_first_goal_entry(obs)
-            may_advance = not reload_observation and not self.done and not self.goals.stop_motion.is_set()
+            may_advance = (not reload_observation and not self.done and not self.goals.stop_motion.is_set()
+                           and not getattr(self, '_map_task_scope_fault', None) and not getattr(self, '_map_task_sync_fault', None))
             level = obs.get('level') or {}
             if (may_advance and self.cfg.cutscene_mode == 'agent' and obs.get('input_format') != 'celeste_tas'
                     and (level.get('skippingCutscene') or story_pending(obs)
@@ -1678,7 +1695,7 @@ class GameSession:
             reason = result["stop"]
             if result.get("stiffness_interrupted") or result.get('token_boundary_limited'):
                 break                      # 僵直被死亡、换房等打断：这次 act 的按键（含自动重试）都不执行
-            if (self.done or retry is None or attempt >= retry.max or reason not in retry.on
+            if (self.done or result.get('map_task_fault') or retry is None or attempt >= retry.max or reason not in retry.on
                     or not obs.get("controllable") or (obs.get("level") or {}).get("room") != start_room):
                 break
             # 在零网络沙箱里运行智能体的重算程序，它应当改写同一个计划文件
@@ -1932,7 +1949,7 @@ class GameSession:
                 if used < len(locations):result['input_cursor']['next_location'] = locations[used]
                 elif source.get('following_location'):result['input_cursor']['next_location'] = source['following_location']
                 result['remaining_inputs'] = tas.compress(frames[used:])
-            if (result.get('stop') in {'recording_boundary', 'native_transition'} or result.get('token_boundary_limited')) and plan.input_format != 'celeste_tas':
+            if (result.get('stop') in {'recording_boundary', 'native_transition', 'map_task_boundary'} or result.get('token_boundary_limited')) and plan.input_format != 'celeste_tas':
                 result['remaining_inputs']=tas.compress(frames[result.get('consumed',0):])
             if self.sim_energy and not skipped:
                 from .sim_assist import moving_frames
@@ -1952,6 +1969,8 @@ class GameSession:
                              decisions=1 if attempt == 0 else 0)
 
             auto_frames, notes = 0, list(resumed)
+            if result.get('map_task_fault'):
+                notes.append(result['map_task_fault'])
             if result['stop'] == 'native_transition' and summit_epilogue_source(obs):
                 notes.append('游戏已从山顶片尾原生衔接尾声，剩余输入没有执行。')
                 if not self.done and (self._invalid_speedrun_time(obs) or
@@ -1975,7 +1994,7 @@ class GameSession:
             ending_agent = self._ending_agent       # 片尾已交给智能体：主控不再自动推进
             # 计划外地图的片尾交给了智能体，或智能体自己打开了暂停菜单（auto 模式开了计划外地图）：同样不自动推进
             handed = ending_agent or self._detour_agent or self._agent_menu(obs)
-            if not handed and not respawn_handover and result['stop'] not in BLOCK_STOPS | {'native_transition'} and plan.input_format != 'celeste_tas' and not self.done and (self.cfg.cutscene_mode == 'agent' or not self.chapter_finished) and not self.goals.stop_motion.is_set() and (not self._agent_controls(obs)
+            if not handed and not respawn_handover and not result.get('map_task_fault') and result['stop'] not in BLOCK_STOPS | {'native_transition', 'map_task_boundary'} and plan.input_format != 'celeste_tas' and not self.done and (self.cfg.cutscene_mode == 'agent' or not self.chapter_finished) and not self.goals.stop_motion.is_set() and (not self._agent_controls(obs)
                     or story_pending(obs)):
                 obs, image, auto_frames, more = self._auto_advance(obs, image)
                 notes.extend(more)        # 接在执行前的说明（续推剧情、思考僵直）后面，不覆盖它们
@@ -2561,6 +2580,8 @@ class GameSession:
     def _before_advance(self) -> None:
         """推进游戏之前的检查（录制时由 run.py 设成"确认游戏窗口没有最小化"）；出错不影响游玩。"""
         self._require_reload_observation()
+        if reason := (getattr(self, '_map_task_scope_fault', None) or getattr(self, '_map_task_sync_fault', None)):
+            raise ActError(reason)
         if getattr(self, 'speedrun_recording_uncertain', False):
             raise ActError('开录状态待核验，游戏保持冻结；请正常续跑恢复交接。')
         if self.before_advance is not None:
@@ -2647,6 +2668,8 @@ class GameSession:
         return values
 
     def set_goal(self, spec, *, wait_for_entry=False):
+        if getattr(self, 'map_task', None):
+            raise ValueError('运行时地图任务使用原生证据，不使用文字目标')
         from .goals import validate_goal
         spec = validate_goal(spec)
         wait_for_entry = wait_for_entry or not getattr(self, '_entered_level', True)
@@ -2814,6 +2837,8 @@ class GameSession:
             return obs,reply.get('image'),info
 
     def finish_goal(self, goal: str, evidence: str) -> dict:
+        if getattr(self, 'map_task', None):
+            raise ActError('地图任务的进度由游戏事件核验')
         if not isinstance(evidence, str) or not 1 <= len(evidence.strip()) <= 1000:
             raise ActError('请用 1～1000 字说明目标达成的具体依据')
         if not isinstance(goal, str) or not 1 <= len(goal.strip()) <= 4000:
@@ -3371,7 +3396,7 @@ class GameSession:
                 wait = getattr(self, '_transition_wait', None)
                 if wait is None or type(e.get('frame')) is not int or e['frame'] >= wait.start_frame:
                     self._transition_wait = None
-            elif e["type"] == "complete":
+            elif e["type"] == "complete" and not getattr(self, "map_task", None):
                 if self._requires_single_run() and (e.get('detail') == 'invalid_chapter_time'
                                                     or self._invalid_speedrun_time(obs)):
                     continue
@@ -3387,7 +3412,76 @@ class GameSession:
                         self._persist_completion_pending()
                 else:self._chapter_complete()
 
+    def request_map_entry(self, sid, mode, reason):
+        with self.lock:
+            if not self.map_task or self.done:
+                raise ValueError('当前没有进行中的地图任务')
+            return self.map_task.request({'sid': sid, 'mode': mode}, reason)
+
+    def resolve_map_entry(self, request_id, approve):
+        with self.lock:
+            if not self.map_task or self.done:
+                raise ValueError('当前没有进行中的地图任务')
+            request = self.map_task.resolve(request_id, approve)
+            self._map_task_admission_dirty = True
+            self._flush_map_task_admission()
+            return request
+
+    def _flush_map_task_admission(self):
+        if getattr(self, '_map_task_admission_dirty', False):
+            self.client.call('map_task_admission', **self.map_task.admission())
+            self._map_task_admission_dirty = False
+
+    def recheck_map_task(self):
+        with self.lock:
+            obs = self.client.call('observe', image=False, entities=False, tiles=False)['obs']
+            self._commit_map_task(obs)
+
+    def _pause_map_task(self, reason):
+        from .control import RunControl
+        RunControl(self.run_dir).enqueue('pause', json.dumps({'pause_fault': {
+            'category': 'state_verification', 'reason': reason}}, ensure_ascii=False))
+
+    def _commit_map_task(self, obs, *, connecting=False):
+        try:
+            self._record_map_task(obs, connecting=connecting)
+        except (OSError, RuntimeError) as exc:
+            if connecting:
+                raise
+            reason = f'地图事件暂未核对完成，已停止后续推进。{exc}'
+            if not getattr(self, '_map_task_sync_fault', None):
+                self._map_task_sync_fault = reason
+                self._pause_map_task(reason)
+        else:
+            self._map_task_sync_fault = None
+
+    def _record_map_task(self, obs, *, connecting):
+        from .map_task import Map
+        task = self.map_task
+        changed = task.observe(obs)
+        level = obs.get('level') if obs.get('scene') == 'Level' else None
+        if level and 'mode' in level:
+            current = Map.read(level)
+            previous = task.state.get('settling') or (task.state.get('last_match') or {}).get('map')
+            if (current not in task.allowed() and previous != current.json()
+                    and not obs.get('summitEpilogue')):
+                reason = f'游戏已切换到范围外地图 {current.sid}（mode {current.mode}），已停止后续推进'
+                if connecting:
+                    raise ActError(reason)
+                if not getattr(self, '_map_task_scope_fault', None):
+                    self._map_task_scope_fault = reason
+                    self._pause_map_task(reason)
+                return
+        if changed:
+            self._map_task_admission_dirty = True
+        self._flush_map_task_admission()
+        if task.state['completed'] and not self.done:
+            self._mark_done('地图目标达成')
+
     def _commit_completion(self, obs):
+        if getattr(self, 'map_task', None):
+            self._commit_map_task(obs)
+            return
         if source := self._summit_source(obs):
             self._commit_summit_exit(obs, source)
             return
@@ -4164,6 +4258,8 @@ class GameSession:
 
     def chapter_plan(self) -> dict:
         """控制台显示用：已完成、正在玩与之后要玩的段（[章节, 段]），以及章节编号的简表（兼容旧页面）。"""
+        if getattr(self, 'map_task', None):
+            return {'play_scope': 'map_task', 'map_task': self.map_task.status(), 'remaining': [], 'completed': []}
         table = self._table
         done = [list(s) for split in (self.metrics.state.splits or []) for s in split_segments(split, table)]
         queue = [list(s) for s in self._rest_of_piece() + segments_of(self.chapter_queue, table)]

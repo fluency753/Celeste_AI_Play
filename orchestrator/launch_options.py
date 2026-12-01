@@ -36,6 +36,7 @@ DEFAULTS = {
     "engine": "claude", "provider": "anthropic", "model": "opus", "effort": "high", "agent": "",
     "mode": SPEEDRUN, "live": False, "sim": None, "sim_assist": False, "stiffness": False, "token_drift": False, "formal_thought": False, "save_context": True, "collision_image": None, "playback": False, "record": True,
     "hud_mod": None, "study": True, "limit_planning": False, "continuous_music": None, "keep_obs_open": False,
+    "map_task": None,
     "start_paused": False, "quota_wait": True, "allow_chapter_reset": False, "cutscene_mode": "auto", "chapters": [0], "segments": None,
     "sides": [],      # 另外要玩的 B／C 面（整章）：[[章节编号, "B"], ...]；空 = 只玩 A 面（命令与原来相同）
     "action_permissions": None, "allow_detour": False,
@@ -162,6 +163,12 @@ def normalize(options: dict) -> dict:
         raise ValueError("连续播放音乐须为开、关或默认")
     if o["cutscene_mode"] not in ("auto", "agent"):
         raise ValueError("剧情处理须为自动跳过或交给智能体")
+    if o['map_task'] is not None:
+        from .map_task import validate_task
+        o['map_task'] = validate_task(o['map_task'])
+        if o['speedrun_target_seconds'] is not None or o['allow_detour']:
+            raise ValueError('地图任务须关闭整章速通时间目标和旧版计划外地图开关')
+        o.update(chapters=[0], sides=[], segments=None, cutscene_mode='agent')
     chapters = o["chapters"]
     o["sides"] = normalize_sides(o["sides"])
     # 只选 B／C 面时 A 面可以一章都不选
@@ -199,6 +206,8 @@ def normalize(options: dict) -> dict:
     if save["create"] and (save["slot"] is not None or not o["chapters"] or o["chapters"][0] != 0
                            or (o.get("segments") and o["segments"][0] != [0, 0])):
         raise ValueError("新建存档只能从序章开始，且不指定槽位")
+    if o['map_task'] is not None and (save['slot'] is None or save['create']):
+        raise ValueError('地图任务须选择现有存档')
     save["name"] = save["name"].strip()
     o["save"] = save
     minutes = o["max_minutes"]
@@ -294,7 +303,9 @@ def build(options: dict, profile: str | None = None) -> list[str]:
     argv.append("--playback" if o["playback"] else "--no-playback")
     argv.append("--record" if o["record"] else "--no-record")
     argv.append("--hud-mod" if o["hud_mod"] else "--no-hud-mod")
-    if o.get("segments"):
+    if o['map_task'] is not None:
+        argv += ['--map-task', json.dumps(o['map_task'], ensure_ascii=False, separators=(',', ':'))]
+    elif o.get("segments"):
         argv += ["--segments", segments_arg(o["segments"])]
     elif o["sides"]:
         argv += ["--chapters", chapters_arg(o["chapters"], o["sides"])]
@@ -463,6 +474,9 @@ def config_for(options: dict, profile: str | None = None):
         cfg.plan = pieces_of([tuple(s) for s in o["segments"]], cfg.checkpoints)
     from .segments import Piece, apply_summit_epilogue
     apply_summit_epilogue(cfg, o['summit_epilogue'])
+    if o['map_task'] is not None:
+        cfg.map_task, cfg.play_scope = o['map_task'], 'map_task'
+        cfg.chapter = cfg.chapters = cfg.plan = None
     cfg.speedrun_summit_epilogue = cfg.speedrun_target_ticks is not None and cfg.plan == [Piece(7), Piece(8)]
     cfg.study, cfg.study_minutes = o["study"], o["study_minutes"]
     cfg.kb_deny = list(o["kb_deny"])

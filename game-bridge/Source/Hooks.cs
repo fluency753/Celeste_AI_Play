@@ -186,8 +186,9 @@ internal static class Hooks {
     }
     private delegate void OrigLevelEnter(Session session, bool fromSaveData);
     private static void OnLevelEnter(OrigLevelEnter orig, Session session, bool fromSaveData) {
-        if (Bridge.NativeAreaEntryEnabled && session != null &&
-                SummitEpilogue.FromCredits(summitCreditsSource, session, fromSaveData) is { } finish) {
+        if (session != null && SummitEpilogue.FromCredits(summitCreditsSource, session, fromSaveData) is { } finish &&
+                (Bridge.NativeAreaEntryEnabled || (summitCreditsSource is { } source &&
+                    MapTaskBoundary.AllowNativeRoute(source.Session.Area, session.Area, finish.Slot)))) {
             if (!Bridge.AllowNativeAreaEntry(finish.Slot)) return;
             orig(session, fromSaveData);
             if (Engine.Instance.nextScene is LevelEnter enter && ReferenceEquals(enter.session, session)) {

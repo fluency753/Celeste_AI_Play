@@ -64,6 +64,7 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
     goal_args = ap.add_mutually_exclusive_group()
     goal_args.add_argument("--goal", metavar="TEXT", help="启动时登记本次试玩的文字目标")
     goal_args.add_argument("--goal-file", type=Path, metavar="JSON", help="从 UTF-8 JSON 登记试玩目标和自动停止条件")
+    goal_args.add_argument("--map-task", help="按已加载地图设置范围与顺序目标（JSON）")
     ap.add_argument("--mode", choices=["speedrun", "explore"], default=None,
                     help="游玩模式（二选一）：speedrun 速通模式（Claude 执行器默认）：完整知识库，可选是否开放预置模拟器；"
                          "explore 探索模式（原生 GPT 默认）：只有基本操作与工具说明，不开放模拟器文件，可选限额短路线预测。"
@@ -316,15 +317,29 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
         setattr(cfg,key, value if value is not None else previous['state'].get(key,False) if previous else default)
     from .action_policy import ActionPermissions, configure, permissions_from_state
     cfg.play_scope=args.scope or (previous['state'].get('play_scope','chapter') if previous else 'chapter')
+    saved_task = previous['state'].get('map_task') if previous else None
+    if args.map_task or saved_task:
+        from .map_task import validate_task
+        try:
+            cfg.map_task = validate_task(json.loads(args.map_task) if args.map_task else saved_task)
+        except ValueError as exc:
+            ap.error(str(exc))
+        if previous and saved_task != cfg.map_task:
+            ap.error('地图任务续跑须沿用原任务')
+        if (args.scope or args.chapter is not None or args.chapters or args.segments or args.create_save
+                or args.allow_detour or args.cutscene_mode == 'auto' or args.goal or args.goal_file
+                or args.speedrun_target_ticks is not None or args.completion_policy == 'continue'):
+            ap.error('地图任务使用独立范围、条件及 agent 剧情操作')
+        cfg.play_scope = 'map_task'
     choosing_visited = cfg.play_scope == 'visited' and (not previous or previous['state'].get('play_scope') != 'visited')
     from .play_scope import completion_policy
-    cfg.completion_policy = completion_policy(cfg.play_scope, args.completion_policy if args.completion_policy is not None else
+    cfg.completion_policy = completion_policy("chapter" if cfg.map_task else cfg.play_scope, args.completion_policy if args.completion_policy is not None else
         previous['state'].get('completion_policy') if previous and not choosing_visited else None)
     permissions = ActionPermissions()
     if previous:
         from .control import RunControl
         permissions = permissions_from_state(previous['state'], RunControl(previous['dir']).action_permissions_preference())
-    if choosing_visited:
+    if choosing_visited or (cfg.map_task and not previous):
         permissions = permissions.update({'restart_chapter':True, 'return_to_map':True})
     if args.allow_chapter_reset is not None:
         permissions = ActionPermissions.legacy(args.allow_chapter_reset)
@@ -339,7 +354,7 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
         previous_detour = RunControl(previous['dir']).detour_preference()
         if previous_detour is None:
             previous_detour = bool(previous['state'].get('allow_detour', False))
-    if cfg.play_scope == 'visited':
+    if cfg.play_scope in ('visited', 'map_task'):
         if args.allow_detour:
             raise SystemExit('已到访地图自由探索不使用计划，不需要 --allow-detour')
         cfg.allow_detour = False
@@ -358,7 +373,7 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
     if previous and args.cutscene_mode is None:
         from .control import RunControl
         cfg.cutscene_mode=RunControl(previous['dir']).cutscene_preference() or cfg.cutscene_mode
-    if cfg.play_scope == 'visited' or cfg.completion_policy == 'continue':
+    if cfg.play_scope in ('visited', 'map_task') or cfg.completion_policy == 'continue':
         if args.cutscene_mode == 'auto':
             raise SystemExit('自由探索或通关后继续须使用 agent 剧情模式，由智能体操作结算与选章')
         cfg.cutscene_mode = 'agent'
@@ -368,6 +383,8 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
         if args.chapters or args.segments:
             raise SystemExit('已到访地图自由探索不使用 --chapters 或 --segments 顺序计划')
     cfg.save_slot = args.save_slot if args.save_slot is not None else previous['state'].get('save_slot') if previous else None
+    if cfg.map_task and (cfg.save_slot is None or previous and cfg.save_slot != previous['state'].get('save_slot')):
+        ap.error('地图任务须指定已有存档槽位，续跑沿用原槽位')
     if cfg.play_scope == 'visited' and cfg.save_slot is None:
         raise SystemExit('已到访地图自由探索须显式指定 --save-slot')
     if cfg.save_slot is not None and (cfg.save_slot < 0 or args.create_save):
@@ -578,14 +595,14 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
         if old_metrics.get('chapter_time_valid') is False and old_metrics.get('chapter'):
             cfg.resume_practice_map = (old_metrics['chapter'], old_metrics.get('chapter_side') or 'A')
         # 分类事实与当前许可独立。旧记录仍可由原开关或已记录的绕行身份/成绩恢复。
-        cfg.resume_detour_classifying = cfg.play_scope != 'visited' and bool(
+        cfg.resume_detour_classifying = cfg.play_scope not in ('visited', 'map_task') and bool(
             previous['metrics'].get('detour_classifying') or previous['metrics'].get('detour')
             or previous['metrics'].get('detours') or state.get('allow_detour'))
         if cfg.play_scope == 'visited':
             if cfg.save_slot is None or cfg.save_slot != state.get('save_slot'):
                 raise SystemExit('已到访地图自由探索续跑须沿用原存档槽位')
             cfg.visited_maps = state.get('visited_maps') if state.get('play_scope') == 'visited' else None
-        if cfg.play_scope == 'visited':
+        if cfg.play_scope in ('visited', 'map_task'):
             cfg.plan = cfg.chapters = None
             cfg.chapter = None
             cfg.resume_pending = False
@@ -765,6 +782,8 @@ def write_run_state(run_dir: Path, cfg: RunConfig, session_id: str | None, previ
         state['machine_settings_origin'] = cfg._machine_settings_origin
     from .segments import Piece
     current_plan = cfg.plan or [Piece(c) for c in (cfg.chapters or ([] if cfg.chapter is None else [cfg.chapter]))]
+    if getattr(cfg, 'map_task', None):
+        state['map_task'] = cfg.map_task
     state['navigation_remaining'] = [] if cfg.play_scope == 'visited' else [p.row() for p in map(Piece.of,current_plan)]
     state.update({key:getattr(cfg,key) for key in ('recording_mode','freeze_chapter_select','freeze_file_select','freeze_main_menu')})
     state['pause_callback_command'] = cfg.pause_callback_command
@@ -814,6 +833,8 @@ def make_run_dir(agent: str) -> Path:
 def startup_step_options(client, cfg):
     """Bind visited permissions from native save facts before any entry input."""
     from .action_policy import step_options
+    if getattr(cfg, 'map_task', None):
+        return step_options(cfg, slot=cfg.save_slot, departure=True)
     if getattr(cfg, 'play_scope', 'chapter') != 'visited':
         return step_options(cfg, departure=True)
     if type(cfg.save_slot) is not int or cfg.save_slot < 0:
@@ -868,9 +889,10 @@ def enter_save(cfg: RunConfig, recorder: Recorder | None = None, *, player=True)
     if getattr(cfg, 'play_scope', 'chapter') == 'visited' and client.call('hello').get('map_entry_set') is not True:
         client.close()
         raise RuntimeError('已到访地图自由探索需要支持地图集合门禁的新版桥接；未发送游戏输入')
-    client.call('activate', **menu_options(cfg))
+    task = getattr(cfg, '_map_task_runtime', None)
+    client.call('activate', **menu_options(cfg), **({'map_task': task.admission()} if task else {}))
     def navigate(**options):
-        if getattr(cfg, 'play_scope', 'chapter') == 'visited' or let_player_navigate:
+        if task or getattr(cfg, 'play_scope', 'chapter') == 'visited' or let_player_navigate:
             return load_save_and_freeze(client, cfg.save, save_slot=cfg.save_slot, **options)
         # 计划里有 B／C 面时明确给出第一截的面：菜单宏在面板里选面、从开头进入并核对面（只有 A 面时与原来相同）
         from .segments import plan_has_sides
@@ -888,7 +910,8 @@ def enter_save(cfg: RunConfig, recorder: Recorder | None = None, *, player=True)
                 client.before_step = recorder.before_step
             obs = navigate(menu_speed=1)
         elif recorder is not None:
-            to_file_select(client)
+            if not task:
+                to_file_select(client)
             recorder.call = client.call
             recorder.start()
             if getattr(cfg,'recording_mode','continuous') == 'chapter':
@@ -1026,6 +1049,9 @@ def check_resume_position(cfg: RunConfig) -> bool:
         if cfg.play_scope == 'visited' and client.call('hello').get('map_entry_set') is not True:
             raise SystemExit('已到访地图自由探索需要支持地图集合门禁的新版桥接；未发送游戏输入')
         obs = client.call("observe", image=False, entities=False, tiles=False)["obs"]
+        if getattr(cfg, 'map_task', None):
+            save = obs.get('save') or {}
+            return (save.get('name'), save.get('slot')) == (cfg.save, cfg.save_slot)
         if getattr(cfg, '_parked_source', None):
             from .parked_run import stable_menu
             save = obs.get('save') or {}
@@ -1220,7 +1246,7 @@ async def run_async(cfg: RunConfig, args: argparse.Namespace, run_dir: Path, tok
 async def _run_session(cfg: RunConfig, args: argparse.Namespace, run_dir: Path, token: str | None,
                        previous: dict | None, study: KbStudy | None, metrics: Metrics,
                        recorder: Recorder | None = None, prepared: dict | None = None) -> dict:
-    if previous and getattr(args, 'initial_goal', None) is None and (previous["dir"] / "goal.json").exists():
+    if previous and not getattr(cfg, 'map_task', None) and getattr(args, 'initial_goal', None) is None and (previous['dir'] / 'goal.json').exists():
         previous_goal = json.loads((previous["dir"] / "goal.json").read_text(encoding="utf-8"))
         if not previous_goal.get("reached") and not previous_goal.get("completion_report"):
             shutil.copy2(previous["dir"] / "goal.json", run_dir / "goal.json")
@@ -1357,7 +1383,7 @@ async def _run_connected_session(cfg, args, run_dir, token, previous, study, met
             from .action_policy import permissions_for
             RunControl(run_dir).set_action_permissions(permissions_for(cfg).snapshot())
             RunControl(run_dir).set_detour(bool(getattr(cfg, 'allow_detour', False)))
-        if cfg.play_scope == 'visited':
+        if cfg.play_scope in ('visited', 'map_task'):
             # The save-bound authorization is committed by connect before any input.
             # Publish its run-state owner first; session identity is finalized below.
             write_run_state(run_dir, cfg, None, previous)
@@ -1465,7 +1491,9 @@ async def _run_connected_session(cfg, args, run_dir, token, previous, study, met
             session.before_advance = recording_guard(recorder, run_dir)
             if deferred_recording:
                 session.mark_speedrun_recording()
-        if args.no_agent:
+        if getattr(session, 'done', False):
+            reason = session.done_reason
+        elif args.no_agent:
             print("[run] --no-agent：工具服务已就绪，按 Ctrl+C 结束", flush=True)
             await web_task
             reason = "手动结束"
@@ -1593,9 +1621,11 @@ async def _run_connected_session(cfg, args, run_dir, token, previous, study, met
         summary = None
         try:
             summary = metrics.snapshot()
+            if task := getattr(cfg, '_map_task_runtime', None):
+                summary['map_task'] = task.status()
             goal = session.goals.snapshot()
             summary.update(stop_reason=goal["stop_reason"] if goal.get("completion_report") else reason,
-                           completed=session.done and session.done_reason in ("章节完成", "分段完成"),
+                           completed=session.done and session.done_reason in ("章节完成", "分段完成", "地图目标达成"),
                            user_stopped=session.user_stopped, agent_stop=getattr(session, "agent_stop", None), goal=goal,
                            chapters=cfg.chapters, splits=metrics.state.splits or [],
                            plan=[p.row() for p in cfg.plan] if cfg.plan else None,
@@ -1932,6 +1962,22 @@ def _main(cfg, args) -> int:
     from .runtimes import runtime
     token = None if args.no_agent else runtime(cfg.engine).token(cfg)
     run_dir = make_run_dir(cfg.agent)
+    if getattr(cfg, 'map_task', None):
+        from tools.bridge_client import BridgeClient
+        from .campaign_catalog import read_catalog
+        from .map_task import MapTask
+        if hello.get('map_task') is not True:
+            raise RuntimeError('地图任务需要支持持久范围和原生目标事件的 Bridge')
+        client = BridgeClient(port=cfg.bridge_port, timeout=30)
+        try:
+            catalog = read_catalog(client)
+        finally:
+            client.close()
+        run_dir.mkdir(parents=True, exist_ok=True)
+        write_json(run_dir / 'campaign_catalog.json', catalog, indent=2)
+        if previous:
+            shutil.copyfile(previous['dir'] / 'map_task.json', run_dir / 'map_task.json')
+        cfg._map_task_runtime = MapTask(cfg.map_task, catalog, run_dir, cfg.save_slot)
     run_log.attach(run_dir)   # Timestamped copy of this process's output, including what came before.
     from .pause_callback import owner
     callback = owner(cfg, run_dir, args.previous['dir'] if args.previous else None)

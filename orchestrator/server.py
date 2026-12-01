@@ -413,6 +413,8 @@ def build_server(session: GameSession, study: KbStudy | None = None, *, catalog:
                                + describe_obs(visible_obs, full_room=True, effort=header_line(), explore=explore, compact_context=True, file_context=file_context)
                                + "\n\n" + context
                                + ("\n" + ws_note if session.workspace and not file_context else ""))
+                if task := getattr(session, 'map_task', None):
+                    content.append('当前地图目标状态\n' + json.dumps(task.status(), ensure_ascii=False))
                 if notice := completion_notice():
                     content.append(notice)
                 commit_observation(candidate)
@@ -576,7 +578,22 @@ def build_server(session: GameSession, study: KbStudy | None = None, *, catalog:
                     else '主控已记下阻塞原因，等待用户处理。请结束本轮，不再调用工具。')
             return [json.dumps(result, ensure_ascii=False) + '\n' + tail]
 
-    @optional_tool(getattr(session, 'allow_goal_report', True), name='finish_goal',
+    @optional_tool(catalog or getattr(session, 'map_task', None) is not None, name='request_map_entry',
+                   description='向用户申请进入已加载但在当前地图任务范围外的具体地图。提交实际 SID、原生 mode 和理由。'
+                               '批准前等待；重复查询返回现有决定。', structured_output=False)
+    async def request_map_entry(sid: str, mode: int, reason: str) -> list:
+        ticket = reload_ticket()
+        async with journal.execution(call_lock):
+            if (note := gated('request_map_entry', ticket)) is not None:
+                return [note]
+            try:
+                request = await asyncio.to_thread(session.request_map_entry, sid, mode, reason)
+            except ValueError as err:
+                journal.not_executed()
+                raise ToolError(str(err)) from err
+            return [json.dumps(request, ensure_ascii=False)]
+
+    @optional_tool(getattr(session, 'allow_goal_report', True) and not getattr(session, 'map_task', None), name='finish_goal',
                  description='本次试玩进入过关卡后，用户交代的整次试玩任务确实达成且未设置自动停止条件时使用。'
                  'goal 填写用户实际交代的目标，有登记时须使用当前登记的原文；evidence 说明实际达成的结果及具体依据（1～1000 字）。'
                  '只能报告用户任务，不能自行改小范围、用预测或部分进展充当完成。'

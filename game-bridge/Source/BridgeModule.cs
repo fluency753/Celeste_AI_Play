@@ -27,6 +27,7 @@ public class BridgeModule : EverestModule {
             Log.Warn("resident runtime cannot re-apply input bindings after Input.Initialize; reloads will be refused by the controller");
         try {
             Hooks.Load();
+            MapTaskBoundary.Load();
             try {
                 PracticeSaves.Bind();
             } catch (Exception e) {
@@ -42,6 +43,7 @@ public class BridgeModule : EverestModule {
                 Bridge.ExportReloadState, Bridge.ImportReloadState, Bridge.ServiceReloadRequests);
             attached = true;
         } catch {
+            MapTaskBoundary.Unload();
             SpeedrunToolHotkeys.Unbind();
             PracticeSaves.Unbind();
             Hooks.Unload();
@@ -87,6 +89,7 @@ public class BridgeModule : EverestModule {
             attached = false;
         }
         void Cleanup() {
+            MapTaskBoundary.Unload();
             SpeedrunToolHotkeys.Unbind();
             PracticeSaves.Unbind();
             Bridge.ReleasePayloadResources();

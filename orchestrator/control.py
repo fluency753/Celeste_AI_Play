@@ -31,9 +31,14 @@ class RunControl:
     def enqueue(self, kind, text=""):
         if kind not in {"message", "note", "pause", "resume", "fast", "effort", "detach", "goal", "goal_clear", "stop", "cutscene_mode",
                         "interrupt", "park", "chapters", "sim_update", "act_limit", "chapter_reset", "action_permissions", "bridge_reload",
-                        "detour", "playback"}:
+                        "detour", "playback", "map_task_entry"}:
             raise ValueError("未知控制指令")
         text = str(text).strip()
+        if kind == 'map_task_entry':
+            data = json.loads(text)
+            if (not isinstance(data, dict) or set(data) != {'id', 'approve'}
+                    or not isinstance(data['id'], str) or len(data['id']) != 32 or type(data['approve']) is not bool):
+                raise ValueError('地图申请决定需要原申请编号和是否批准')
         if kind == 'act_limit':
             data = json.loads(text)
             if not isinstance(data, dict) or set(data) != {'frames'} or type(data['frames']) is not int:

@@ -3,6 +3,8 @@ from dataclasses import dataclass
 from pathlib import Path
 import re
 
+import json
+
 from .config import REPO_ROOT, chapter_name_by_id
 from .kb_study import KbStudy
 from .execution import workspace_capabilities
@@ -26,6 +28,7 @@ TOOL_NOTES = {
     "narrate": "思考时更新观众看到的一句解说，不推进游戏",
     "set_effort": "调整你自己的推理强度",
     "stop_run": "分类报告任务阻塞，按工具回执完成确认后才暂停试玩",
+    "request_map_entry": "按游戏实际 SID 和 mode 申请一个具体的范围外地图，等待用户决定",
     "finish_goal": "用户交代的整次任务已达成且无自动停止条件时，提交目标与依据，正常结束试玩",
     "exit_level": "用户要求返回地图时离开当前关卡并继续任务；仅明确结束整次试玩才设finish_run=true",
     "cutscene": "在剧情决策点尝试跳过或继续观看，在真实输入节点推进或选择",
@@ -654,6 +657,13 @@ def prompt_parts(cfg) -> list[PromptPart]:
                                        else "；不得自行扩展。"), "\n"))
     else:
         parts = _speedrun_parts(cfg)
+    if map_task := getattr(cfg, 'map_task', None):
+        parts.append(PromptPart('运行时地图任务',
+                                '按顺序完成地图目标，只在获准范围内使用游戏原生菜单、入口与触发器。'
+                                '以实际 SID 和 mode 核对目的地，菜单预选和存档历史不算验收。'
+                                '主控根据入场、到房或完成事件核验。完成结算、片尾和正常返回，按需要继续下一个目标。'
+                                '需要进入范围外地图时，用 request_map_entry 申请对应 SID 和 mode，并等待用户批准。'
+                                '任务配置 ' + json.dumps(map_task, ensure_ascii=False), None, '\n\n'))
     if (target_ticks := getattr(cfg, 'speedrun_target_ticks', None)) is not None:
         from .speedrun_goal import target_seconds_text
         recording_requirement = ''

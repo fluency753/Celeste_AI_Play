@@ -63,7 +63,7 @@ def practice_savestate_offered(cfg) -> bool:
     探索模式与已到访地图自由进出不提供。"""
     if getattr(cfg, 'speedrun_record_on_demand', False):
         return True
-    if is_explore(cfg) or getattr(cfg, 'play_scope', 'chapter') == 'visited':
+    if is_explore(cfg) or getattr(cfg, 'play_scope', 'chapter') in ('visited', 'map_task'):
         return False
     from .action_policy import permissions_for
     return bool(permissions_for(cfg).restart_chapter)
@@ -71,7 +71,8 @@ def practice_savestate_offered(cfg) -> bool:
 
 def game_tools(cfg) -> list[str]:
     """本次运行注册给智能体的游戏工具（不带前缀）。"""
-    tools = ["observe", "act", "narrate", "set_effort", "stop_run", "finish_goal"]
+    tools = ["observe", "act", "narrate", "set_effort", "stop_run"]
+    tools.append('request_map_entry' if getattr(cfg, 'map_task', None) else 'finish_goal')
     if getattr(cfg, 'speedrun_record_on_demand', False):
         tools.extend(['start_speedrun_recording', 'practice_savestate'])
     elif practice_savestate_offered(cfg):
@@ -79,7 +80,7 @@ def game_tools(cfg) -> list[str]:
     if getattr(cfg, "live", False):
         tools.append("exit_level")          # 直播时观众/用户可以要求退出关卡
     from .action_policy import permissions_for
-    if (not is_explore(cfg) and getattr(cfg, 'play_scope', 'chapter') != 'visited'
+    if (not is_explore(cfg) and getattr(cfg, 'play_scope', 'chapter') not in ('visited', 'map_task')
             and permissions_for(cfg).restart_chapter):
         tools.append('goto_room')
     if has_cutscene_tool(cfg):

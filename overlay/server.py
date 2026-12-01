@@ -180,6 +180,8 @@ def make_handler(pinned: Path | None):
                 query = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
                 try:
                     handler = {"/api/console/status": console_api.status, "/api/console/options": console_api.options,
+                               "/api/console/campaign-catalog": lambda: console_api.campaign_catalog(
+                                   int(query.get("bridge_port", "47774")), int(query.get("mcp_port", "47780"))),
                                "/api/console/runs": console_api.runs, "/api/console/about": console_api.about,
                                "/api/console/prefs": console_api.load_prefs,
                                "/api/console/providers": console_api.providers_list,
@@ -459,6 +461,8 @@ def make_handler(pinned: Path | None):
                     raise ValueError('请先暂停使用独立存档槽的试玩，等当前轮次结束再挂起')
                 if data.get("kind") in {"goal", "goal_clear", "stop"} and not control.snapshot().get("goals_enabled"):
                     raise ValueError("当前未在试玩，不能修改或触发停止目标")
+                if data.get("kind") == "map_task_entry" and not (control.snapshot().get("chapter_plan") or {}).get("map_task"):
+                    raise ValueError("当前没有进行中的地图任务")
                 if data.get("kind") == "chapters" and not control.snapshot().get("chapters_control"):
                     raise ValueError("这次运行不能在运行中改章节（已经结束，或主控版本较旧）")
                 ident = control.enqueue(data.get("kind"), data.get("text", ""))
