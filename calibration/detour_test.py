@@ -1351,6 +1351,10 @@ const formOptions=()=>({allow_detour:$('allowDetour').checked && !$('mapTaskEnab
 assert.deepEqual(ordinary.action_permissions,{save_quit:false});
 restore(ordinary);
 change('allowDetour',true);
+assert.equal($('allowReturnToMap').checked,true);
+change('allowDetour',false);
+assert.equal($('allowReturnToMap').checked,false);
+change('allowDetour',true);
 change('mapTaskEnabled',true);
 assert.equal($('allowReturnToMap').checked,true);
 assert.equal($('allowRestartChapter').checked,true);
@@ -1365,6 +1369,8 @@ assert.equal($('allowReturnToMap').checked,false);
 change('mapTaskEnabled',false);
 assert.equal($('allowDetour').checked,true);
 assert.equal($('allowReturnToMap').checked,true);
+change('allowDetour',false);
+assert.equal($('allowReturnToMap').checked,false);
 change('mapTaskEnabled',true);
 assert.equal($('allowReturnToMap').checked,false);
 '''

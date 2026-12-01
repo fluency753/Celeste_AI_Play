@@ -4112,9 +4112,7 @@ for (const [key,id] of [['restart_chapter','RestartChapter'],['return_to_map','R
   $('live'+id).addEventListener('change', e => sendControl('action_permissions', JSON.stringify({[key]:e.target.value==='allow'})));
 }
 $("liveDetour").addEventListener("change", (e) => sendControl("detour", e.target.value === "allow" ? "on" : "off"));
-$("allowDetour").addEventListener("change", (e) => {
-  if (e.target.checked && !$("mapTaskEnabled").checked) $("allowReturnToMap").checked = true;
-});
+$("allowDetour").addEventListener("change", syncMapTaskPermissions);
 $("allowReturnToMap").addEventListener("change", (e) => {
   if (!e.target.checked && !$("mapTaskEnabled").checked) $("allowDetour").checked = false;
 });
