@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
+import json
+import threading
 import time
 
 from .run_log import log_exception
@@ -24,6 +27,10 @@ class ExternalPlayer(SessionControls):
         self.budget_reached = False
         self.desktop = self.wake_task = None
         self.desktop_turn = None
+        self.history_turn = None
+        self.history_lock = threading.Lock()
+        self.history_pending = deque()
+        self.history_retry_at = 0
         self.idle_turns = 0
         self.public_ids = set()
         if getattr(cfg, 'external_player_wake', False):
@@ -51,6 +58,31 @@ class ExternalPlayer(SessionControls):
     async def _interrupt_user(self):
         # The desktop owns its turn. SessionControls still closes the game gate and waits for its tool lock.
         self._cancel_wake(self.wake_task)
+        self._close_history_turn()
+
+    def _record_history_boundary(self, turn, phase, wall):
+        self.history_pending.append({'thread': self.cfg.external_player, 'turn': turn,
+                                     'phase': phase, 'wall': wall})
+        self._flush_history_boundaries()
+
+    def _flush_history_boundaries(self, *, force=False):
+        if not self.history_pending or (not force and time.monotonic() < self.history_retry_at):
+            return
+        try:
+            with (self.run_dir / 'desktop_turns.jsonl').open('a', encoding='utf-8') as stream:
+                while self.history_pending:
+                    stream.write(json.dumps(self.history_pending[0]) + '\n')
+                    stream.flush()
+                    self.history_pending.popleft()
+        except OSError as error:
+            self.history_retry_at = time.monotonic() + 1
+            log_exception('[run] 无法记录接管轮次的工具历史范围', error, stack=False)
+
+    def _close_history_turn(self):
+        with self.history_lock:
+            if self.history_turn is not None:
+                self._record_history_boundary(self.history_turn, 'stop', time.time())
+                self.history_turn = None
 
     def _cancel_wake(self, task):
         if task is not None and task is self.wake_task and not self.wake_cancelled:
@@ -59,8 +91,10 @@ class ExternalPlayer(SessionControls):
 
     def _agent_pause(self, *args, **kwargs):
         paused = super()._agent_pause(*args, **kwargs)
-        if paused and (task := self.wake_task) is not None:
-            task.get_loop().call_soon_threadsafe(self._cancel_wake, task)
+        if paused:
+            self._close_history_turn()
+            if (task := self.wake_task) is not None:
+                task.get_loop().call_soon_threadsafe(self._cancel_wake, task)
         return paused
 
     async def _resume_control(self, row):
@@ -74,6 +108,7 @@ class ExternalPlayer(SessionControls):
         self._wake(row['id'], attach_only=row.get('text') == 'attach-active')
 
     def _wake(self, action=None, *, attach_only=False):
+        self.wake_requested_wall = time.time()
         self.wake_action = action
         self.wake_attach_only = attach_only
         self.wake_cancelled = False
@@ -100,6 +135,8 @@ class ExternalPlayer(SessionControls):
             self._agent_pause(reason, kind='error', category='external_dependency')
 
     async def _sync_desktop(self):
+        with self.history_lock:
+            self._flush_history_boundaries()
         if self.wake_task is None and self.desktop_turn is None:
             return
         if (self.wake_task is not None and not self.wake_observed and not self.wake_cancelled
@@ -109,11 +146,16 @@ class ExternalPlayer(SessionControls):
                 self.public_ids.clear()
             self.desktop_turn = confirmed
             self.wake_observed = True
+            self._close_history_turn()
+            with self.history_lock:
+                self._record_history_boundary(confirmed, 'start', self.wake_requested_wall)
+                self.history_turn = confirmed
         try:
             active, terminal, messages, used_tools = (await self.desktop.status(self.desktop_turn)
                 if self.desktop_turn is not None else (None, None, [], False))
         except (RuntimeError, OSError) as exc:
             log_exception('[run] 无法读取桌面轮次状态', exc, stack=False)
+            self._close_history_turn()
             if self.wake_task is not None and self.wake_action is not None:
                 self.control.mark(self.wake_action, 'error', str(exc))
                 self.wake_action = None
@@ -173,12 +215,14 @@ class ExternalPlayer(SessionControls):
             if not completed or self.wake_attach_only:
                 self.control.mark(self.wake_action, 'error', '桌面试玩轮次在恢复前中断，试玩保持暂停')
                 self.wake_action = self.desktop_turn = None
+                self._close_history_turn()
                 return
             self.control.mark(self.wake_action, 'submitted', '已确认原桌面会话运行并结束本轮')
             self.wake_action = None
             self._resume_play()
             self._hold_play_time('thinking')
         turn, self.desktop_turn = self.desktop_turn, None
+        self._close_history_turn()
         if completed:
             self.idle_turns = 0 if used_tools else self.idle_turns + 1
             if self.idle_turns >= MAX_IDLE_TURNS:
@@ -222,6 +266,7 @@ class ExternalPlayer(SessionControls):
                     raise RuntimeError('桌面 Player 的游戏工具服务提前退出')
                 if self.session.done or self.stop_requested or self._deadline_reached():
                     self.metrics.pause()
+                    self._close_history_turn()
                     if self.interrupted_for_resume:
                         await self.interrupt_ready.wait()
                     # No cleanup can overtake a tool's bridge or recording acknowledgement.
@@ -244,6 +289,7 @@ class ExternalPlayer(SessionControls):
             raise
         finally:
             self.stop_requested = True
+            self._close_history_turn()
             tasks = (self.control_task, self.heartbeat_task)
             for task in tasks:
                 task.cancel()
@@ -256,4 +302,6 @@ class ExternalPlayer(SessionControls):
             self.metrics.set_compacting(False)
             self.metrics.pause()
             self.metrics.finish_wall_budget()
+            with self.history_lock:
+                self._flush_history_boundaries(force=True)
             self.control.heartbeat(stopped=True, phase='stopped')
