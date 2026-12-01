@@ -164,7 +164,7 @@ def idle_uncontrolled(obs: dict) -> bool:
     return (obs.get("scene") == "Level" and not obs.get("controllable") and bool(player) and not player.get("dead")
             and not level.get("inCutscene") and not level.get("dialogOpen") and not level.get("dialogWaiting")
             and not level.get("paused") and not obs.get("pauseMenu") and not level.get("transitioning")
-            and not level.get("frozen") and not level.get("completed") and not story_input(obs))
+            and not obs.get("mapPanel") and not level.get("frozen") and not level.get("completed") and not story_input(obs))
 
 
 PROGRESS_EVERY = 6                   # 执行中每 6 帧（0.1 秒）推送一次进度给 HUD
@@ -1306,7 +1306,7 @@ class GameSession:
             reload_observation = getattr(self, 'reload_observation_required', False)
             if not reload_observation and not self.done:
                 self._note_first_goal_entry(obs)
-            may_advance = (not reload_observation and not self.done and not self.goals.stop_motion.is_set()
+            may_advance = (not reload_observation and not obs.get('mapPanel') and not self.done and not self.goals.stop_motion.is_set()
                            and not getattr(self, '_map_task_scope_fault', None) and not getattr(self, '_map_task_sync_fault', None))
             level = obs.get('level') or {}
             if (may_advance and self.cfg.cutscene_mode == 'agent' and obs.get('input_format') != 'celeste_tas'
@@ -2195,7 +2195,7 @@ class GameSession:
     def _agent_controls(self, obs: dict) -> bool:
         """按键由智能体操作：Madeline 可操作，或 _handed_over。"""
         return not (obs.get('level') or {}).get('skippingCutscene') and (
-            bool(obs.get('controllable')) or self._at_chapter_menu(obs) or self._handed_over(obs))
+            bool(obs.get('controllable') or obs.get('mapPanel')) or self._at_chapter_menu(obs) or self._handed_over(obs))
 
     def _resume_auto_handling(self) -> list[str]:
         """（调用方持有连接锁）自动跳过剧情时，上一次的自动推进可能被用户暂停打断，游戏停在转场、剧情或对白中途：
@@ -2303,7 +2303,7 @@ class GameSession:
         for _ in range(600):
             if self._summit_source(obs):
                 self._commit_completion(obs)
-            if self.done or (mode != 'agent' and self.chapter_finished) or self.goals.stop_motion.is_set():
+            if self.done or obs.get('mapPanel') or (mode != 'agent' and self.chapter_finished) or self.goals.stop_motion.is_set():
                 break
             guard = getattr(self, 'control_guard', None)
             if guard and guard():

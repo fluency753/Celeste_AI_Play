@@ -11,12 +11,13 @@ using Monocle;
 
 namespace CelesteAI.Bridge;
 
-internal enum StoryHudKind { None, Story, MiniDialogue }
+internal enum StoryHudKind { None, Story, MiniDialogue, MapMenu }
 
 /// <summary>Read the rendered page, never the dialog script or unrevealed glyphs.</summary>
 internal static class StoryText {
     internal static bool HasVisibleStoryHud(Scene? scene) => VisibleStoryHud(scene) != StoryHudKind.None;
     internal static StoryHudKind VisibleStoryHud(Scene? scene) {
+        if (CampaignMods.InGameChapterPanel(scene) != null) return StoryHudKind.MapMenu;
         if (StoryPlayback.HasVisibleStoryHud(scene)) return StoryHudKind.Story;
         if (scene is Level level && CompleteMiniTextboxes(level, includePendingRemoval: true).Any())
             return StoryHudKind.MiniDialogue;

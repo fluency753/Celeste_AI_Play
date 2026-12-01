@@ -13,7 +13,7 @@ from PIL import Image
 from calibration.collision_contract_test import FakeBridge
 from orchestrator.config import RunConfig
 from orchestrator.execution import WorkspaceCapabilities
-from orchestrator.game_session import GameSession
+from orchestrator.game_session import GameSession, idle_uncontrolled
 from orchestrator.metrics import Metrics
 from orchestrator.observation import describe_obs, upscale_png
 from orchestrator.server import build_server
@@ -107,5 +107,46 @@ class StoryScreenshotTests(unittest.TestCase):
                 session.game_process_id = 4242
                 restarted = asyncio.run(server.call_tool('act', act))
                 self.assertIn('继续前进。', ''.join(item.text for item in restarted.content if item.type == 'text'))
+            finally:
+                session.close(False)
+
+    @patch('orchestrator.server.workspace_capabilities',
+           lambda cfg: WorkspaceCapabilities('host', True, True, None))
+    def test_same_room_act_delivers_the_embedded_map_panel_and_holds_for_input(self):
+        image = png((640, 360))
+
+        class MenuBridge(FakeBridge):
+            opened = False
+
+            def call(self, command, **args):
+                reply = copy.deepcopy(super().call(command, **args))
+                if self.opened and 'obs' in reply:
+                    obs = reply['obs']
+                    obs['controllable'] = False
+                    obs['player']['state'] = 'Dummy'
+                    obs['mapPanel'] = {'sid': 'Test/Selected', 'mode': 1, 'ready': True}
+                    obs['screenshot'] = {'scope': 'map_menu'}
+                    reply['image'] = image
+                return reply
+
+        with tempfile.TemporaryDirectory() as folder, patch('orchestrator.config.REPO_ROOT', Path(folder)):
+            root = Path(folder)
+            cfg = RunConfig(agent='panel-image', save='test', model='stub', runtime='host',
+                            sim=False, cutscene_mode='agent', collision_image='off')
+            cfg.min_frames_per_act = 1
+            session = GameSession(cfg, root, Metrics(root/'metrics.json', 'panel-image', 'stub', 'high', 60))
+            session.client = MenuBridge()
+            try:
+                server = build_server(session)
+                asyncio.run(server.call_tool('observe', {}))
+                session.client.opened = True
+                outcome = asyncio.run(server.call_tool('act', {'inputs': ['1,T'], 'thought': '打开面板'}))
+                text = '\n'.join(item.text for item in outcome.content if item.type == 'text')
+                self.assertIn('游戏内选章面板', text)
+                self.assertIn('Test/Selected', text)
+                self.assertIn('执行了 1/1 帧', text)
+                self.assertFalse(idle_uncontrolled(session.last_obs))
+                self.assertFalse(session.last_obs['controllable'])
+                self.assertEqual(sum(item.type == 'image' for item in outcome.content), 1)
             finally:
                 session.close(False)

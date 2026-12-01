@@ -4,6 +4,7 @@ using System.Linq;
 using System.Reflection;
 using Celeste;
 using Celeste.Mod;
+using Celeste.Mod.Entities;
 
 namespace CelesteAI.Bridge;
 
@@ -19,6 +20,21 @@ internal static class CampaignMods {
     // grouping without this effect; an explicit proof remains available.
     internal static bool KnownCollabRules(EverestModule? module) =>
         module?.Metadata.Version.ToString() == "1.13.6";
+
+    internal static (Overworld World, OuiChapterPanel Panel)? InGameChapterPanel(Monocle.Scene? scene) {
+        if (scene is not Level) return null;
+        var mod = Loaded("CollabUtils2");
+        if (!KnownCollabRules(mod)) return null;
+        // Collab Utils 2 hosts the chapter panel inside a wrapped Overworld in
+        // the current Level. No ModInterop export exposes its visible selection.
+        var helper = mod!.GetType().Assembly.GetType("Celeste.Mod.CollabUtils2.UI.InGameOverworldHelper");
+        const BindingFlags PrivateStatic = BindingFlags.NonPublic | BindingFlags.Static;
+        if (helper?.GetField("overworldWrapper", PrivateStatic)?.GetValue(null) is not SceneWrappingEntity wrapper ||
+                !wrapper.Initialized || wrapper.Scene != scene || wrapper.WrappedScene is not Overworld world ||
+                world.Current is not OuiChapterPanel panel)
+            return null;
+        return (world, panel);
+    }
 
     internal sealed record AltEntrance(string ParentSid, string Label);
 

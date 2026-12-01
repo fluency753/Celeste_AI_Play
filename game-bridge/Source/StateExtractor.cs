@@ -95,6 +95,16 @@ internal static class StateExtractor {
 
         if (Engine.Scene is Overworld overworld) {
             WriteMenu(w, overworld);
+        } else if (CampaignMods.InGameChapterPanel(Engine.Scene) is { } embedded) {
+            w.WriteStartObject("mapPanel");
+            w.WriteString("sid", embedded.Panel.Area.SID);
+            w.WriteNumber("mode", (int)embedded.Panel.Area.Mode);
+            w.WriteString("name", embedded.Panel.Data is { } data ? Bridge.CleanName(data.Name) : embedded.Panel.Area.SID);
+            w.WriteBoolean("ready", SceneControl.MenuReady(embedded.World));
+            w.WriteBoolean("selectingMode", embedded.Panel.selectingMode);
+            w.WriteNumber("checkpoint", embedded.Panel.checkpoint);
+            w.WriteNumber("checkpointCount", embedded.Panel.checkpoints?.Count ?? 0);
+            w.WriteEndObject();
         }
         if (Engine.Scene is AreaComplete { Session: { } session }) {
             w.WriteStartObject("completion");

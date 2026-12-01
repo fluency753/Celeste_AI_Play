@@ -315,11 +315,16 @@ def describe_obs(obs: dict, full_room: bool = True, effort: str | None = None, e
                      '游戏已登记通关成绩，但吃心提示、片尾或结算可能仍未确认；这不等于已返回选章地图。')
     if obs.get('menu'):
         lines.append('当前菜单：' + json.dumps(obs['menu'], ensure_ascii=False))
+    if obs.get('mapPanel'):
+        lines.append('游戏内选章面板：' + json.dumps(obs['mapPanel'], ensure_ascii=False)
+                     + '。面板显示的是当前所选地图；用 act 操作菜单。')
     if obs.get('ui'):
         lines.append('当前界面：' + json.dumps(obs['ui'], ensure_ascii=False))
     screenshot = obs.get('screenshot') or {}
     if screenshot.get('error'):
         lines.append('本次没有可用截图：' + screenshot['error'])
+    elif screenshot.get('scope') == 'map_menu':
+        lines.append('截图包含游戏内选章面板，可按界面操作。')
     elif screenshot.get('scope') == 'story_hud':
         lines.append('截图包含当前原生剧情界面，按界面内容阅读；界面像素不代表世界坐标。')
     if obs.get('pauseMenu'):

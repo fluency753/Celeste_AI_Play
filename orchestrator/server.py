@@ -340,7 +340,7 @@ def build_server(session: GameSession, study: KbStudy | None = None, *, catalog:
                                       'sid': level.get('sid'), 'room': level.get('room')}}
             return block
         content = []
-        if screenshot and (show_screenshot or (obs.get('screenshot') or {}).get('scope') == 'story_hud'):
+        if screenshot and (show_screenshot or (obs.get('screenshot') or {}).get('scope') in {'story_hud', 'map_menu'}):
             content.append(tagged(upscale_png(screenshot), 'screenshot'))
         image_mode = collision_image_mode(session.cfg)
         if image_mode == 'off' or (image_mode == 'room' and not room_view):

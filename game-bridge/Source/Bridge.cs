@@ -21,7 +21,7 @@ namespace CelesteAI.Bridge;
 /// 任务完成后回报并恢复对应场景的空闲策略。加载场景自动走完。
 /// </summary>
 internal static class Bridge {
-    public const string Version = "1.24.0";
+    public const string Version = "1.24.1";
     private sealed record ChapterCapture(object? Capture);
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Session, ChapterCapture> chapterCaptures = new();
     private static object captureEpoch = new();
@@ -543,9 +543,12 @@ internal static class Bridge {
             var capture = pending.Frame == Frame && ReferenceEquals(pending.Scene, Engine.Scene)
                 ? FrameGrabber.CapturePngBase64(pending.Buffer, pending.StoryHud != StoryHudKind.None)
                 : new FrameGrabber.Capture(null, null, "截图前游戏场景或帧已改变，本次不附错帧图片，请重新观测。");
+            bool mapPanel = pending.Buffer != "gameplay" && pending.StoryHud == StoryHudKind.MapMenu;
+            if (mapPanel && !capture.StoryHud && capture.Image != null)
+                capture = new FrameGrabber.Capture(null, null, "游戏内选章面板的截图暂不可用，请重新观测。");
             IpcServer.Send(Reply.Ok(pending.Id, w => {
                 pending.Body(w);
-                w.WriteString("imageScope", capture.StoryHud ? "story_hud" : "world");
+                w.WriteString("imageScope", mapPanel ? "map_menu" : capture.StoryHud ? "story_hud" : "world");
                 if (capture.StoryHud && pending.StoryHud == StoryHudKind.MiniDialogue)
                     w.WriteBoolean("imageMiniDialogueOnly", true);
                 if (capture.Image != null) {
