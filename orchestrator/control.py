@@ -51,7 +51,7 @@ class RunControl:
         if kind == 'playback' and text not in {'on', 'off'}:
             raise ValueError('规划回放须为 on 或 off')
         if kind == 'cutscene_mode' and text not in {'auto','agent'}:
-            raise ValueError('剧情模式须为 auto 或 agent')
+            raise ValueError('导航与剧情须为 auto 或 agent')
         if kind == "goal":
             from .goals import validate_goal
             validate_goal(json.loads(text))
@@ -140,7 +140,7 @@ class RunControl:
             return json.loads(row[0]) if row else None
 
     def set_cutscene_mode(self, value):
-        if value not in {'auto','agent'}:raise ValueError('剧情模式无效')
+        if value not in {'auto','agent'}:raise ValueError('导航与剧情模式无效')
         with self._db() as db:
             db.execute("INSERT OR REPLACE INTO preferences VALUES('cutscene_mode',?)",(json.dumps(value),))
 

@@ -101,6 +101,28 @@ class EntryGame(MenuGame):
 
 
 class GameExitTests(unittest.TestCase):
+    def test_exit_waits_for_busy_chapter_panel_before_sending_back(self):
+        class PanelExit(MenuGame):
+            ready = False
+            panel = True
+
+            def observation(self):
+                obs = super().observation()
+                if self.panel:
+                    obs['menu'] = {'current': 'OuiChapterPanel', 'panelReady': self.ready}
+                return obs
+
+            def call(self, cmd, **args):
+                if cmd == 'step' and self.panel:
+                    if self.ready and args['inputs'][0] == '1,B':
+                        self.panel = False
+                    self.ready = True
+                return super().call(cmd, **args)
+
+        game = PanelExit()
+        self.assertTrue(exit_game_by_menu(game, Process(game))['exited'])
+        self.assertEqual([args['inputs'] for cmd, args in game.calls if cmd == 'step'][:2], [['20'], ['1,B', '12']])
+
     def test_entry_loader_wipe_and_room_transition_continue_to_save_and_exit(self):
         game = EntryGame([
             {'scene': 'LevelEnter', 'frame': 0}, {'scene': 'LevelLoader', 'frame': 1},

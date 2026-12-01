@@ -688,7 +688,7 @@ class SessionControls(PlayLifecycle):
                                                                image=False, entities=False, tiles=False))["obs"]
                                 from .parked_run import stable_menu
                                 if not stable_menu(obs):
-                                    raise ValueError("请切到 agent 剧情模式并允许保存退出，让 player 原生保存退出到菜单后再暂停并挂起")
+                                    raise ValueError("请切到 智能体自理模式并允许保存退出，让 player 原生保存退出到菜单后再暂停并挂起")
                                 self.stop_reason = "挂起以切换工作区"
                                 self.parked_frame = obs['frame']
                                 self.parked_for_switch = True
@@ -729,18 +729,22 @@ class SessionControls(PlayLifecycle):
                             self.control.mark(row["id"], "submitted", "Fast 设置已保存，等待模型换轮" if self.turn_active else "Fast 设置已保存，下次模型请求生效")
                         elif row['kind']=='cutscene_mode':
                             if row['text'] == 'agent' and not getattr(self.session, 'cutscene_tool', True):
-                                raise ValueError('本次运行没有开放剧情工具，剧情由主控自动跳过')
+                                raise ValueError('本次运行没有开放剧情工具，继续由主控托管')
                             if row['text'] == 'agent' and not getattr(self.session, 'story_input_supported', True):
-                                raise ValueError('剧情交给智能体需要桥接 Mod 1.0.4 或更新版本（按输入节点交接剧情），请更新桥接后重启游戏')
+                                raise ValueError('智能体自理模式需要桥接 Mod 1.0.4 或更新版本（按输入节点交接剧情），请更新桥接后重启游戏')
                             if row['text'] == 'auto' and (getattr(self.cfg, 'play_scope', 'chapter') == 'visited' or getattr(self.cfg, 'completion_policy', 'stop') == 'continue'):
-                                raise ValueError('自由探索或通关后继续由智能体操作结算与选章，不能切换为自动剧情模式')
+                                raise ValueError('自由探索或通关后继续由智能体操作结算与选章，不能切换为主控托管模式')
                             self.cfg.cutscene_mode=row['text']
                             self.control.set_cutscene_mode(row['text'])
-                            self.control.mark(row['id'],'submitted','剧情模式已更新，当前菜单操作完成后生效')
+                            self.control.mark(row['id'],'submitted','导航与剧情模式已更新，当前菜单操作完成后生效')
                             if self.session is not None:
                                 self.session.cfg.cutscene_mode=row['text']
                                 if not self.external_transport:
-                                    self.pending_messages.append({**row,'text':notification('cutscene_mode', facts='用户将剧情处理切换为 '+row['text']+'。agent模式下自行决定观看、推进、选择选项或跳过；不得用advance代选对话选项。', cfg=self.cfg)})
+                                    label = '智能体自理' if row['text'] == 'agent' else '主控托管'
+                                    facts = f'用户将导航与剧情切换为「{label}」。'
+                                    if row['text'] == 'agent':
+                                        facts += '自行决定观看、推进、选择选项或跳过。用 choose 明确选择对白选项。'
+                                    self.pending_messages.append({**row,'text':notification('cutscene_mode', facts=facts, cfg=self.cfg)})
                         elif row['kind'] == 'effort':
                             value=None if row['text']=='auto' else row['text']
                             if value is not None:

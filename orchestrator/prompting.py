@@ -6,7 +6,7 @@ import re
 from .config import REPO_ROOT, chapter_name_by_id
 from .kb_study import KbStudy
 from .execution import workspace_capabilities
-from .modes import act_frame_cap, act_frame_min, collision_image_mode, game_tools, has_cutscene_tool, is_explore
+from .modes import act_frame_cap, act_frame_min, collision_image_mode, game_tools, is_explore
 from .interface_sections import PART_NAMES, parse_interface
 
 PROMPTS = REPO_ROOT / "orchestrator" / "prompts"
@@ -54,7 +54,8 @@ def auto_handling(cfg) -> str:
     if getattr(cfg, 'cutscene_mode', 'auto') == 'agent':
         return ('默认输入的转场可由主控推进。死亡或房间重试后的重生先交回控制：普通死亡可显式用 act 的 C 确认缩短部分动画，'
                 '也可选择 observe / cutscene(watch) 有界等待，主控不代按确认。当前剧情的操作责任与结算边界见“剧情与任务边界”。')
-    return text + '当前 auto 模式由主控推进和跳过剧情，并处理已识别的确认界面；仍卡在确认处时可用 act 发 C。'
+    return text + ('当前为主控托管模式。主控负责计划选关、剧情推进或跳过以及结算。'
+                   '主控交回确认界面时按最新观测处理，可用 act 发 C。')
 
 
 def explore_program_rule(cfg) -> str:
@@ -625,7 +626,7 @@ def prompt_parts(cfg) -> list[PromptPart]:
     """游玩提示词的各块，按 模式 × 直播 严格分版本（各执行器只另加自己的工具映射）：
     - 速通模式：开 / 关模拟器两个版本 + hud_zh；直播时再加 live_zh；
     - 探索模式：explore_zh（工具清单按本次注册的工具生成）；直播时再加 explore_live_zh。
-    剧情模式的说明只在开放了 cutscene 工具时加（见 modes.has_cutscene_tool）。可调参数的占位符在这里按本次的值填入。"""
+    导航与剧情的交接说明随本次模式配置生成。可调参数的占位符在这里按本次的值填入。"""
     if is_explore(cfg):
         from .prompt_environment import tool_name
         tools = "/".join(tool_name(cfg, name) for name in game_tools(cfg))
@@ -681,8 +682,6 @@ def prompt_parts(cfg) -> list[PromptPart]:
     parts += _file_parts("room_analysis_zh.md")
     if cfg.cutscene_mode == 'agent':
         parts += _file_parts("agent_controls_zh.md")
-    elif has_cutscene_tool(cfg):
-        parts.append(PromptPart('当前剧情处理', '当前 auto 模式由主控推进和跳过剧情；仍需确认或操作时依据最新观测处理。', None, '\n\n'))
     from .action_policy import permissions_for
     from .detour import enabled as detour_enabled, instructions as detour_instructions, map_rule
     from .action_policy import full_control

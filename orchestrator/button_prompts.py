@@ -20,7 +20,7 @@ _LABELS = {
     'chapters': '更新章节范围',
     'action_permissions': '更新操作权限',
     'sim_update': '更新推演设置',
-    'cutscene_mode': '切换剧情模式',
+    'cutscene_mode': '切换导航与剧情模式',
     'effort': '调整推理强度',
     'fast': '切换 Fast',
     'bridge_reload': '桥接重载完成',

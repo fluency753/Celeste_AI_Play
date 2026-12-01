@@ -4,6 +4,9 @@
 
 ## 2026-12-02
 
+- **项目 1.52.4 / Bridge 1.22.3：章节宏等待面板动画，导航与剧情模式改名。** 章节面板未就绪时只推进空帧，面板就绪后按原生列表选面。目标面缺失与就绪时按键未响应分别报告。旧 Bridge 用实际观测帧数限制无进展的选面。控制台、HUD 和提示词统一称「主控托管／智能体自理」，原配置键和值兼容。Runtime 沿用，更新主控与 Bridge 后可使用完整面板观测。
+  验证：专项回归覆盖解锁后出现 B 面、未解锁时无选面输入、动画无进展、正常入场和维护退出。标准 Everest 6642 构建及原生章节面板观测回归通过，启动器文件版本为 1.52.4。
+
 - **Everest 6722 兼容验证与 Bridge 1.22.2 实机核对（版本不变）。** 用户把个人游戏的 Everest 更新到 1.6722.0 ultra（`6722-ultra-69d6e-stable`），同时 Speedrun Tool 更新到 3.29.7。
   - 官方 Stable Build 6722（`stable-1.6722.0` 的 `lib-stripped.zip`，7815539 字节，SHA256 `2ca928d1…62e4e` 与 GitHub 给出的一致）引用编译 Bridge 1.22.2 与 Runtime 1.1.3：0 警告 0 错误。持续集成仍固定用官方 6642 编译（`c6d307b` 通过），两版都能编译。
   - 个人游戏（6722 ultra）：旧 Bridge 1.22.1 与 Runtime 1.1.3 照常加载、握手正常，只有 Speedrun Tool 快捷键为 `unguarded`（已由 Bridge 1.22.2 修复）。用 6722 ultra 引用重建后 Runtime 字节与已安装的不同（源码没变），部署时按规则走维护重启：维护退出宏正常退出（退出码 0）→ 部署（备份 `local\backups\20261201-153947-bridge-runtime-deploy`）→ 重启游戏，日志 `loaded v1.22.2`、`input re-init guard on`，握手 `speedrun_tool_hotkeys: guarded`、`practice_savestate` 可用、输入绑定正常。

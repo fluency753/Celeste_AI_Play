@@ -14,7 +14,7 @@ from orchestrator.config import CHAPTER_SIDS, chapter_name_by_id, chapter_number
 from orchestrator.launch_options import build, command_line, normalize
 from orchestrator.segments import (Piece, load_table, parse_chapters, parse_segments, piece_label, pieces_of,
                                    plan_has_sides, validate_segments)
-from tools.enter_save import enter_save
+from tools.enter_save import PANEL_PROGRESS_FRAMES, PANEL_SIDES, enter_save, travel_to
 
 import detour_test
 
@@ -90,10 +90,12 @@ class PanelGame:
     - 确认开始后不再接受按键，START 帧后进入关卡。关卡里暂停菜单返回地图。"""
     SWAP, START, STATS = 30, 42, 50
 
-    def __init__(self, *, cassette=True, c_unlocked=True, checkpoints=(), completed=False, start=None, save='s', slot=3):
+    def __init__(self, *, cassette=True, c_unlocked=True, checkpoints=(), completed=False, start=None, save='s', slot=3,
+                 legacy=False):
         self.cassette, self.c_unlocked = cassette, c_unlocked
         self.checkpoints, self.completed = list(checkpoints), completed
         self.save, self.slot, self.frame = save, slot, 0
+        self.legacy = legacy
         self.scene, self.side, self.room, self.area = 'select', 'Normal', None, 4
         self.selecting, self.cp, self.busy, self.starting, self.leaving = True, 0, 0, None, 0
         self.paused, self.pause_sel, self.ignored, self.keys = False, 0, 0, []
@@ -121,6 +123,9 @@ class PanelGame:
                 {'current': 'OuiChapterPanel', 'next': None, 'panelArea': self.area, 'panelSide': self.side,
                  'panelSelectingMode': self.selecting, 'panelCheckpoint': self.cp,
                  'panelCheckpointCount': 0 if self.selecting else 1 + len(self.checkpoints)})
+        if self.scene == 'panel' and not self.legacy:
+            menu['panelReady'] = not (self.busy or self.starting)
+            menu['panelModes'] = [side for side, mode in PANEL_SIDES.items() if mode in self.sides()]
         return {**base, 'scene': 'Overworld', 'level': None, 'menu': menu}
 
     def press(self, key):
@@ -231,7 +236,7 @@ class MacroTests(unittest.TestCase):
         game = PanelGame(start=(4, 'Normal'))                               # 停在 4A 里：先返回地图
         obs = self.enter(game, 'B')
         self.assertEqual(obs['level']['side'], 'B')
-        self.assertGreater(game.ignored, 0)                                # 返回地图后的成绩动画期间按键被忽略，重按
+        self.assertEqual(game.ignored, 0)                                  # 成绩动画期间只推进空帧
         back = PanelGame(start=(4, 'BSide'))                                # 计划 4A（明确给出 A 面），停在 4B 里
         obs = self.enter(back, 'A')
         self.assertEqual(obs['level']['side'], 'A')
@@ -242,6 +247,81 @@ class MacroTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, '选不到 B 面'):
             self.enter(game, 'B')
         self.assertFalse(hasattr(game, 'entered'))
+        self.assertFalse([key for where, key in game.keys if where == 'panel'])
+        self.assertLess(game.frame, 60)
+
+    def test_waits_for_cassette_animation_to_add_the_side(self):
+        game = PanelGame(cassette=False, c_unlocked=False)
+        game.scene, game.busy = 'panel', 125
+        tick = game.tick
+
+        def unlock():
+            tick()
+            if game.busy == 0:
+                game.cassette = True
+
+        game.tick = unlock
+        self.assertEqual(self.enter(game, 'B')['level']['side'], 'B')
+        self.assertEqual(game.keys, [('panel', 'R'), ('panel', 'C')])
+        self.assertEqual(game.ignored, 0)
+
+    def test_busy_panel_times_out_on_game_frames_without_pressing(self):
+        game = PanelGame(cassette=False)
+        game.scene, game.busy = 'panel', PANEL_PROGRESS_FRAMES + 100
+        with self.assertRaisesRegex(RuntimeError, '长时间未就绪'):
+            self.enter(game, 'B')
+        self.assertEqual(game.frame, PANEL_PROGRESS_FRAMES)
+        self.assertEqual(game.keys, [])
+
+    def test_waits_before_ordinary_a_side_macro_and_checks_cancellation(self):
+        game = PanelGame()
+        game.scene, game.busy = 'panel', 85
+        obs = enter_save(game, 's', chapter=4, save_slot=3, should_stop=lambda: game.frame >= 20)
+        self.assertFalse(obs['menu']['panelReady'])
+        self.assertEqual(game.keys, [])
+        obs = enter_save(game, 's', chapter=4, save_slot=3)
+        self.assertEqual(obs['level']['side'], 'A')
+        self.assertEqual(game.keys, [('panel', 'C')])
+
+    def test_waits_before_direct_checkpoint_entry(self):
+        class CheckpointGame(PanelGame):
+            requested = None
+
+            def call(self, cmd, **options):
+                if cmd == 'enter_checkpoint':
+                    self.requested = self.frame, self.busy, options
+                    self.scene = 'level'
+                    return {}
+                return super().call(cmd, **options)
+
+        game = CheckpointGame()
+        game.scene, game.busy = 'panel', 53
+        enter_save(game, 's', chapter=4, checkpoint=1, save_slot=3)
+        self.assertEqual(game.requested, (60, 0, {'chapter': 4, 'checkpoint': 1}))
+        self.assertEqual(game.keys, [])
+
+    def test_travel_waits_for_panel_animation_before_confirming(self):
+        game = PanelGame()
+        game.scene, game.busy = 'panel', 125
+        obs = travel_to(game, 's', 4, (0, 1), save_slot=3)
+        self.assertEqual(obs['level']['side'], 'A')
+        self.assertEqual(game.keys, [('panel', 'C')])
+        self.assertEqual(game.ignored, 0)
+
+    def test_ready_panel_ignoring_navigation_is_not_reported_as_locked(self):
+        game = PanelGame()
+        game.scene = 'panel'
+        game.press = lambda key: game.keys.append((game.scene, key))
+        with self.assertRaisesRegex(RuntimeError, '未响应 R 输入'):
+            self.enter(game, 'B')
+        self.assertEqual(game.keys, [('panel', 'R')])
+
+    def test_legacy_bridge_preserves_side_entry_and_bounds_locked_side_by_frames(self):
+        self.assertEqual(self.enter(PanelGame(legacy=True), 'C')['level']['side'], 'C')
+        game = PanelGame(legacy=True, cassette=False, c_unlocked=False)
+        with self.assertRaisesRegex(RuntimeError, '长时间没有进展'):
+            self.enter(game, 'B')
+        self.assertGreaterEqual(game.frame, PANEL_PROGRESS_FRAMES)
 
     def test_wrong_side_after_confirm_stops(self):
         game = PanelGame()

@@ -161,7 +161,7 @@ def normalize(options: dict) -> dict:
     if o["continuous_music"] is not None and type(o["continuous_music"]) is not bool:
         raise ValueError("连续播放音乐须为开、关或默认")
     if o["cutscene_mode"] not in ("auto", "agent"):
-        raise ValueError("剧情处理须为自动跳过或交给智能体")
+        raise ValueError("导航与剧情须为主控托管（auto）或智能体自理（agent）")
     chapters = o["chapters"]
     o["sides"] = normalize_sides(o["sides"])
     # 只选 B／C 面时 A 面可以一章都不选

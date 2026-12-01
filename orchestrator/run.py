@@ -73,7 +73,7 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
                     help="旧参数，等同 --mode：full = speedrun，explore = explore")
     ap.add_argument("--save", required=True, help="游戏内存档名，如 test、opus5.5、fable5.1")
     ap.add_argument("--save-slot", type=int, help="已有存档的槽位编号；同名存档通过槽位区分")
-    ap.add_argument('--cutscene-mode',choices=['auto','agent'],default=None,help='剧情：auto主控自动跳过；agent自行观看、推进或跳过')
+    ap.add_argument('--cutscene-mode',choices=['auto','agent'],default=None,help='导航与剧情：auto 主控托管选关、剧情与结算；agent 智能体自理')
     ap.add_argument('--allow-chapter-reset', action=argparse.BooleanOptionalAction, default=None,
                     help='允许菜单重启章节和未通关返回地图/保存退出，默认禁止')
     for action, label in (('restart-chapter','重启章节'), ('return-to-map','返回地图'), ('save-quit','保存并退出')):
@@ -386,7 +386,7 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
         cfg.cutscene_mode=RunControl(previous['dir']).cutscene_preference() or cfg.cutscene_mode
     if cfg.play_scope == 'visited' or cfg.completion_policy == 'continue':
         if args.cutscene_mode == 'auto':
-            raise SystemExit('自由探索或通关后继续须使用 agent 剧情模式，由智能体操作结算与选章')
+            raise SystemExit('自由探索或通关后继续须使用 智能体自理模式，由智能体操作结算与选章')
         cfg.cutscene_mode = 'agent'
     if cfg.play_scope == 'visited':
         if args.create_save:
