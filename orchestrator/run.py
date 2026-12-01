@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import os
 import importlib.util
 import shutil
@@ -34,7 +35,7 @@ from .config import CHAPTER_SIDS, REPO_ROOT, RunConfig, chapter_name, chapter_na
 from .container import ensure_container
 from .game_session import GameSession, summit_epilogue_source
 from .kb_study import KbStudy
-from .execution import workspace_capabilities
+from .execution import ENVIRONMENTS, execution_environment, workspace_capabilities
 from .recording_lifecycle import pending_recording
 from .metrics import Metrics
 from .http_service import http_service
@@ -111,7 +112,12 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
                                        "段 k 从检查点 k（0 = 章节开头）到下一个检查点或通关；同一章里相邻的段连续游玩，"
                                        "不相邻时主控直接传送到下一段的起点（需要桥接 1.0.6）。不能与 --chapter / --chapters 合用")
     ap.add_argument("--skip-enter", action="store_true", help="已在关卡内且可操作时，跳过菜单宏")
-    ap.add_argument("--no-agent", action="store_true", help="不启动智能体，只运行工具服务直到 Ctrl+C")
+    player = ap.add_mutually_exclusive_group()
+    player.add_argument("--no-agent", action="store_true", help="不启动智能体，只运行工具服务直到 Ctrl+C")
+    player.add_argument('--external-player', metavar='THREAD_ID',
+                        help='让已有的本机 Codex 桌面会话经 MCP 执行正式限时速通，由主控计预算、录制并核验成绩')
+    ap.add_argument('--external-player-wake', action=argparse.BooleanOptionalAction, default=None,
+                    help='Windows 桌面速通：按继续时唤起原会话，确认模型开跑后才计时')
     ap.add_argument("--autocompact", help="上下文自动压缩的窗口大小：auto，或 100000~1000000 的 token 数。不写时依次取模型档案（providers.json 模型行）、提供方的设置，开了节省上下文时用 500000，否则用 Claude Code 默认；续跑沿用原运行显式设的值")
     ap.add_argument("--no-study", action="store_true", help="跳过开始前的读知识库阶段（调试用）")
     ap.add_argument("--study-minutes", type=float, default=60.0,
@@ -196,6 +202,10 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
                          "（算出的逐帧轨迹可以用工作区的 show.trajectory() 交给系统画出来）")
     ap.add_argument("--runtime", choices=["container", "host"], default="container",
                     help="container：智能体在 Docker 容器里运行（默认）；host：在本机运行且只开放游戏工具（M2 的过渡方式）")
+    ap.add_argument("--environment", choices=tuple(ENVIRONMENTS),
+                    help="智能体执行环境。container 使用隔离容器，host 使用本机权限；默认沿用已有会话或运行预置。")
+    ap.add_argument("--host-retry-token-file", type=Path,
+                    help="已有本机桌面会话调用计划重算所用的本机令牌文件；其余游戏工具沿用现有连接。")
     ap.add_argument("--quota-wait", action=argparse.BooleanOptionalAction, default=None,
                     help="Claude 额度用完时是否等待：等待时游戏保持冻结，额度重置后接着同一个会话继续；--no-quota-wait 直接停止。Codex 账户额度耗尽时保留现场并停止，额度恢复后续跑。"
                          "不写时按提供方的用量设置（configs/local.providers.json 的 usage），默认等待")
@@ -252,6 +262,19 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
         except (OSError, ValueError) as exc:
             ap.error(f"启动目标无效：{exc}")
     previous = args.previous = load_previous(args.resume) if args.resume else None
+    saved_player = previous['state'].get('external_player') if previous else None
+    if previous and args.external_player and args.external_player != saved_player:
+        ap.error('续跑须使用原桌面会话，不能变更 Player 或将已有运行改为桌面接管')
+    if external_player := args.external_player or saved_player:
+        try:
+            external_player = str(uuid.UUID(external_player))
+        except (ValueError, TypeError, AttributeError):
+            ap.error('--external-player 需要有效的 Codex 桌面会话 ID')
+        if args.no_agent or args.prepared or args.fresh_session or args.note_file or args.codex_player_login:
+            ap.error('已有桌面会话由本机桌面端管理，不能同时指定调试服务、准备会话、另开会话、续跑留言或独立登录')
+        if args.engine not in (None, 'codex'):
+            ap.error('--external-player 使用 Codex 桌面会话')
+        args.engine = 'codex'
     args.note_text = None
     if args.note_file:
         if not args.resume:
@@ -264,7 +287,10 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
             raise SystemExit("--note-file 是空的")
     if previous:
         state = previous["state"]
-        for key in ("model", "effort", "max_minutes", "runtime", "provider"):
+        inherited = ("model", "effort", "max_minutes", "runtime", "provider")
+        if external_player:
+            inherited += ('bridge_port', 'mcp_port')
+        for key in inherited:
             flag = f"--{key.replace('_', '-')}"
             if not any(a == flag or a.startswith(flag + "=") for a in sys.argv):
                 setattr(args, key, state.get(key, getattr(args, key)))
@@ -434,6 +460,34 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
         raise SystemExit('--create-save 只可从序章新开一局，不能与续跑或跳过进档合用')
     cfg.runtime = args.runtime
     cfg.engine = args.engine or (previous["state"].get("engine", "claude") if previous else "claude")
+    cfg.external_player = external_player
+    saved_environment = previous['state'].get('environment') if previous else None
+    if previous and args.environment and args.environment != saved_environment and not args.fresh_session:
+        ap.error('续跑沿用原会话的执行环境；用 --fresh-session 可保留游戏交接并在新环境开会话')
+    cfg.environment = args.environment or saved_environment
+    if cfg.external_player and cfg.environment and cfg.environment != 'host':
+        ap.error('桌面会话只能绑定到本机执行环境')
+    token_file = args.host_retry_token_file or ((previous or {}).get('state') or {}).get('host_retry_token_file')
+    if token_file:
+        if not cfg.external_player:
+            ap.error('--host-retry-token-file 只接受已有本机桌面会话')
+        cfg.host_retry_token_file = Path(token_file).resolve()
+        try:
+            token = cfg.host_retry_token_file.read_text(encoding='utf-8').strip()
+        except OSError as exc:
+            ap.error(f'无法读取桌面重算令牌文件：{exc}')
+        if not 32 <= len(token) <= 160 or not token.isascii() or not all(ch.isalnum() or ch in '-_' for ch in token):
+            ap.error('桌面重算令牌须为 32–160 个 URL 安全字符')
+        cfg._host_retry_token = token
+    cfg.external_player_wake = (bool(previous and previous['state'].get('external_player_wake'))
+                                if args.external_player_wake is None else args.external_player_wake)
+    if cfg.external_player_wake and (not cfg.external_player or os.name != 'nt'):
+        ap.error('--external-player-wake 需要 Windows 上已有的 --external-player 会话')
+    if cfg.external_player:
+        if not math.isfinite(cfg.max_minutes) or cfg.max_minutes <= 0:
+            ap.error('桌面速通需要大于零且有限的现实时间预算')
+        if previous and cfg.budget_seconds <= float(previous['metrics'].get('elapsed_s') or 0):
+            ap.error('这次运行的现实时间预算已用完；请用 --max-minutes 指定大于已用时间的总上限')
     adapter = runtime(cfg.engine)
     if args.mode and args.knowledge and MODE_OF_KNOWLEDGE[args.knowledge] != args.mode:
         raise SystemExit("--mode 与旧参数 --knowledge 不一致，只写 --mode 即可")
@@ -461,6 +515,9 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
     if not any(a == '--effort' or a.startswith('--effort=') for a in sys.argv) and not previous:
         cfg.effort = adapter.effort_default()
     adapter.configure(cfg, cfg.provider)
+    environment = execution_environment(cfg)
+    if cfg.environment:
+        cfg.runtime = environment.capabilities.agent_location
     cfg.codex_player_login = cfg.engine == 'codex' and (
         previous['state'].get('codex_player_login') is True if previous else args.codex_player_login)
     if args.prepared and (args.no_study or previous):
@@ -468,6 +525,10 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
     prepared_metadata = {}
     if args.prepared:
         prepared_metadata = json.loads((Path(args.prepared)/'prepare_summary.json').read_text(encoding='utf-8'))
+        if cfg.environment is None and prepared_metadata.get('environment'):
+            cfg.environment = prepared_metadata['environment']
+            environment = execution_environment(cfg)
+            cfg.runtime = environment.capabilities.agent_location
         cfg.codex_player_login = cfg.engine == 'codex' and prepared_metadata.get('codex_player_login') is True
         if not any(a == '--model' or a.startswith('--model=') for a in sys.argv):
             cfg.model = prepared_metadata.get('requested_model') or prepared_metadata['metrics']['model']
@@ -572,7 +633,7 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
                                else args.continuous_music)
     if not args.no_agent and adapter.mcp:
         check_provider(cfg.provider_info)
-    if adapter.mcp and cfg.third_party and cfg.runtime != "container" and not args.no_agent:
+    if adapter.mcp and cfg.third_party and not environment.capabilities.programs and not args.no_agent:
         raise SystemExit("第三方模型提供方只支持容器运行方式")
     if previous:
         state = previous["state"]
@@ -687,7 +748,8 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
                 ap.error('续跑尾声需要已达标的 7A 成绩与原录像')
             cfg.speedrun_summit_epilogue = True
         if (cfg.mode != 'speedrun' or cfg.play_scope != 'chapter' or cfg.completion_policy != 'stop'
-                or args.no_agent or (not cfg.speedrun_summit_epilogue and (len(target) != 1 or not Piece.of(target[0]).whole()))):
+                or args.no_agent
+                or (not cfg.speedrun_summit_epilogue and (len(target) != 1 or not Piece.of(target[0]).whole()))):
             ap.error('速通时间目标需要单张指定地图的整章速通与通关停止策略')
         if not args.record:
             ap.error('速通时间目标需要允许 Player 开启录像，不能使用 --no-record')
@@ -705,16 +767,18 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
             raise SystemExit('通关后继续目前适用于整章范围；按段计划请使用 stop 完成策略')
     if cfg.pause_limit and not cfg.sim:
         raise SystemExit("--limit-planning 只用于开模拟器的版本（关模拟器的版本不限制思考与调用）")
-    if cfg.sim and not cfg.pause_limit and not capabilities.programs:
+    if cfg.sim and not cfg.pause_limit and not (capabilities.programs or cfg.external_player):
         raise SystemExit("直接调用的预置模拟器只能用于容器运行方式（本机运行方式请加 --no-sim，或加 --limit-planning 改用主控限额预测）")
-    relay_eligible = cfg.sim and not cfg.pause_limit and capabilities.programs and (cfg.sim_dir / 'sim.py').is_file()
+    relay_eligible = (cfg.sim and not cfg.pause_limit and capabilities.needs_container and capabilities.programs
+                      and (cfg.sim_dir / 'sim.py').is_file())
     if args.sim_relay is True and not relay_eligible:
         raise SystemExit('--sim-relay 需要不限额速通、容器运行方式和完整的 sim/dist')
     use_relay = (previous['state'].get('sim_relay', False) if previous else True) if args.sim_relay is None else args.sim_relay
     cfg.sim_relay = bool(relay_eligible and use_relay)
     if cfg.sim:
-        if not (cfg.sim_dir / "celeste-sim").is_file():
-            raise SystemExit(f"找不到预置模拟器：{cfg.sim_dir / 'celeste-sim'}（模拟器只在本机，见使用说明的预置模拟器一节；"
+        executable = (cfg.sim_dir / 'celeste-sim') if cfg.pause_limit else environment.simulator_executable(cfg)
+        if not executable.is_file():
+            raise SystemExit(f"找不到预置模拟器：{executable}（模拟器只在本机，见使用说明的预置模拟器一节；"
                              "没有模拟器时用 --no-sim 运行关模拟器的版本）")
     profile_origin = previous['state'] if previous else prepared_metadata
     if profile_origin:
@@ -752,6 +816,8 @@ def write_run_state(run_dir: Path, cfg: RunConfig, session_id: str | None, previ
                     *, piece_pending: bool | None = None) -> None:
     """记下续跑需要的设置与 Claude Code 会话编号。"""
     all_chapters = previous["state"].get("all_chapters") if previous else (list(cfg.chapters) if cfg.chapters else None)
+    if not previous and all_chapters is None and cfg.speedrun_target_ticks is not None and cfg.chapter is not None:
+        all_chapters = [cfg.chapter]
     extended = getattr(cfg, "_extended_plan", None)     # 续跑时追加了章节（见 parse_args）
     if extended:
         from .segments import chapters_of
@@ -776,6 +842,13 @@ def write_run_state(run_dir: Path, cfg: RunConfig, session_id: str | None, previ
              "controller_parent_pid": os.getppid(),
              "bridge_port": cfg.bridge_port}
     state['kb_required'] = dict(cfg.kb_required)
+    if cfg.environment:
+        state['environment'] = cfg.environment
+    if cfg.external_player:
+        state['external_player'] = cfg.external_player
+        state['external_player_wake'] = cfg.external_player_wake
+        if cfg.host_retry_token_file:
+            state['host_retry_token_file'] = str(cfg.host_retry_token_file)
     from .model_profile import profile_state
     state.update(profile_state(cfg))
     if getattr(cfg, '_machine_settings_origin', None):
@@ -1209,10 +1282,10 @@ def port_free(port: int) -> bool:
 async def run_async(cfg: RunConfig, args: argparse.Namespace, run_dir: Path, token: str | None,
                     previous: dict | None = None, recorder: Recorder | None = None) -> dict:
     study = None
-    if workspace_capabilities(cfg).needs_container and not args.no_agent:
+    if workspace_capabilities(cfg).workspace_read and not args.no_agent:
         from .kb_access import prepare_view
         prepare_view(cfg)        # 有不给看的文件或本机追加资料时，同步合并后的副本（挂进容器 /kb）
-    if cfg.study and workspace_capabilities(cfg).workspace_read and not args.no_agent:
+    if cfg.study and workspace_capabilities(cfg).workspace_read and not (args.no_agent or cfg.external_player):
         from .sim_mode import sim_readme
         study = KbStudy(cfg.kb_dir, cfg.study_minutes, sim_readme(cfg), required=cfg.kb_required)
         if not study.has_reference and cfg.knowledge_profile == "full":
@@ -1311,7 +1384,7 @@ def _shutdown_mode(cfg, args, session, *, interrupted=False, model_failed=False)
     Explicit interruption/model failure/legacy Claude early exit retains capture;
     ordinary user stop and natural completion still return manual control.
     """
-    if args.no_agent:
+    if args.no_agent and not getattr(cfg, 'external_player', None):
         return 'release'
     if (session.done and getattr(session, 'summit_credits_finished', False)
             and not getattr(session, 'summit_epilogue_entered', False)):
@@ -1403,9 +1476,9 @@ async def _run_connected_session(cfg, args, run_dir, token, previous, study, met
         resumed_session, session_id = choose_session(previous, args.fresh_session, prepared)
         if cfg.engine == 'codex' and resumed_session is None:
             session_id = None  # App Server assigns the ID; a failed startup must not publish a placeholder.
-        if args.no_agent:
-            metrics.update(telemetry_source="external", chat_thread_id=None)
-        write_run_state(run_dir, cfg, None if args.no_agent else session_id, previous,
+        if args.no_agent or cfg.external_player:
+            metrics.update(telemetry_source="external", chat_thread_id=cfg.external_player)
+        write_run_state(run_dir, cfg, None if args.no_agent or cfg.external_player else session_id, previous,
                         piece_pending=getattr(session, 'chapter_finished', None))
         if args.prepared:
             try:
@@ -1461,7 +1534,13 @@ async def _run_connected_session(cfg, args, run_dir, token, previous, study, met
             live = LiveStatus(session.workspace / "game" / "hud_status.json", metrics)
             live.start()
         session.allow_goal_report = not args.no_agent
+        if cfg.engine == 'claude' and execution_environment(cfg).local_files:
+            from secrets import token_urlsafe
+            cfg._host_retry_token = token_urlsafe(32)
         server = build_server(session, study)
+        if cfg.external_player:
+            from .external_player import ExternalPlayer
+            runner = ExternalPlayer(cfg, run_dir, session, metrics, start_paused=args.start_paused)
         app = server.streamable_http_app(streamable_http_path="/mcp", session_idle_timeout=None, host="127.0.0.1",
                                          transport_security=TRANSPORT_SECURITY)
         add_gate_route(app, metrics, cfg.live_remind_s if capabilities.workspace_write else None,
@@ -1493,6 +1572,9 @@ async def _run_connected_session(cfg, args, run_dir, token, previous, study, met
                 session.mark_speedrun_recording()
         if getattr(session, 'done', False):
             reason = session.done_reason
+        elif cfg.external_player:
+            print(f'[run] 已绑定桌面 Player {cfg.external_player}，现实预算 {cfg.max_minutes:g} 分钟', flush=True)
+            reason = await runner.run(web_task)
         elif args.no_agent:
             print("[run] --no-agent：工具服务已就绪，按 Ctrl+C 结束", flush=True)
             await web_task
@@ -1502,10 +1584,13 @@ async def _run_connected_session(cfg, args, run_dir, token, previous, study, met
             reason = session.done_reason
         else:
             preflight = getattr(args, 'codex_preflight', None)
-            container = preflight[0] if preflight and preflight[1] == cfg.mcp_port else None
-            if capabilities.needs_container:
-                if container is None:
-                    container = await asyncio.to_thread(ensure_container, cfg, lambda m: print(m, flush=True))
+            valid_preflight = preflight and preflight[1] == cfg.mcp_port
+            container = preflight[0] if valid_preflight else None
+            if not valid_preflight:
+                environment = execution_environment(cfg)
+                container = await asyncio.to_thread(environment.prepare, cfg,
+                                                    provision=ensure_container)
+            if container is not None:
                 print(f"[run] 智能体容器：{container}（工作区 {cfg.workspace_dir}）", flush=True)
                 session.container = container
             if getattr(cfg, 'sim_relay', False):
@@ -1545,7 +1630,8 @@ async def _run_connected_session(cfg, args, run_dir, token, previous, study, met
                 shutdown = 'release' if primary is None else 'retain'
             else:
                 shutdown = _shutdown_mode(cfg, args, session,
-                                          interrupted=bool(runner and runner.interrupted_for_resume),
+                                          interrupted=bool(runner and (runner.interrupted_for_resume
+                                                               or getattr(runner, 'retain_for_resume', False))),
                                           model_failed=bool(runner and getattr(runner, 'retain_on_model_failure', False)
                                                             and not runner.stop_requested))
         except BaseException as error:
@@ -1634,6 +1720,8 @@ async def _run_connected_session(cfg, args, run_dir, token, previous, study, met
                            session_id=runner.session_id if runner else None, run_dir=str(run_dir),
                            resumed_from=str(previous["dir"]) if previous else None,
                            kb_study=study.summary() if study else None, recording=recording)
+            if cfg.external_player:
+                summary['external_player'] = cfg.external_player
             if cleanup_errors:
                 summary['cleanup_errors'] = [f'{label}：{error}' for label, error in cleanup_errors]
             game_watch = getattr(session, 'game_watch', None)
@@ -1885,12 +1973,13 @@ def _main(cfg, args) -> int:
     check_reserved_slot(REPO_ROOT / 'runs', cfg, previous)
     if not port_free(cfg.mcp_port):
         raise SystemExit(f"端口 {cfg.mcp_port} 已被占用：可能有另一个主控在运行，或用 --mcp-port 换一个端口")
-    if not args.no_agent and cfg.engine == 'codex':
+    if not (args.no_agent or cfg.external_player) and cfg.engine == 'codex':
         from .codex_preflight import verify_model
         log_dir = REPO_ROOT / 'local' / 'codex-preflight' / uuid.uuid4().hex
         try:
-            container = ensure_container(cfg, lambda message: print(message, flush=True))
-            print(f'[run] 正在验证 Codex 容器 {container} 的模型访问', flush=True)
+            environment = execution_environment(cfg)
+            container = environment.prepare(cfg, lambda message: print(message, flush=True), provision=ensure_container)
+            print(f'[run] 正在验证 Codex 执行环境 {container or environment.name} 的模型访问', flush=True)
             asyncio.run(verify_model(cfg, container, log_dir))
         except (RuntimeError, OSError) as exc:
             print(f'[run] Codex 开局预检失败，未接管游戏或启动录像。{exc}。预检日志 {log_dir}', flush=True)
@@ -1898,6 +1987,9 @@ def _main(cfg, args) -> int:
         args.codex_preflight = (container, cfg.mcp_port)
     from .bridge_requirements import preflight_bridge, require_summit_epilogue
     hello = preflight_bridge(cfg.bridge_port)
+    external_player = getattr(cfg, 'external_player', None)
+    if external_player and not previous and any(hello.get(key) for key in ('active', 'input_owned', 'record_chapter_active')):
+        raise SystemExit('游戏已被接管或仍在录制；请先结束当前运行，或从原桌面运行续跑')
     require_summit_epilogue(cfg, hello)
     from .speedrun_goal import require_capture_bridge
     require_capture_bridge(cfg, hello)
@@ -1960,7 +2052,7 @@ def _main(cfg, args) -> int:
         print("[run] 桥接还不支持游戏内 HUD（需要 0.13.0）：这次改用网页 HUD", flush=True)
         cfg.hud_mod = False
     from .runtimes import runtime
-    token = None if args.no_agent else runtime(cfg.engine).token(cfg)
+    token = None if args.no_agent or cfg.external_player else runtime(cfg.engine).token(cfg)
     run_dir = make_run_dir(cfg.agent)
     if getattr(cfg, 'map_task', None):
         from tools.bridge_client import BridgeClient
@@ -2032,7 +2124,7 @@ def _main(cfg, args) -> int:
                 recorder.bind_run(run_dir)
                 from .chapter_recording import wrap
                 recorder = wrap(cfg,recorder)
-            enter_save(cfg, recorder, player=not args.no_agent)
+            enter_save(cfg, recorder, player=not args.no_agent or bool(external_player))
             handoff_needed = True
         summary = asyncio.run(run_async(cfg, args, run_dir, token, previous, recorder))
     except KeyboardInterrupt:

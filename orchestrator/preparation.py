@@ -14,6 +14,7 @@ from .lifecycle import host_runner
 from .runtimes import RUNTIMES, runtime
 from .config import REPO_ROOT, RunConfig
 from .container import ensure_container
+from .execution import ENVIRONMENTS, execution_environment
 from .codex_container import CodexLoginRequired
 from .kb_study import KbStudy
 from .kb_layout import study_identity
@@ -43,7 +44,11 @@ async def _prepare(args, profile):
                     knowledge_profile=args.knowledge, mode='explore' if args.knowledge == 'explore' else 'speedrun',
                     sim=False, sim_assist=False,
                     live=True, max_minutes=args.max_minutes)
+    cfg.environment = getattr(args, 'environment', None)
     adapter.configure(cfg, args.provider)
+    environment = execution_environment(cfg)
+    if cfg.environment:
+        cfg.runtime = environment.capabilities.agent_location
     from .sim_mode import preparation_sim
     cfg.sim = preparation_sim(cfg, getattr(args, 'sim', None))
     cfg.codex_player_login = getattr(args, 'codex_player_login', False) and cfg.engine == 'codex'
@@ -66,7 +71,7 @@ async def _prepare(args, profile):
     args.prepare_directory = directory
     run_log.attach(directory)
     print(f"[{cfg.engine}] 准备日志：{directory}", flush=True)
-    container = await asyncio.to_thread(ensure_container, cfg)
+    container = await asyncio.to_thread(environment.prepare, cfg, provision=lambda settings, _: ensure_container(settings))
     game = cfg.workspace_dir / "game"
     game.mkdir(parents=True, exist_ok=True)
     install_game_helpers(cfg.workspace_dir)
@@ -103,6 +108,7 @@ async def _prepare(args, profile):
                 effective_profile = model_profile_state(cfg, resolved_model=metrics.state.model)
                 result = {"reason": reason, "quick_check": args.quick_check, "game_tools_registered": True, "success":runner.completed_preparation,
                           "engine":cfg.engine, "provider":cfg.provider, "runtime":cfg.runtime, "requested_model":cfg.model,
+                          "environment": cfg.environment,
                           "knowledge_profile": cfg.knowledge_profile, "mode": cfg.mode, "sim_direct": cfg.sim,
                           "kb_study": study.summary(), "kb_hashes": hashes,
                           "kb_identity": study_identity(study.kb_dir),
@@ -110,6 +116,8 @@ async def _prepare(args, profile):
                           "codex_player_login": cfg.codex_player_login, **profile_state, **effective_profile}
                 if login_required:
                     result['login_required'] = login_required
+                if cfg.engine == 'codex':
+                    result.update(session_storage=environment.codex_storage, session_container=container)
                 if run_log.is_crash(crash := sys.exception()):
                     result.update(reason=run_log.crash_reason(crash), error=run_log.describe(crash))
                 (directory / "prepare_summary.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -120,8 +128,9 @@ async def _prepare(args, profile):
         from .session_store import write_json
         from .control import RunControl
         write_json(directory/'run_state.json', {
-            **({'session_storage':'container', 'session_container':container} if cfg.engine == 'codex' else {}),
+            **({'session_storage': environment.codex_storage, 'session_container':container} if cfg.engine == 'codex' else {}),
             'engine':cfg.engine, 'provider':cfg.provider, 'runtime':cfg.runtime, 'mcp_port':cfg.mcp_port,
+            'environment': cfg.environment,
             'agent':cfg.agent, 'save':'', 'save_slot':None, 'model':metrics.state.model,
             'requested_model':cfg.model, 'effort':metrics.state.effort, 'knowledge_profile':cfg.knowledge_profile, 'mode':cfg.mode,
             'session_id':runner.session_id, 'session_kind':'ready', 'prepared_dir':str(directory),
@@ -136,6 +145,7 @@ async def _prepare(args, profile):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--engine", choices=list(RUNTIMES), default="codex")
+    ap.add_argument("--environment", choices=tuple(ENVIRONMENTS))
     ap.add_argument("--provider", default=None)
     ap.add_argument("--agent", default=None)
     ap.add_argument("--profile", help="使用指定控制台预设的提示词和知识库")

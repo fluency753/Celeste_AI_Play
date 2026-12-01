@@ -21,11 +21,10 @@ from .session_store import load_json, write_json
 from .navigation import ChapterNavigation
 from .action_policy import BLOCK_STOPS
 from .detour import OFFICIAL_MAPS, enabled as detour_enabled, map_label
-from .execution import workspace_capabilities
+from .execution import execution_environment, workspace_capabilities, workspace_reference
 from .collision_snapshot import current_collision, collision_summary
 from .collision_view import render_collision_view
 from .observation import enrich_obs, fmt_ticks, skip_opportunity_hint
-from .sandbox import run_program
 from .goals import GoalManager
 from .modes import act_frame_cap, act_frame_min, is_explore
 from .token_menu import TokenMenu, TokenMenuBoundary
@@ -293,8 +292,9 @@ class RequestTicket:
     thought lead) happens before the first input, so validity is checked there.
     Once input has started, the rest of the same request keeps its executed range.
     """
-    def __init__(self, check, call_id=None):
+    def __init__(self, check, call_id=None, *, trusted_program=False):
         self.check, self.started, self.call_id = check, False, call_id
+        self.trusted_program = trusted_program
 
     def refused(self):
         return None if self.started else self.check()
@@ -552,7 +552,10 @@ class GameSession:
         self.client.step_options = self._step_options
         self.client.step_filter = self._token_step_filter
         self.client.after_step = self._after_step
-        self.client.cancel_check = lambda: self.goals.immediate or (self.goals.stop_motion.is_set() and self.done_reason != "章节完成") or (self._token_advancing and (self._token_cancel.is_set() or not self.token_guard()))
+        self.client.cancel_check = lambda: (self.goals.immediate
+            or (self.goals.stop_motion.is_set() and self.done_reason != "章节完成")
+            or (self.done_reason != "章节完成" and getattr(self, 'wall_budget_expired', lambda: False)())
+            or (self._token_advancing and (self._token_cancel.is_set() or not self.token_guard())))
         from .chapter_recording import menu_options
         task = getattr(self, "map_task", None)
         reply = self.client.call("activate", entities=False, tiles=False, continuous_music=self.cfg.continuous_music,
@@ -1665,12 +1668,15 @@ class GameSession:
             # 每次尝试都要由智能体自己想过、带一句新的思考语句发起，所以不自动重试
             plan = replace(plan, retry=None)
             pre_notes.append("本次运行关闭了自动重试，计划里的 retry 被忽略")
-        if plan.retry and not self.container:
-            raise ActError("本次运行不能自动重试（没有智能体容器），请去掉计划里的 retry")
+        environment = execution_environment(self.cfg)
+        if plan.retry and not environment.can_run_program(self.container):
+            raise ActError("当前执行环境不能运行自动重试程序，请去掉计划里的 retry")
+        if plan.retry and environment.local_files and not getattr(REQUEST_TICKET.get(), 'trusted_program', False):
+            raise ActError('本机计划重算需要主控验证调用来源。请在当前执行器自行运行重算程序，或配置受信的本机工具连接。')
         plan_path = None
         if plan_file:
             rel = self._plan_path(plan_file).relative_to(self.workspace.resolve())
-            plan_path = "/workspace/" + rel.as_posix()   # 容器里看到的路径
+            plan_path = workspace_reference(self.cfg, self.workspace, *rel.parts)
 
         # 冻结在智能体调用 act 时结束：先算好僵直（不含等规划回放放完、等 HUD 换思考的时间）
         stiff_stats, self.replay_stiffness = (getattr(self, 'replay_stiffness', None) or self.freeze_stats()), None
@@ -1707,9 +1713,10 @@ class GameSession:
                 "deviation": result.get("deviation"), "events": result.get("events"),
                 "consumed": result["consumed"], "planned": result["planned"],
             })
-            program = run_program(self.container, retry.command, retry.timeout_s, env={
+            program = environment.run_program(self.workspace, self.container, retry.command, retry.timeout_s, env={
                 "CELESTE_RETRY_ATTEMPT": attempt, "CELESTE_RETRY_REASON": reason,
-                "CELESTE_RETRY_FILE": "/workspace/game/retry.json", "CELESTE_PLAN_FILE": plan_path,
+                "CELESTE_RETRY_FILE": workspace_reference(self.cfg, self.workspace, 'game', 'retry.json'),
+                "CELESTE_PLAN_FILE": plan_path,
             })
             self.metrics.add(retries=1, replan_s=program.seconds)
             record = {"kind": "replan", "attempt": attempt, "reason": reason, "seconds": round(program.seconds, 2),
@@ -2697,7 +2704,9 @@ class GameSession:
                 'game_process_id':values.get('game_epoch'),
                 'bridge_elapsed_seconds':frame/60 if frame is not None else None,
                 'chapter_elapsed_seconds':ticks/10_000_000 if ticks is not None else None},
-                'real':{'elapsed_seconds':values['elapsed'], 'playing':self.metrics.playing},
+                'real':{'elapsed_seconds':values['elapsed'], 'playing':self.metrics.playing,
+                        'budget_seconds':self.cfg.budget_seconds,
+                        'remaining_seconds':max(0.0, self.cfg.budget_seconds - values['elapsed'])},
                 'goal':self.goals.time_status(values)}
             target_ticks = self.speedrun_target_ticks
             summit_epilogue = getattr(self.cfg, 'speedrun_summit_epilogue', False)
@@ -3413,10 +3422,14 @@ class GameSession:
                 else:self._chapter_complete()
 
     def request_map_entry(self, sid, mode, reason):
+        from .map_task import Map
         with self.lock:
             if not self.map_task or self.done:
                 raise ValueError('当前没有进行中的地图任务')
-            return self.map_task.request({'sid': sid, 'mode': mode}, reason)
+            map_identity = {'sid': sid, 'mode': mode}
+            if getattr(self, '_map_task_scope_fault', None) and Map.read(map_identity) != self._map_task_scope_map:
+                raise ValueError('越界暂停时只能为最近观测到的越界地图提交申请')
+            return self.map_task.request(map_identity, reason)
 
     def resolve_map_entry(self, request_id, approve):
         with self.lock:
@@ -3427,54 +3440,78 @@ class GameSession:
             self._flush_map_task_admission()
             return request
 
-    def _flush_map_task_admission(self):
+    def _flush_map_task_admission(self, *, verify_context=False):
         if getattr(self, '_map_task_admission_dirty', False):
-            self.client.call('map_task_admission', **self.map_task.admission())
+            verification = {'verify_context': True, 'image': False, 'entities': False, 'tiles': False} if verify_context else {}
+            result = self.client.call('map_task_admission', **self.map_task.admission(), **verification)
             self._map_task_admission_dirty = False
+            return result.get('obs') if verify_context else None
 
     def recheck_map_task(self):
         with self.lock:
             obs = self.client.call('observe', image=False, entities=False, tiles=False)['obs']
-            self._commit_map_task(obs)
+            self._commit_map_task(obs, rechecking=True)
 
     def _pause_map_task(self, reason):
         from .control import RunControl
         RunControl(self.run_dir).enqueue('pause', json.dumps({'pause_fault': {
             'category': 'state_verification', 'reason': reason}}, ensure_ascii=False))
 
-    def _commit_map_task(self, obs, *, connecting=False):
+    def _commit_map_task(self, obs, *, connecting=False, rechecking=False):
         try:
-            self._record_map_task(obs, connecting=connecting)
+            self._record_map_task(obs, connecting=connecting, rechecking=rechecking)
         except (OSError, RuntimeError) as exc:
             if connecting:
                 raise
             reason = f'地图事件暂未核对完成，已停止后续推进。{exc}'
             if not getattr(self, '_map_task_sync_fault', None):
                 self._map_task_sync_fault = reason
-                self._pause_map_task(reason)
+                if not rechecking:
+                    self._pause_map_task(reason)
         else:
             self._map_task_sync_fault = None
 
-    def _record_map_task(self, obs, *, connecting):
-        from .map_task import Map
+    def _record_map_task(self, obs, *, connecting, rechecking):
+        from .map_task import Map, settled_chapter_menu
         task = self.map_task
-        changed = task.observe(obs)
+        scope_fault = getattr(self, '_map_task_scope_fault', None)
+        if task.observe(obs):
+            self._map_task_admission_dirty = True
+        same_slot = (obs.get('save') or {}).get('slot') == task.slot
+        if scope_fault and not same_slot:
+            return
         level = obs.get('level') if obs.get('scene') == 'Level' else None
-        if level and 'mode' in level:
-            current = Map.read(level)
-            previous = task.state.get('settling') or (task.state.get('last_match') or {}).get('map')
-            if (current not in task.allowed() and previous != current.json()
-                    and not obs.get('summitEpilogue')):
+        current = Map.read(level) if level and 'mode' in level else None
+        allowed = task.allowed()
+        if current is not None:
+            previous = task.state.get('settling')
+            normal_transit = not scope_fault and (previous == current.json() or obs.get('summitEpilogue'))
+            if current not in allowed and not normal_transit:
                 reason = f'游戏已切换到范围外地图 {current.sid}（mode {current.mode}），已停止后续推进'
                 if connecting:
                     raise ActError(reason)
-                if not getattr(self, '_map_task_scope_fault', None):
-                    self._map_task_scope_fault = reason
+                self._map_task_scope_map = current
+                self._map_task_scope_fault = reason
+                if not scope_fault and not rechecking:
                     self._pause_map_task(reason)
                 return
-        if changed:
+        if scope_fault:
+            verified_context = current in allowed or settled_chapter_menu(obs) and not obs.get('saving')
+            if not (rechecking and verified_context):
+                return
+            # The paused controller may resume only after Bridge confirms admission for the proven context.
             self._map_task_admission_dirty = True
-        self._flush_map_task_admission()
+        verified = self._flush_map_task_admission(verify_context=bool(scope_fault))
+        if scope_fault:
+            verified = verified or {}
+            level = verified.get('level') if verified.get('scene') == 'Level' else None
+            live = Map.read(level) if level and 'mode' in level else None
+            if (verified.get('map_task_owner') != task.state['owner'] or
+                    (verified.get('save') or {}).get('slot') != task.slot or
+                    not (live in allowed or settled_chapter_menu(verified) and not verified.get('saving'))):
+                return
+            self._map_task_scope_fault = None
+            self._map_task_scope_map = None
         if task.state['completed'] and not self.done:
             self._mark_done('地图目标达成')
 

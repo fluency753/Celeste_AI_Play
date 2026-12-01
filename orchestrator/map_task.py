@@ -22,6 +22,12 @@ class Map:
         return {'sid': self.sid, 'mode': self.mode}
 
 
+def settled_chapter_menu(obs):
+    menu = obs.get('menu') or {}
+    return (obs.get('scene') == 'Overworld' and menu.get('ready') is True
+            and menu.get('current') in {'OuiChapterSelect', 'OuiChapterPanel'})
+
+
 def validate_task(value):
     if not isinstance(value, dict) or set(value) - {'start', 'campaign', 'goals', 'include_epilogue', 'allow'}:
         raise ValueError('地图任务须提供 goals，并可指定 start 和 campaign')
@@ -254,9 +260,7 @@ class MapTask:
                 state['settling'] = live.json()
             updated = True
         previous = state.get('settling')
-        menu = obs.get('menu') or {}
-        settled_menu = (obs.get('scene') == 'Overworld' and menu.get('ready') is True
-                        and menu.get('current') in {'OuiChapterSelect', 'OuiChapterPanel'})
+        settled_menu = settled_chapter_menu(obs)
         if previous and not obs.get('saving') and (settled_menu
                 or live is not None and live != Map.read(previous) and obs.get('controllable')):
             continuing_native_exit = (state['index'] < len(self.goals) and live is not None

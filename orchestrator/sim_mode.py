@@ -37,7 +37,8 @@ def sim_readme(cfg) -> dict | None:
 
 
 def preparation_sim(cfg, requested: bool | None = None) -> bool:
-    installed = (cfg.sim_dir / 'celeste-sim').is_file()
+    from .execution import execution_environment
+    installed = execution_environment(cfg).simulator_executable(cfg).is_file()
     speedrun = cfg.knowledge_profile == 'full'
     if requested and not (speedrun and installed):
         raise ValueError('准备阶段启用预置模拟器需要 --knowledge full 和 sim/dist/celeste-sim')

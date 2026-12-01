@@ -1321,6 +1321,55 @@ class DetourControlTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DetourUiTests(unittest.TestCase):
+    def test_map_task_permission_defaults_survive_profile_roundtrip(self):
+        import shutil
+        import subprocess
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('Node needed for real UI state code')
+        source = (Path(__file__).resolve().parents[1] / 'overlay' / 'console.html').read_text(encoding='utf-8')
+
+        def section(first, last):
+            return source[source.index(first):source.index(last, source.index(first))]
+
+        script = '''const assert = require('node:assert/strict');
+const inputs = {}, ui = {};
+const $ = id => inputs[id] ??= {checked:false, dataset:{}, handlers:[], addEventListener(type, fn){this.handlers.push(fn)}};
+const change = (id,value) => { const e=$(id); e.checked=value; for(const fn of e.handlers) fn({target:e}); };
+const updateSummary=()=>{}, notInProfile=()=>[];
+const formOptions=()=>({allow_detour:$('allowDetour').checked && !$('mapTaskEnabled').checked,
+  action_permissions:{restart_chapter:$('allowRestartChapter').checked,
+  return_to_map:$('allowReturnToMap').checked, save_quit:false}});
+'''
+        script += section('const MAP_TASK_PERMISSION_FIELDS', '// 存进配置的表单设置')
+        script += section('function profileForm()', 'function profileSnapshot()')
+        script += section('$("mapTaskEnabled").addEventListener', '$("mapTask").addEventListener')
+        script += section('$("allowDetour").addEventListener', '$("fastToggle").addEventListener')
+        script += 'function restore(form) { const check=()=>{}, has=key=>Object.hasOwn(form,key);\n'
+        script += section('  const detour = $("allowDetour");\n  if (typeof form.allow_detour', '  if (has("cutscene_mode"') + '}\n'
+        script += '''const ordinary=profileForm();
+assert.deepEqual(ordinary.action_permissions,{save_quit:false});
+restore(ordinary);
+change('allowDetour',true);
+change('mapTaskEnabled',true);
+assert.equal($('allowReturnToMap').checked,true);
+assert.equal($('allowRestartChapter').checked,true);
+assert.deepEqual(profileForm().action_permissions,{save_quit:false});
+change('allowReturnToMap',false);
+const saved=profileForm();
+assert.deepEqual(saved.action_permissions,{save_quit:false,return_to_map:false});
+assert.equal(saved.allow_detour,true);
+$('allowDetour').checked=false;
+restore(saved);
+assert.equal($('allowReturnToMap').checked,false);
+change('mapTaskEnabled',false);
+assert.equal($('allowDetour').checked,true);
+assert.equal($('allowReturnToMap').checked,true);
+change('mapTaskEnabled',true);
+assert.equal($('allowReturnToMap').checked,false);
+'''
+        subprocess.run([node, '-e', script], check=True)
+
     def test_console_and_hud_toggle_render_and_send(self):
         import shutil
         import subprocess
@@ -1366,7 +1415,7 @@ class DetourUiTests(unittest.TestCase):
                 with self.subTest(filename=filename, detour=detour):
                     self.assertEqual((result['value'], result['disabled']), ('allow', disabled))
         console = (root / 'overlay' / 'console.html').read_text(encoding='utf-8')
-        self.assertIn('$("allowReturnToMap").addEventListener("change", (e) => { if (!e.target.checked) $("allowDetour").checked = false; });', console)
+        self.assertIn('if (!e.target.checked && !$("mapTaskEnabled").checked) $("allowDetour").checked = false;', console)
         self.assertIn('allow_detour: $("allowDetour").checked', console)
         self.assertIn('允许去计划外的已解锁地图', console)
 

@@ -537,8 +537,8 @@
           <label class="switch"><span class="text"><b>开始时先暂停</b><span>进入章节后先暂停，点“继续”后才开始</span></span><input type="checkbox" id="startPaused"></label>
           <label class="switch"><span class="text"><b>剧情交给智能体</b><span>关时由主控自动跳过剧情</span></span><input type="checkbox" id="cutsceneAgent"></label>
           <label class="switch" id="permsFixed" hidden><span class="text"><b>游戏操作：全部开放</b><span>速通模式固定允许重启章节、返回地图、保存并退出与全部按键；暂停菜单的「选项」「Mod 选项」仍由主控拦截</span></span><input type="checkbox" checked disabled aria-label="游戏操作全部开放"></label>
-          <label class="switch" data-perm><span class="text"><b>允许重启章节</b><span>默认禁止，已核验完成后的退出由主控授权</span></span><input type="checkbox" id="allowRestartChapter"></label>
-          <label class="switch" data-perm><span class="text"><b>允许返回地图</b><span>默认禁止，已核验完成后的退出由主控授权</span></span><input type="checkbox" id="allowReturnToMap"></label>
+          <label class="switch" data-perm><span class="text"><b>允许重启章节</b><span>已加载地图任务默认允许，章节计划默认禁止</span></span><input type="checkbox" id="allowRestartChapter"></label>
+          <label class="switch" data-perm><span class="text"><b>允许返回地图</b><span>已加载地图任务默认允许，入场仍由任务范围控制</span></span><input type="checkbox" id="allowReturnToMap"></label>
           <label class="switch" data-perm><span class="text"><b>允许保存退出</b><span>默认禁止，已核验完成后的退出由主控授权</span></span><input type="checkbox" id="allowSaveQuit"></label>
           <label class="switch"><span class="text"><b>允许去计划外的已解锁地图</b><span>智能体可以自行返回地图，去其他已解锁的官方章节、面与检查点（例如收集水晶之心）再回来；计划不变，开启时一并允许返回地图</span></span><input type="checkbox" id="allowDetour"></label>
         </div>
@@ -633,7 +633,7 @@
 
         <div class="group-title">运行方式与端口</div>
         <div class="row">
-          <label class="field">运行方式<select id="runMode"><option value="container">Docker 容器（默认）</option><option value="host">本机（只有游戏工具，没有沙箱）</option></select></label>
+          <label class="field">运行环境<select id="runMode"><option value="container">Docker 容器</option><option value="host">旧版兼容（仅游戏工具）</option></select></label>
         </div>
         <div class="row" style="margin-top:8px">
           <label class="field">自写程序最多用几个 CPU 核（探索模式）<input type="number" id="agentCpus" min="1" step="1" placeholder="默认本机的核数"></label>
@@ -1254,6 +1254,9 @@ function markdown(src, base = "") {
 
 async function loadOptions() {
   const o = ui.options = await getJSON("/api/console/options");
+  if (o.execution_environments) {
+    $("runMode").replaceChildren(...o.execution_environments.map(env => new Option(env.label, env.id)));
+  }
   ui.profiles = o.profiles || null;
   const form = ui.profiles?.current?.form || null;
   ui.pins = new Set(pinsOf(form));
@@ -1791,11 +1794,10 @@ async function loadMapTaskCatalog() {
   const note = $("mapCatalogNote");
   button.disabled = true;
   try {
-    const query = new URLSearchParams({ bridge_port: $("bridgePort").value || 47774,
-                                         mcp_port: $("mcpPort").value || 47780 });
-    const response = await fetch("/api/console/campaign-catalog?" + query);
-    const catalog = await response.json();
-    if (!response.ok) throw new Error(catalog.error || "无法读取地图目录");
+    const catalog = await postJSON("/api/console/campaign-catalog", {
+      bridge_port: Number($("bridgePort").value || 47774),
+      mcp_port: Number($("mcpPort").value || 47780),
+    });
     ui.taskMaps = catalog.maps;
     select.replaceChildren(...ui.taskMaps.map((row, index) => new Option(
       [row.lobby_name || row.level_set, row.name_zh || row.name || row.sid, row.side_label || row.side,
@@ -1975,10 +1977,26 @@ async function startRun(event) {
 
 function profileReadonly() { return !!(ui.profiles && ui.profiles.current && ui.profiles.current.readonly); }
 
+const MAP_TASK_PERMISSION_FIELDS = [["allowRestartChapter", "restart_chapter"], ["allowReturnToMap", "return_to_map"]];
+function syncMapTaskPermissions() {
+  const active = $("mapTaskEnabled").checked, detour = $("allowDetour");
+  detour.disabled = active;
+  for (const [id, key] of MAP_TASK_PERMISSION_FIELDS) {
+    const input = $(id), override = input.dataset.override;
+    input.checked = (!active && key === "return_to_map" && detour.checked) || (override == null ? active : override === "true");
+  }
+}
+
 // 存进配置的表单设置：运行页的全部选项（知识库权限另存），另记分段选择
 function profileForm() {
   const o = formOptions();
   delete o.kb_deny; delete o.kb_allow; delete o.kb_required;
+  o.allow_detour = $("allowDetour").checked;
+  for (const [id, key] of MAP_TASK_PERMISSION_FIELDS) {
+    const override = $(id).dataset.override;
+    if (override == null) delete o.action_permissions[key];
+    else o.action_permissions[key] = override === "true";
+  }
   o.seg_off = JSON.parse(JSON.stringify(ui.segOff || {}));
   // 不随配置保存：本机设置、用量设置、直播与录屏、调试项、没固定的本次运行设置（orchestrator/machine_settings.strip）
   for (const key of notInProfile()) delete o[key];
@@ -2046,13 +2064,21 @@ function applyProfileForm(form) {
   for (const [key, id] of [["live", "live"], ["sim", "sim"], ["sim_assist", "simAssist"], ["stiffness", "stiffness"], ["token_drift", "tokenDrift"],
       ["formal_thought", "formalThought"], ["save_context", "saveContext"], ["playback", "playback"], ["record", "record"],
       ["hud_mod", "hudMod"], ["study", "study"], ["limit_planning", "limitPlanning"],
-      ["start_paused", "startPaused"], ["allow_detour", "allowDetour"],
+      ["start_paused", "startPaused"],
       ["record_marker", "recordMarker"], ["skip_enter", "skipEnter"], ["no_agent", "noAgent"]]) check(id, form[key]);
+  const detour = $("allowDetour");
+  if (typeof form.allow_detour === "boolean") detour.checked = form.allow_detour;
   if (has("hud_mod")) ui.hudTouched = true;
   if (has("sim")) $("sim").dataset.touched = "1";
   if (has("study")) $("study").dataset.touched = "1";
   const perms = form.action_permissions || {};
-  check("allowRestartChapter", perms.restart_chapter); check("allowReturnToMap", perms.return_to_map); check("allowSaveQuit", perms.save_quit);
+  for (const [id, key] of MAP_TASK_PERMISSION_FIELDS) {
+    const input = $(id), override = perms[key];
+    if (typeof override === "boolean") input.dataset.override = String(override);
+    else delete input.dataset.override;
+  }
+  syncMapTaskPermissions();
+  check("allowSaveQuit", perms.save_quit);
   if (has("cutscene_mode")) $("cutsceneAgent").checked = form.cutscene_mode === "agent";
   if (has("collision_image") && !pick("collisionImage", form.collision_image || "")) $("collisionImage").value = "";
   if (has("max_minutes")) $("maxMinutes").value = form.max_minutes;
@@ -3963,7 +3989,9 @@ $("createInstance").addEventListener("click", createInstance);
 $("launchInstance").addEventListener("click", launchInstance);
 $("celesteDir").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); saveGameDir(); } });
 $("mapTaskEnabled").addEventListener("change", () => {
-  $("mapTaskEditor").hidden = !$("mapTaskEnabled").checked;
+  const enabled = $("mapTaskEnabled").checked;
+  $("mapTaskEditor").hidden = !enabled;
+  syncMapTaskPermissions();
   updateSummary();
 });
 $("mapTask").addEventListener("input", updateSummary);
@@ -4084,8 +4112,15 @@ for (const [key,id] of [['restart_chapter','RestartChapter'],['return_to_map','R
   $('live'+id).addEventListener('change', e => sendControl('action_permissions', JSON.stringify({[key]:e.target.value==='allow'})));
 }
 $("liveDetour").addEventListener("change", (e) => sendControl("detour", e.target.value === "allow" ? "on" : "off"));
-$("allowDetour").addEventListener("change", (e) => { if (e.target.checked) $("allowReturnToMap").checked = true; });
-$("allowReturnToMap").addEventListener("change", (e) => { if (!e.target.checked) $("allowDetour").checked = false; });
+$("allowDetour").addEventListener("change", (e) => {
+  if (e.target.checked && !$("mapTaskEnabled").checked) $("allowReturnToMap").checked = true;
+});
+$("allowReturnToMap").addEventListener("change", (e) => {
+  if (!e.target.checked && !$("mapTaskEnabled").checked) $("allowDetour").checked = false;
+});
+for (const [id] of MAP_TASK_PERMISSION_FIELDS) {
+  $(id).addEventListener("change", (e) => { e.target.dataset.override = String(e.target.checked); });
+}
 $("fastToggle").addEventListener("click", () => sendControl("fast", ui.control && ui.control.fast ? "off" : "on"));
 $("stopRun").addEventListener("click", () => {
   if (confirmTwice("stopRun", "再点一次确认：结束运行、保存录像并交还游戏控制")) sendControl("stop");

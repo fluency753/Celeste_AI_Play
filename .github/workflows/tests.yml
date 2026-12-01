@@ -3,7 +3,7 @@ name: Tests
 # 组件构建在 release-components.yml；这里不构建、不发布。
 on:
   push:
-    branches: [main]
+    branches: [main, codex/campaign-goals]
   pull_request:
   workflow_dispatch:
 permissions:

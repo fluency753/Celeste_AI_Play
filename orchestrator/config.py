@@ -262,9 +262,13 @@ class RunConfig:
     speedrun_target_ticks: int | None = None
     speedrun_summit_epilogue: bool = False
     speedrun_record_on_demand: bool = False
+    external_player: str | None = None  # Existing desktop chat driving the local MCP endpoint
+    external_player_wake: bool = False
     resume_detour_classifying: bool = False  # 从前次统计恢复的分类事实，不授予新的绕行入场许可
     resume_segment: int | None = None  # 续跑：上次在当前这一截里已经走到的段
-    runtime: str = "container"      # Claude客户端位置；Codex客户端始终在本机，工作区工具始终走容器（见execution.py）
+    runtime: str = "container"      # Legacy CLI/profile field. Environment selection is resolved in execution.py.
+    environment: str | None = None
+    host_retry_token_file: Path | None = None
     image: str = "celeste-agent:0.1"
     autocompact: str | None = None   # Claude Code 自动压缩的窗口：None 用默认，"auto" 或 100000~1000000 的 token 数
     seccomp_unconfined: bool = True  # 容器内 Bash 沙箱（bubblewrap）需要创建命名空间，Docker 默认的 seccomp 配置不允许

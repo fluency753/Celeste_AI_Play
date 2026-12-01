@@ -24,7 +24,7 @@ from .prompting import fill
 from .collision_view import render_collision_view
 from .geometry_context import geometry_page
 from .observation_delivery import ObservationDelivery, FILE_JSON_HEADER, ROOM_JSON_HEADER
-from .execution import workspace_capabilities
+from .execution import workspace_capabilities, workspace_reference
 from .stop_categories import REASON_MAX_CHARS as STOP_REASON_MAX
 from .tool_record import RecordedMCPServer, compact_step
 
@@ -77,16 +77,21 @@ COMPACT_OBSERVE_DESCRIPTION = '''获取新观测{observe_collision_image}，可�
 
 
 def observation_tool_description(cfg, name):
+    from .sim_mode import agent_sim
     from .prompt_environment import reference_path
     observation = reference_path(cfg, 'observation.md')
     actions = reference_path(cfg, 'actions.md')
     if observation and (name != 'act' or actions):
         text = COMPACT_ACT_DESCRIPTION if name == 'act' else COMPACT_OBSERVE_DESCRIPTION
-        return text.replace('{observation_reference}', observation).replace('{actions_reference}', actions or '')
-    text = ACT_DESCRIPTION if name == 'act' else OBSERVE_DESCRIPTION
+        text = text.replace('{observation_reference}', observation).replace('{actions_reference}', actions or '')
+    else:
+        text = ACT_DESCRIPTION if name == 'act' else OBSERVE_DESCRIPTION
     if name == 'act' and not workspace_capabilities(cfg).workspace_read:
         before, after = text.split('plan_file：', 1)
         text = before + 'plan_file 当前无文件能力，不可用。\nthought：' + after.split('thought：', 1)[1]
+    elif name == 'observe' and agent_sim(cfg):
+        path = workspace_reference(cfg, None, 'game', 'sim_state.json')
+        text += f'当前帧可模拟时，起始状态写入 {path}。'
     return text
 
 # 实时展示的解说更新计时器：思考状态累计满 RunConfig.live_remind_s 秒没有 narrate，就在智能体下一次调用任何工具时
@@ -137,6 +142,7 @@ def build_server(session: GameSession, study: KbStudy | None = None, *, catalog:
     from .sim_mode import agent_sim
     legacy_sim = agent_sim(session.cfg)
     ws_note = (AGENT_SIM_NOTE if legacy_sim else SIM_NOTE) if session.cfg.sim else WORKSPACE_NOTE
+    ws_note = ws_note.replace('/workspace/', workspace_reference(session.cfg, session.workspace) + '/')
     explore = is_explore(session.cfg)
     # 工具按模式注册（modes.game_tools）：narrate 所有模式都有；exit_level 只在直播模式（用户要求时退出关卡）；
     # cutscene 在探索、直播或 --cutscene-mode agent 时；simulate 只在探索模式开了限额短路线预测时。
@@ -284,7 +290,7 @@ def build_server(session: GameSession, study: KbStudy | None = None, *, catalog:
             if getattr(session, 'practice_load_observation', False):
                 return '练习读档已改变起点，请先默认 observe；排队的旧计划未执行。'
             return '桥接已重载，请先默认 observe 获取新观测后重新决定动作；排队的旧计划未执行。'
-        if name != 'observe' and (getattr(session, 'token_observation_required', False)
+        if name not in {'observe', 'request_map_entry'} and (getattr(session, 'token_observation_required', False)
                 or ticket is not None and ticket[2] != getattr(session, 'token_motion_epoch', 0)):
             journal.not_executed()
             if notice := token_observe_notice(session):
@@ -351,7 +357,8 @@ def build_server(session: GameSession, study: KbStudy | None = None, *, catalog:
         except Exception as exc:  # noqa: BLE001
             # 画图失败时游戏可能已经推进：照常返回结果，只少这张图（报错会让智能体以为没执行而重发同样的按键）
             journal.log_failure(exc, phase='render_collision')
-            content.append('（这次没有附碰撞图：画图失败；碰撞数据仍在 /workspace/game/latest_obs.json。）')
+            file_root = workspace_reference(session.cfg, session.workspace)
+            content.append(f'（这次没有附碰撞图：画图失败；碰撞数据仍在 {file_root}/game/latest_obs.json。）')
             return content
         if collision is not None:
             content.append(tagged(collision, 'collision'))
@@ -582,9 +589,8 @@ def build_server(session: GameSession, study: KbStudy | None = None, *, catalog:
                    description='向用户申请进入已加载但在当前地图任务范围外的具体地图。提交实际 SID、原生 mode 和理由。'
                                '批准前等待；重复查询返回现有决定。', structured_output=False)
     async def request_map_entry(sid: str, mode: int, reason: str) -> list:
-        ticket = reload_ticket()
         async with journal.execution(call_lock):
-            if (note := gated('request_map_entry', ticket)) is not None:
+            if (note := gated('request_map_entry')) is not None:
                 return [note]
             try:
                 request = await asyncio.to_thread(session.request_map_entry, sid, mode, reason)
@@ -849,7 +855,8 @@ def build_server(session: GameSession, study: KbStudy | None = None, *, catalog:
             journal.log_failure(exc, phase='publish_narration')
         return [("已更新（控制台解说）。" if temp_thoughts else "已更新。") + (cut_note + "。" if cut_note else "")]
 
-    @server.tool(name="set_effort", description=SET_EFFORT_DESCRIPTION, structured_output=False)
+    @optional_tool(not getattr(session.cfg, 'external_player', None), name="set_effort",
+                   description=SET_EFFORT_DESCRIPTION, structured_output=False)
     async def set_effort(level: str, reason: str = "") -> list:
         journal.start_current()
         # 不推进游戏、不受准备阶段限制，也不开始计现实用时；耗时可以忽略

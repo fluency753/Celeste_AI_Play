@@ -487,10 +487,11 @@ class StoryWaitTests(unittest.TestCase):
     def test_natural_death_confirmation_executes_before_any_wait_or_retry_program(self):
         bridge = RespawnBridge(confirm=True, screen_wipe=False)
         server = self._wire_bridge(bridge)
+        self.session.cfg.environment = 'container'
         self.session.container = 'fixture-only'
         plan = self.session.workspace/'plan.json'
         plan.write_text(json.dumps({'inputs': ['60,R'], 'retry': {'command': 'python planner.py', 'max': 2}}))
-        with patch('orchestrator.game_session.run_program') as program:
+        with patch('orchestrator.sandbox.run_program') as program:
             result = asyncio.run(server.call_tool('act', {'plan_file': 'plan.json', 'thought': '执行路线'}))
             self.assertFalse(result.is_error)
             program.assert_not_called()

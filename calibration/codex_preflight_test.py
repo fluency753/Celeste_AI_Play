@@ -13,8 +13,9 @@ class CodexPreflightTests(unittest.IsolatedAsyncioTestCase):
     async def test_same_thread_and_turn_must_complete_with_target_model(self):
         for status in ('completed', 'failed'):
             with self.subTest(status=status), tempfile.TemporaryDirectory() as directory:
-                def rpc_factory(_, *, on_event, container):
+                def rpc_factory(_, *, on_event, container, placement):
                     self.assertEqual(container, 'workspace-container')
+                    self.assertEqual(placement.name, 'container')
 
                     async def request(method, params):
                         if method == 'thread/start':

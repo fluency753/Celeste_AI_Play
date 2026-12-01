@@ -140,22 +140,18 @@ def status() -> dict:
 
 
 def campaign_catalog(bridge_port: int, mcp_port: int) -> dict:
-    from orchestrator.campaign_catalog import read_catalog
-    from tools.bridge_client import BridgeClient
+    from orchestrator.campaign_catalog import read_idle_catalog
 
-    if not 1024 <= bridge_port <= 65535 or not 1024 <= mcp_port <= 65535:
+    if any(type(port) is not int or not 1024 <= port <= 65535 for port in (bridge_port, mcp_port)):
         raise ValueError('桥接或主控端口无效')
     status = orchestrator_status(mcp_port)
     if status['running']:
         raise ValueError('主控正持有桥接连接，停止试玩后可以刷新地图目录')
-    client = BridgeClient(port=bridge_port, timeout=3)
-    try:
-        return read_catalog(client)
-    finally:
-        client.close()
+    return read_idle_catalog(bridge_port, timeout=3)
 
 
 def options() -> dict:
+    from orchestrator.execution import environment_form_options
     from orchestrator.gamepaths import celeste_dir_info
     from orchestrator.launch_options import DEFAULTS, MAPS
     from orchestrator.play_scope import sim_available
@@ -182,7 +178,8 @@ def options() -> dict:
             "sides": [{"id": i, "side": side} for side in ("B", "C") for i in SIDE_CHAPTERS],
             "checkpoints": checkpoints,
             "saves": saves, "saves_error": saves_error, "sim_available": sim_available(REPO_ROOT),
-            "defaults": {**DEFAULTS, "hud_mod": None}, "deploy": {k: deploy.get(k) for k in ("agent", "save", "chapters")},
+            "defaults": {**DEFAULTS, "hud_mod": None}, "execution_environments": environment_form_options(),
+            "deploy": {k: deploy.get(k) for k in ("agent", "save", "chapters")},
             "maps": [{"id": k, "label": v, "enabled": True} for k, v in MAPS.items()]
                     + [{"id": "mod", "label": "MOD 地图", "enabled": False, "note": "未来版本中支持"}],
             "tunables": catalog(), "tunable_groups": list(GROUPS), "prefs": load_prefs(), "game": celeste_dir_info(),
@@ -812,7 +809,7 @@ def _button_template(name):
 
 # ---------------------------------------------------------------- 关于页
 
-CONSOLE_VERSION = "1.51.1"     # 控制台的版本（启动器 CelesteAIConsole.exe 的文件版本相同）
+CONSOLE_VERSION = "1.53.0"     # 控制台的版本（启动器 CelesteAIConsole.exe 的文件版本相同）
 GITHUB = "https://github.com/fluency753/Celeste_AI_Play"
 AUTHORS = [{"name": "Fluency", "url": "https://space.bilibili.com/490510003"},
            {"name": "Mechanic Pig", "url": "https://space.bilibili.com/384651096"}]

@@ -3,7 +3,7 @@ from dataclasses import asdict
 import json
 import re
 
-from .execution import workspace_capabilities
+from .execution import execution_environment, workspace_capabilities
 from .modes import act_frame_cap, act_frame_min, collision_image_mode, game_tools, is_explore
 
 
@@ -110,11 +110,12 @@ def runtime_prompt_parts(cfg, *, guide=None, include_task=True):
         from .prompt_environment import environment_instructions, render_tool_references, tool_name
         guide = guide if guide is not None else guide_document(cfg, include_task=include_task)
         read_plan = guide.get('read_plan') or GuideReading(cfg, guide).read_plan()
+        environment = execution_environment(cfg)
         values = {
             '{task_brief}': task_brief(cfg, include_task=include_task),
             '{current_settings}': json.dumps(current_settings(cfg, include_task=include_task), ensure_ascii=False, separators=(',', ':')),
-            '{guide_index_path}': guide['index_path'],
-            '{guide_read_plan}': read_plan,
+            '{guide_index_path}': environment.render_paths(cfg, guide['index_path']),
+            '{guide_read_plan}': environment.render_paths(cfg, read_plan),
             '{game_tools}': '/'.join(tool_name(cfg, name) for name in game_tools(cfg)),
             '{agent_environment}': environment_instructions(cfg),
         }

@@ -9,6 +9,7 @@ give Codex the non-program equivalents of Claude's Read/Glob/Grep.
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 import errno
 import io
 import json
@@ -57,7 +58,7 @@ def _normalize(path, name='file_path'):
     return path
 
 
-def _arguments(arguments):
+def _arguments(arguments, normalize=_normalize):
     if not isinstance(arguments, dict):
         raise ValueError('读取参数必须是对象')
     path = arguments.get('file_path', arguments.get('path'))
@@ -65,7 +66,7 @@ def _arguments(arguments):
         raise ValueError('file_path 必须是非空文件路径；旧 path 别名仍可用')
     if 'file_path' in arguments and 'path' in arguments and arguments['file_path'] != arguments['path']:
         raise ValueError('file_path 与旧 path 别名必须完全一致')
-    path = _normalize(path)
+    path = normalize(path)
     offset = _integer(arguments.get('offset', 1), 'offset')
     limit = _integer(arguments.get('limit', 2000), 'limit', maximum=20000)
     return path, offset, limit
@@ -186,6 +187,10 @@ def _entry(name, descriptor):
         info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
     except OSError:
         return f'{_visible(name)}  （无法读取属性）'
+    return _format_entry(name, info)
+
+
+def _format_entry(name, info):
     if stat.S_ISLNK(info.st_mode):
         return f'{_visible(name)}  （符号链接，不跟随）'
     if stat.S_ISDIR(info.st_mode):
@@ -200,18 +205,21 @@ def _directory_result(path, offset, limit):
     try:
         if not stat.S_ISDIR(info.st_mode):
             raise ValueError('路径不是目录')
-        names = sorted(os.listdir(target))
-        selected = names[offset - 1:offset - 1 + limit]
-        header = f'目录 {path}：共 {len(names)} 项；offset/limit 在此按目录项分页。\n'
-        rows, chars = [], len(header)
-        for number, name in enumerate(selected, offset):
-            row = f'{number:6}\t{_entry(name, target)}\n'
-            if chars + len(row) > MAX_CHARS:
-                break
-            rows.append(row)
-            chars += len(row)
+        return _directory_page(path, sorted(os.listdir(target)), offset, limit, lambda name: _entry(name, target))
     finally:
         os.close(target)
+
+
+def _directory_page(path, names, offset, limit, format_entry):
+    selected = names[offset - 1:offset - 1 + limit]
+    header = f'目录 {path}：共 {len(names)} 项；offset/limit 在此按目录项分页。\n'
+    rows, chars = [], len(header)
+    for number, name in enumerate(selected, offset):
+        row = f'{number:6}\t{format_entry(name)}\n'
+        if chars + len(row) > MAX_CHARS:
+            break
+        rows.append(row)
+        chars += len(row)
     next_offset = offset + len(rows)
     truncated = next_offset <= len(names)
     result = {'kind': 'directory', 'path': path, 'text': header + ''.join(rows), 'images': [],
@@ -308,12 +316,12 @@ def _poppler(command):
         return output.read(16 * 1024 * 1024 + 1)
 
 
-def _pdf_result(path, data, pages):
+def _pdf_result(path, data, pages, poppler=_poppler):
     presentation = _Presentation('pdf', path)
     with tempfile.TemporaryDirectory() as folder:
         document = str(Path(folder) / 'document.pdf')
         Path(document).write_bytes(data)
-        info = _poppler(['/usr/bin/pdfinfo', document]).decode('utf-8', errors='replace')
+        info = poppler(['/usr/bin/pdfinfo', document]).decode('utf-8', errors='replace')
         count = re.search(r'^Pages:\s+(\d+)\s*$', info, re.MULTILINE)
         if not count:
             raise ValueError('无法确定 PDF 总页数')
@@ -326,10 +334,10 @@ def _pdf_result(path, data, pages):
         presentation.text(f'PDF 共 {total} 页；本次页码：{", ".join(map(str, chosen))}。\n')
         for page in chosen:
             arguments = ['-f', str(page), '-l', str(page)]
-            text = _poppler(['/usr/bin/pdftotext', *arguments, '-layout', '-enc', 'UTF-8', document, '-'])
+            text = poppler(['/usr/bin/pdftotext', *arguments, '-layout', '-enc', 'UTF-8', document, '-'])
             presentation.text(f'\n--- 第 {page} 页 ---\n' + text.decode('utf-8', errors='replace'))
             text_pages.append(page)
-            bitmap = _poppler(['/usr/bin/pdftoppm', *arguments, '-scale-to', '1280',
+            bitmap = poppler(['/usr/bin/pdftoppm', *arguments, '-scale-to', '1280',
                                '-singlefile', '-png', document])
             if not presentation.image(bitmap):
                 presentation.result['notice'] = f'图像预算已满；第 {page} 页及后续页图像未返回，请缩小 pages 范围。'
@@ -403,20 +411,20 @@ def _notebook_result(path, data, offset, limit):
     return presentation.result
 
 
-def _read(arguments):
-    path, offset, limit = _arguments(arguments)
+def _read(arguments, files=None):
+    path, offset, limit = _arguments(arguments, files.normalize if files else _normalize)
     try:
-        data = _read_bytes(path)
+        data = (files.read_bytes if files else _read_bytes)(path)
     except IsADirectoryError:
         if arguments.get('pages') is not None:
             raise ValueError('pages 仅用于 PDF；目录使用 offset/limit 按目录项分页') from None
-        return _directory_result(path, offset, limit)
+        return (files.directory if files else _directory_result)(path, offset, limit)
     suffix = Path(path).suffix.lower()
     is_pdf = data.startswith(b'%PDF-') or suffix == '.pdf'
     if arguments.get('pages') is not None and not is_pdf:
         raise ValueError('pages 仅用于 PDF；文本使用 offset/limit 按行分页')
     if is_pdf:
-        return _pdf_result(path, data, arguments.get('pages'))
+        return _pdf_result(path, data, arguments.get('pages'), poppler=files.poppler if files else _poppler)
     image_magic = (data.startswith((b'\x89PNG\r\n\x1a\n', b'\xff\xd8\xff', b'GIF87a', b'GIF89a'))
                    or (data.startswith(b'RIFF') and data[8:12] == b'WEBP'))
     if image_magic or suffix in {'.png', '.jpg', '.jpeg', '.gif', '.webp'}:
@@ -530,13 +538,13 @@ def _glob_regex(pattern):
         raise ValueError(f'无效的 glob 模式：{error}') from None
 
 
-def _search_base(arguments):
+def _search_base(arguments, normalize=_normalize):
     if not isinstance(arguments, dict):
         raise ValueError('搜索参数必须是对象')
     pattern = arguments.get('pattern')
     if not isinstance(pattern, str) or not pattern or len(pattern) > 1000 or '\x00' in pattern:
         raise ValueError('pattern 必须是 1–1000 字符的字符串')
-    base = _normalize(arguments.get('path') or ROOTS[0], 'path')
+    base = normalize(arguments.get('path') or ROOTS[0], 'path')
     offset = _integer(arguments.get('offset', 1), 'offset')
     limit = _integer(arguments.get('limit', SEARCH_LIMIT), 'limit', maximum=20000)
     return pattern, base, offset, limit
@@ -567,24 +575,22 @@ def _page(kind, base, header, rows, offset, limit, scan, empty):
     return result
 
 
-def _glob(arguments):
-    if isinstance(arguments, dict) and isinstance(arguments.get('pattern'), str) and arguments['pattern'].startswith('/'):
+def _glob(arguments, files=None):
+    normalize = files.normalize if files else _normalize
+    raw_pattern = arguments.get('pattern') if isinstance(arguments, dict) else None
+    root = re.match(r'^(?:[A-Za-z]:)?/', raw_pattern) if isinstance(raw_pattern, str) else None
+    if root and (files or root[0] == '/'):
         # An absolute pattern names its own base: the literal directory prefix.
-        literal, pieces = [], arguments['pattern'].split('/')[1:]
+        literal, pieces = [], raw_pattern[root.end():].split('/')
         while len(pieces) > 1 and not any(char in pieces[0] for char in '*?[{'):
             literal.append(pieces.pop(0))
-        arguments = {**arguments, 'path': _normalize('/' + '/'.join(literal), 'pattern'), 'pattern': '/'.join(pieces)}
-    pattern, base, offset, limit = _search_base(arguments)
+        arguments = {**arguments, 'path': normalize(root[0] + '/'.join(literal), 'pattern'), 'pattern': '/'.join(pieces)}
+    pattern, base, offset, limit = _search_base(arguments, normalize)
     matcher = _glob_regex(pattern)
     scan = _Scan()
-    target, info = _open(base)
-    try:
-        if not stat.S_ISDIR(info.st_mode):
-            raise ValueError(f"{_display_tool(arguments, 'glob') or 'glob'} 的 path 必须是目录")
-        found = [(entry.st_mtime, f'{base}/{relative}') for _, _, relative, entry in _walk(target, '', scan)
+    with (files.scan if files else _scan_files)(base, scan, require_directory=True) as (base_dir, entries):
+        found = [(entry.st_mtime, f'{base_dir}/{relative}') for _, _, relative, entry in entries
                  if matcher.match(relative)]
-    finally:
-        os.close(target)
     found.sort(key=lambda item: (-item[0], item[1]))
     rows = [_visible(path) for _, path in found]
     header = f'在 {base} 中匹配 {pattern}：共 {len(rows)} 个文件（按修改时间从新到旧）。\n'
@@ -622,8 +628,26 @@ def _search_text(descriptor, name, info, scan):
         return None
 
 
-def _grep(arguments):
-    pattern, base, offset, limit = _search_base(arguments)
+@contextmanager
+def _scan_files(base, scan, *, require_directory=False):
+    files = ()
+    target, info = _open(base)
+    try:
+        if stat.S_ISDIR(info.st_mode):
+            files = _walk(target, '', scan)
+            yield base, files
+        elif stat.S_ISREG(info.st_mode) and not require_directory:
+            yield str(Path(base).parent), [(target, None, Path(base).name, info)]
+        else:
+            raise ValueError('path 必须是目录' if require_directory else 'path 必须是普通文件或目录')
+    finally:
+        if hasattr(files, 'close'):
+            files.close()
+        os.close(target)
+
+
+def _grep(arguments, files=None):
+    pattern, base, offset, limit = _search_base(arguments, files.normalize if files else _normalize)
     mode = arguments.get('output_mode', 'files_with_matches')
     if mode not in {'files_with_matches', 'content', 'count'}:
         raise ValueError('output_mode 只能是 files_with_matches、content 或 count')
@@ -641,21 +665,13 @@ def _grep(arguments):
         raise ValueError('glob 必须是非空文件名模式，例如 "*.md" 或 "**/*.py"')
     selector = _glob_regex(names) if names else None
     scan = _Scan()
-    found, rows, files = [], [], ()
-    target, info = _open(base)
-    try:
-        if stat.S_ISREG(info.st_mode):
-            files = [(target, None, Path(base).name, info)]
-            base_dir = str(Path(base).parent)
-        elif stat.S_ISDIR(info.st_mode):
-            files = _walk(target, '', scan)
-            base_dir = base
-        else:
-            raise ValueError('path 必须是普通文件或目录')
-        for descriptor, name, relative, entry in files:
+    found, rows = [], []
+    search_text = files.search_text if files else _search_text
+    with (files.scan if files else _scan_files)(base, scan) as (base_dir, entries):
+        for descriptor, name, relative, entry in entries:
             if selector and not selector.match(relative if '/' in names else relative.rsplit('/', 1)[-1]):
                 continue
-            text = _search_text(descriptor, name, entry, scan)
+            text = search_text(descriptor, name, entry, scan)
             if scan.limited:
                 break
             if text is None:
@@ -684,10 +700,6 @@ def _grep(arguments):
             if len(rows) > SEARCH_ROWS:
                 scan.limited = f'收集 {SEARCH_ROWS} 行结果'
                 break
-    finally:
-        if hasattr(files, 'close'):
-            files.close()
-        os.close(target)
     if mode == 'content':
         while rows and rows[-1] == '--':
             rows.pop()
@@ -699,16 +711,16 @@ def _grep(arguments):
     return _page('grep', base, header, rows, offset, limit, scan, '没有匹配的内容。')
 
 
-def _dispatch(payload):
+def _dispatch(payload, files=None):
     if not isinstance(payload, dict) or not isinstance(payload.get('arguments'), dict):
         raise ValueError('工作器请求必须包含 operation 与 arguments 对象')
     operation = payload.get('operation')
     if operation == 'read':
-        return _read(payload['arguments'])
+        return _read(payload['arguments'], files)
     if operation == 'glob':
-        return _glob(payload['arguments'])
+        return _glob(payload['arguments'], files)
     if operation == 'grep':
-        return _grep(payload['arguments'])
+        return _grep(payload['arguments'], files)
     raise ValueError('未知的只读文件操作')
 
 

@@ -14,8 +14,8 @@ class CodexRPCReadTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(folder.cleanup)
         self.directory = Path(folder.name)
 
-    def rpc_with_stream(self, data, *, limit=128):
-        rpc = CodexRPC(self.directory)
+    def rpc_with_stream(self, data, *, limit=128, container=None):
+        rpc = CodexRPC(self.directory, container=container)
         stream = asyncio.StreamReader(limit=limit)
         stream.feed_data(data)
         stream.feed_eof()
@@ -53,13 +53,13 @@ class CodexRPCReadTests(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import patch
         log = self.directory / 'codex_stderr.log'
         log.write_text('上一个 App Server 的旧输出\n', encoding='utf-8')
-        rpc = self.rpc_with_stream(b'')
+        rpc = self.rpc_with_stream(b'', container='celeste-agent-x')
         rpc._stderr_start = log.stat().st_size
         with log.open('a', encoding='utf-8') as stream:
             stream.write('ERROR codex_core: stream disconnected before completion\n')
         async def wait():
             return 137
-        rpc.proc.wait, rpc.container = wait, 'celeste-agent-x'
+        rpc.proc.wait = wait
         with patch('orchestrator.codex_container.container_state', return_value='exited 退出码=137 OOM=false'):
             await rpc._read()
         with self.assertRaises(ConnectionError) as caught:

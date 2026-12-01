@@ -7,22 +7,18 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
-from orchestrator.campaign_catalog import read_catalog
-from tools.bridge_client import BridgeClient
+from orchestrator.campaign_catalog import read_idle_catalog
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, required=True, help="空闲实例的桥接端口")
     args = parser.parse_args()
-    client = BridgeClient(port=args.port, timeout=30)
     try:
-        catalog = read_catalog(client)
-    except (ValueError, RuntimeError) as exc:
+        catalog = read_idle_catalog(args.port, timeout=30)
+    except (OSError, ValueError, RuntimeError) as exc:
         print(exc, file=sys.stderr)
         return 1
-    finally:
-        client.close()
     print(json.dumps(catalog, ensure_ascii=False, indent=2))
     return 0
 

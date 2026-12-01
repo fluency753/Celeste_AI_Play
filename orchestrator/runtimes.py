@@ -47,8 +47,8 @@ class Runtime:
 
     def configure(self, cfg, provider=None):
         cfg.engine = self.engine
-        if self.engine == 'codex':
-            cfg.runtime = 'container'  # Keep legacy --runtime host as an input alias only.
+        if self.engine == 'codex' and not getattr(cfg, 'environment', None):
+            cfg.runtime = 'host' if getattr(cfg, 'external_player', None) else 'container'
         cfg.provider = 'codex' if self.engine == 'codex' else provider or 'anthropic'
         if not isinstance(cfg.provider, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,60}', cfg.provider):
             raise ValueError('提供方标识无效')
@@ -175,6 +175,8 @@ def config_from_state(state, metrics=None):
                     effort=(metrics or {}).get('effort') or state['effort'],
                     knowledge_profile=state.get('knowledge_profile','explore'), runtime=state.get('runtime','container'))
     cfg.mcp_port = state.get('mcp_port', cfg.mcp_port)
+    cfg.external_player = state.get('external_player')
+    cfg.environment = state.get('environment')
     cfg.codex_player_login = state.get('codex_player_login') is True
     cfg.play_scope = state.get('play_scope', 'chapter')
     from .play_scope import completion_policy

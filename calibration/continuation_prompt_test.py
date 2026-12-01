@@ -139,7 +139,7 @@ class ClaudeContinuationTests(unittest.IsolatedAsyncioTestCase):
                     return [sys.executable, '-X', 'utf8', '-u', str(stub), str(captured)]
 
                 with patch('orchestrator.config.REPO_ROOT', root), \
-                     patch('orchestrator.agent.find_docker_exe', return_value='unused-container-command'), \
+                     patch('orchestrator.config.find_docker_exe', return_value='unused-container-command'), \
                      patch.object(runner, '_command', side_effect=command):
                     await asyncio.wait_for(runner.run(), 10)
                 self.assertEqual(runner.proc.returncode, 0)

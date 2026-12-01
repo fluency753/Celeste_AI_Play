@@ -1,4 +1,4 @@
-"""生产会话通过容器 stdio；宿主 transport 仅用于显式维护迁移前记录。"""
+"""Codex app-server stdio transport for managed and maintenance sessions."""
 from __future__ import annotations
 
 import asyncio
@@ -70,7 +70,7 @@ class CodexRPCError(RuntimeError):
 
 class CodexRPC:
     def __init__(self, directory: Path, on_event=None, on_request=None, *, container=None,
-                 before_start=None, environment=None, require_login=True):
+                 before_start=None, environment=None, require_login=True, placement=None):
         self.directory = directory
         self.on_event, self.on_request = on_event, on_request
         self.proc = None
@@ -82,6 +82,8 @@ class CodexRPC:
         self.stderr = None
         self.container = container
         self.require_login = require_login
+        from .execution import CodexMaintenanceHost, ContainerEnvironment
+        self.placement = placement or (ContainerEnvironment() if container else CodexMaintenanceHost())
         self.before_start = before_start
         self.environment = environment or {}
         self.owner = uuid.uuid4().hex
@@ -98,16 +100,10 @@ class CodexRPC:
         for key in ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_APP_TOOLS_PIPE_PATH", "CODEX_TOOL_CALL_ID",
                     "CODEX_INTERNAL_ORIGINATOR_OVERRIDE"):
             env.pop(key, None)
-        if self.container:
-            from .codex_container import ensure_runtime, launch_command
-            await asyncio.to_thread(ensure_runtime, self.container, require_login=self.require_login)
-            if self.before_start:
-                await self.before_start()
-            command = launch_command(self.container, self.owner, 'codex', 'app-server',
-                                     '--listen', 'stdio://', *process_options(container=True),
-                                     environment=self.environment)
-        else:
-            command = [codex_executable(), 'app-server', '--listen', 'stdio://', *process_options()]
+        await asyncio.to_thread(self.placement.verify_codex_installation, self.container, self.require_login)
+        if self.before_start:
+            await self.before_start()
+        command = self.placement.launch_codex(self.container, self.owner, self.environment)
         self.proc = await asyncio.create_subprocess_exec(
             *command,
             cwd=str(self.directory.resolve()), env=env, stdin=asyncio.subprocess.PIPE,
@@ -119,14 +115,12 @@ class CodexRPC:
                 "name": "celeste_ai_play", "title": "Celeste AI Play", "version": "0.1.0"},
                 "capabilities": {"experimentalApi": True}}, timeout=60)
         except ConnectionError:
-            if self.container:
-                from .codex_container import LOGIN_BUSY, CodexLoginBusy
-                try:
-                    code = await asyncio.wait_for(self.proc.wait(), 1)
-                except asyncio.TimeoutError:
-                    code = None
-                if code == LOGIN_BUSY:
-                    raise CodexLoginBusy() from None
+            try:
+                code = await asyncio.wait_for(self.proc.wait(), 1)
+            except asyncio.TimeoutError:
+                code = None
+            if fault := self.placement.codex_initialization_error(code):
+                raise fault from None
             raise
         await self.send({"method": "initialized"})
         return result
@@ -178,9 +172,8 @@ class CodexRPC:
                 code = getattr(self.proc, 'returncode', None)
         info = {'wall': time.time(), 'exit_code': code, 'protocol_error': str(failure) if failure else None,
                 'stderr_tail': self._stderr_tail(), 'container': self.container}
-        if self.container:
-            from .codex_container import container_state
-            info['container_state'] = await asyncio.to_thread(container_state, self.container)
+        if state := await asyncio.to_thread(self.placement.codex_process_state, self.container):
+            info['container_state'] = state
         self.disconnect = info
         try:
             with open(self.directory / DISCONNECT_LOG, 'a', encoding='utf-8') as stream:
@@ -240,25 +233,24 @@ class CodexRPC:
     async def close(self):
         self.closing = True   # The stream ending from here on is our own shutdown.
         failure = None
+        released = False
         try:
             if self.proc and self.proc.returncode is None:
                 self.proc.stdin.close()
                 try:
                     await asyncio.wait_for(self.proc.wait(), 5)
                 except asyncio.TimeoutError:
-                    if self.container:
-                        from .codex_container import terminate_owned_server
-                        try:
-                            await asyncio.to_thread(terminate_owned_server, self.container, self.owner)
-                        except Exception as exc:
-                            failure = exc
+                    try:
+                        await asyncio.to_thread(self.placement.close_codex, self.container, self.owner)
+                        released = True
+                    except Exception as exc:
+                        failure = exc
                     if self.proc.returncode is None:
                         self.proc.terminate()
                         await self.proc.wait()
-            if self.container and self.proc is not None:
-                from .codex_container import terminate_owned_server
+            if not released and self.proc is not None:
                 try:
-                    await asyncio.to_thread(terminate_owned_server, self.container, self.owner)
+                    await asyncio.to_thread(self.placement.close_codex, self.container, self.owner)
                 except Exception as exc:
                     failure = failure or exc
         finally:
@@ -269,4 +261,4 @@ class CodexRPC:
             if self.stderr:
                 self.stderr.close()
         if failure:
-            raise RuntimeError('Codex 容器进程收尾未确认，请保留容器检查，不要另起同一会话') from failure
+            raise RuntimeError('Codex 进程收尾未确认，请先核对原会话的写入者') from failure

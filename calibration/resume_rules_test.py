@@ -52,8 +52,8 @@ class ResumeRulesTests(unittest.IsolatedAsyncioTestCase):
         self.root = Path(folder.name)
         for name, value in (('orchestrator.config.REPO_ROOT', self.root),
                             ('orchestrator.personal_prompts.STORE', self.root / 'local/personal_prompts.json'),
-                            ('orchestrator.agent.find_docker_exe', lambda: 'docker'),
-                            ('orchestrator.agent.find_claude_exe', lambda: sys.executable)):
+                            ('orchestrator.config.find_docker_exe', lambda: 'docker'),
+                            ('orchestrator.config.find_claude_exe', lambda: sys.executable)):
             context = patch(name, value)
             context.start()
             self.addCleanup(context.stop)

@@ -167,7 +167,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             runner.stop_requested = True
 
         watcher = asyncio.create_task(stop_once_paused()) if stop_when_paused else None
-        with patch('orchestrator.agent.find_claude_exe', return_value=sys.executable), \
+        with patch('orchestrator.config.find_claude_exe', return_value=sys.executable), \
              patch('orchestrator.personal_prompts.STORE', root / 'personal.json'), \
              patch.object(ClaudeRunner, '_command', command), \
              patch.object(ClaudeRunner, '_next_user_turn', next_turn):

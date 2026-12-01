@@ -80,13 +80,19 @@ class BridgeClient:
         self.reconnects = 0
 
     def _connect(self) -> None:
+        self.sock = self.file = None
         try:
             self.sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
             self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self.file = self.sock.makefile("rwb")
             self._authenticate()
-        except OSError as error:
-            self._log_failure(error, 'connect')
+        except BaseException as error:
+            try:
+                self.close()
+            except OSError as close_error:
+                error.add_note(f'关闭未建立的桥接连接失败：{close_error}')
+            if isinstance(error, OSError):
+                self._log_failure(error, 'connect')
             raise
 
     def _authenticate(self) -> None:
@@ -108,7 +114,6 @@ class BridgeClient:
         if isinstance(reply, dict) and reply.get("ok") is True and reply.get("auth") is True:
             self.authenticated = True
         elif isinstance(reply, dict) and reply.get("auth") == "required":
-            self.close()
             raise BridgeAuthError(
                 f"游戏里的常驻核心没有接受连接口令（口令文件 {token_path(self.port)}）。"
                 "口令在游戏启动时生成：确认连的是本机正在运行的这份游戏，或重启游戏后再试")
@@ -134,9 +139,11 @@ class BridgeClient:
 
     def close(self) -> None:
         try:
-            self.file.close()
+            if self.file is not None:
+                self.file.close()
         finally:
-            self.sock.close()
+            if self.sock is not None:
+                self.sock.close()
 
     def _send(self, data: bytes, *, command, request_id, allow_reconnect: bool = True) -> None:
         try:

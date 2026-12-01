@@ -1,9 +1,10 @@
+import asyncio
 import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from orchestrator.launch_options import build
 from orchestrator.map_task import Map, MapTask, validate_task
@@ -193,3 +194,156 @@ class MapTaskTest(unittest.TestCase):
         self.assertEqual(cfg.map_task, json.loads(argv[argv.index('--map-task') + 1]))
         self.assertEqual(cfg.play_scope, 'map_task')
         self.assertEqual(cfg.cutscene_mode, 'agent')
+        self.assertEqual(cfg.action_permissions, {'restart_chapter': True, 'return_to_map': True, 'save_quit': False})
+
+        options = {'agent': 'fixture', 'mode': 'explore', 'sim': False, 'map_task': spec,
+                   'save': {'name': 'fixture', 'slot': 4}, 'action_permissions':
+                   {'return_to_map': False, 'save_quit': False}}
+        with patch.object(sys, 'argv', ['orchestrator.run', *build(options)]):
+            overridden, _ = parse_args()
+        self.assertEqual(overridden.action_permissions, {'restart_chapter': True, **options['action_permissions']})
+
+
+class MapTaskRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from orchestrator.codex_agent import CodexRunner
+        from orchestrator.config import RunConfig
+        from orchestrator.game_session import GameSession
+        from orchestrator.metrics import Metrics
+        from orchestrator.server import build_server
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        run = Path(directory.name)
+        spec = {'goals': [goal('clear', MAP_B)]}
+        cfg = RunConfig(agent='fixture', save='fixture', model='fixture', play_scope='map_task',
+                        cutscene_mode='agent', map_task=spec)
+        metrics = Metrics(run / 'metrics.json', 'fixture', 'fixture', 'medium', 600)
+        self.session = GameSession(cfg, run, metrics)
+        self.addCleanup(self.session.close, release=False)
+        self.task = self.session.map_task = MapTask(spec, CATALOG, run, 4)
+        self.session.client = Mock(sock=None)
+        self.runner = CodexRunner(cfg, run, self.session, metrics, 'fixture', game_server=build_server(self.session))
+        self.addCleanup(self.runner.close_events)
+        self.runner.session_id = 'fixture-thread'
+        self.control_task = asyncio.create_task(self.runner._controls())
+        self.addAsyncCleanup(self.stop_controls)
+
+    async def stop_controls(self):
+        self.control_task.cancel()
+        await asyncio.gather(self.control_task, return_exceptions=True)
+
+    def observations(self, *, live=None, scene='Level', menu=None, slot=4, facts=()):
+        return {'scene': scene, 'level': live, 'menu': {'current': menu, 'ready': menu is not None},
+                'save': {'slot': slot}, 'frame': 16, 'map_task_owner': self.task.state['owner'],
+                'map_task_epoch': 'fixture-epoch', 'map_task_facts': facts}
+
+    async def action(self, kind, text=''):
+        return await self.action_result(self.runner.control.enqueue(kind, text))
+
+    async def action_result(self, ident):
+        async with asyncio.timeout(3):
+            while True:
+                if self.control_task.done():
+                    self.control_task.result()
+                rows = self.runner.control.snapshot()['actions']
+                row = next(item for item in rows if item['id'] == ident)
+                if row['status'] != 'queued':
+                    return row
+                await asyncio.sleep(.02)
+
+    async def request(self, target):
+        return await self.runner._request('item/tool/call', {
+            'tool': 'celeste_request_map_entry', 'arguments': {**target, 'reason': '核对目标路径'}})
+
+    async def resume_from(self, obs):
+        self.session.client.call.return_value = {'obs': obs}
+        return await self.action('resume')
+
+    async def test_live_request_and_scoped_recovery_after_approval(self):
+        request = await self.request(OTHER_LOBBY)
+        self.assertTrue(request['success'])
+        lobby_id = json.loads(request['contentItems'][0]['text'])['id']
+        # This legitimate request does not cover the actual crossed map's SID and mode.
+        lobby_approval = await self.action('map_task_entry', json.dumps({'id': lobby_id, 'approve': True}))
+        self.assertEqual(lobby_approval['status'], 'submitted')
+        outside = self.observations(live=OTHER, facts=[fact(1, 'clear', OTHER)])
+        self.session._commit_map_task(outside)
+        self.assertEqual((await self.resume_from(outside))['status'], 'error')
+        self.assertTrue(self.runner.paused)
+        self.session.token_observation_required = True
+
+        invalid = await self.request(SIDE)
+        self.assertFalse(invalid['success'])
+        self.assertIn('最近观测到的越界地图', invalid['contentItems'][0]['text'])
+        request = await self.request(OTHER)
+        self.assertTrue(request['success'])
+        ident = json.loads(request['contentItems'][0]['text'])['id']
+        approved = await self.action('map_task_entry', json.dumps({'id': ident, 'approve': True}))
+        self.assertEqual(approved['status'], 'submitted')
+        self.assertTrue(self.runner.paused)
+
+        self.session.client.call.reset_mock()
+        self.assertEqual((await self.resume_from(outside))['status'], 'submitted')
+        self.assertFalse(self.runner.paused)
+        self.assertIsNone(self.session._map_task_scope_fault)
+        self.assertTrue(self.session.token_observation_required)
+        self.assertIn(Map.read(OTHER), self.task.allowed())
+        self.assertNotIn(Map.read(SIDE), self.task.allowed())
+        self.assertFalse(self.task.state['events'])
+        self.assertEqual(self.session.client.call.call_args_list, [
+            call('observe', image=False, entities=False, tiles=False), call('map_task_admission', **self.task.admission(),
+                verify_context=True, image=False, entities=False, tiles=False)])
+
+    async def test_unverified_reentry_holds_and_settled_chapter_menu_can_resume(self):
+        self.session._commit_map_task(self.observations(live=OTHER))
+        for obs in (self.observations(scene='LevelLoader'), self.observations(live=MAP_B, slot=5),
+                    self.observations(scene='Overworld'),
+                    {**self.observations(live=MAP_B), 'map_task_owner': 'wrong-owner'}):
+            with self.subTest(obs=obs):
+                resumed = await self.resume_from(obs)
+                self.assertEqual(resumed['status'], 'error')
+                self.assertTrue(self.runner.paused)
+        menu = self.observations(scene='Overworld', menu='OuiChapterSelect')
+        self.session.client.call.side_effect = lambda cmd, **_: {'obs': menu if cmd == 'observe'
+            else self.observations(scene='LevelLoader')}
+        self.assertEqual((await self.action('resume'))['status'], 'error')
+        self.assertTrue(self.runner.paused)
+
+        admission_calls = 0
+
+        def intermittent_admission(cmd, **_):
+            nonlocal admission_calls
+            if cmd == 'observe':
+                return {'obs': menu}
+            admission_calls += 1
+            if admission_calls == 1:
+                raise OSError('fixture bridge admission error')
+            return {'obs': menu}
+
+        self.session.client.call.side_effect = intermittent_admission
+        first, second = (self.runner.control.enqueue('resume') for _ in range(2))
+        self.assertEqual((await self.action_result(first))['status'], 'error')
+        self.assertEqual((await self.action_result(second))['status'], 'submitted')
+        self.assertEqual(admission_calls, 2)
+        self.assertEqual(sum(row['kind'] == 'pause' for row in self.runner.control.snapshot()['actions']), 1)
+        self.assertFalse(self.runner.paused)
+        self.assertNotIn(Map.read(OTHER), self.task.allowed())
+
+    async def test_already_settled_goal_map_is_not_an_open_transit_route(self):
+        self.task = self.session.map_task = MapTask({'goals': [goal('clear', MAP_B), goal('clear', SIDE)]},
+                                                    CATALOG, self.session.run_dir, 4)
+        self.session._commit_map_task(self.observations(live=MAP_B, facts=[fact(1, 'clear', MAP_B)]))
+        self.assertEqual(self.task.admission()['transit'], [MAP_B])
+        self.session._commit_map_task({**self.observations(live=SIDE), 'controllable': True})
+        self.assertEqual(self.task.admission()['transit'], [])
+        self.session._commit_map_task(self.observations(live=MAP_B))
+        self.assertEqual(self.session._map_task_scope_map, Map.read(MAP_B))
+        self.assertIn('范围外地图', self.session._map_task_scope_fault)
+
+    async def test_map_task_cannot_enable_official_chapter_detour(self):
+        self.session.action_policy_supported = 1
+        self.session.map_entry_set_supported = True
+        self.assertFalse(self.runner._detour_status()['detour_control'])
+        self.assertEqual((await self.action('detour', 'on'))['status'], 'error')
+        self.assertFalse(self.runner.cfg.allow_detour)

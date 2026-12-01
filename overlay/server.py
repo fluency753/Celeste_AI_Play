@@ -180,8 +180,6 @@ def make_handler(pinned: Path | None):
                 query = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
                 try:
                     handler = {"/api/console/status": console_api.status, "/api/console/options": console_api.options,
-                               "/api/console/campaign-catalog": lambda: console_api.campaign_catalog(
-                                   int(query.get("bridge_port", "47774")), int(query.get("mcp_port", "47780"))),
                                "/api/console/runs": console_api.runs, "/api/console/about": console_api.about,
                                "/api/console/prefs": console_api.load_prefs,
                                "/api/console/providers": console_api.providers_list,
@@ -319,6 +317,8 @@ def make_handler(pinned: Path | None):
                             result = console_api.start(data.get("options"))
                         elif self.path == "/api/console/preview":
                             result = console_api.preview(data.get("options"))
+                        elif self.path == "/api/console/campaign-catalog":
+                            result = console_api.campaign_catalog(data.get("bridge_port", 47774), data.get("mcp_port", 47780))
                         elif self.path == "/api/console/resume":
                             result = console_api.resume(str(data.get("run", "")), bool(data.get("fresh_session")),
                                                        bool(data.get("new_recording")))

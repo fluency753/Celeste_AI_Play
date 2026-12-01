@@ -65,5 +65,6 @@ def notification(key, facts='', *, cfg=None):
         parts.append(_CONTINUATION_NOTE)
     text = '\n'.join(parts)
     from .prompt_environment import render_tool_references
+    from .execution import execution_environment
     text = render_tool_references(text, cfg)
-    return text
+    return execution_environment(cfg).render_paths(cfg, text)

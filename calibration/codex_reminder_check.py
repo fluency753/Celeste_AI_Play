@@ -57,7 +57,7 @@ async def check(model: str, directory: Path) -> bool:
             raise RuntimeError('Only one requested isolated tool is allowed')
         stage['calls'] += 1
         # Simulate only the external file worker, retaining gate/dispatch/consumer.
-        with patch('orchestrator.codex_agent.read_file', return_value={'kind': 'error', 'error': 'fixture missing'}):
+        with patch('orchestrator.codex_read.read_file', return_value={'kind': 'error', 'error': 'fixture missing'}):
             response = await runner._request(method, params)
         stage['tool_response'] = response
         stage['pending_after_queue'] = bool(runner.note_reminders.peek())

@@ -228,7 +228,7 @@ class ReadWorkerTests(unittest.TestCase):
             reader.search_files('isolated', 'read', {'pattern': 'x'})
 
     def test_worker_errors_are_structured_without_a_line_receipt(self):
-        process = subprocess.run([sys.executable, '-I', '-X', 'utf8', '-c', Path(reader.__file__).read_text(encoding='utf-8')],
+        process = subprocess.run([sys.executable, '-I', '-X', 'utf8', str(Path(reader.__file__))],
             input=json.dumps({'operation': 'read', 'arguments': {'file_path': '/home/agent/.codex/auth.json'}}),
             text=True, encoding='utf-8', capture_output=True, timeout=10)
         self.assertEqual(process.returncode, 0, process.stderr)

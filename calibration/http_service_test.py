@@ -1,11 +1,17 @@
 """Local HTTP lifecycle ownership without models, game, Docker or user settings."""
 import asyncio
 from contextlib import asynccontextmanager
+import signal
 import socket
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import httpx2
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+from mcp.server.mcpserver import MCPServer
+from sse_starlette import EventSourceResponse
 from starlette.applications import Starlette
 from starlette.responses import PlainTextResponse
 from starlette.routing import Route
@@ -31,6 +37,87 @@ def app(lifespan=None):
 
 
 class HttpServiceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stopping_a_listener_preserves_another_listeners_live_mcp_response(self):
+        request_started, finish_request, sibling_draining, finish_shutdown, stream_stopped = (
+            asyncio.Event() for _ in range(5))
+
+        async def read_fixture() -> str:
+            request_started.set()
+            await finish_request.wait()
+            return 'MCP_FIXTURE_OK'
+
+        def mcp_app():
+            server = MCPServer('sse-fixture')
+            server.tool()(read_fixture)
+            return server.streamable_http_app(streamable_http_path='/mcp')
+
+        @asynccontextmanager
+        async def client_at(port):
+            async with httpx2.AsyncClient(trust_env=False) as http:
+                url = f'http://127.0.0.1:{port}/mcp'
+                async with streamable_http_client(url, http_client=http) as (read, write):
+                    async with ClientSession(read, write) as client:
+                        await client.initialize()
+                        yield client
+
+        @asynccontextmanager
+        async def hold_shutdown(application):
+            try:
+                yield
+            finally:
+                sibling_draining.set()
+                await finish_shutdown.wait()
+
+        async def stream_fixture(request):
+            async def events():
+                try:
+                    yield {'data': 'SUBSCRIBED'}
+                    await asyncio.Event().wait()
+                finally:
+                    stream_stopped.set()
+            return EventSourceResponse(events())
+
+        original_term = signal.getsignal(signal.SIGTERM)
+        async with (http_service(mcp_app()) as live, client_at(live.port) as client,
+                    httpx2.AsyncClient(trust_env=False) as subscriber):
+            sibling_app = Starlette(routes=[Route('/events', stream_fixture)], lifespan=hold_shutdown)
+            sibling = http_service(sibling_app)
+            listener = await sibling.__aenter__()
+            closing = None
+            response = asyncio.create_task(client.call_tool('read_fixture', {}))
+            try:
+                await asyncio.wait_for(request_started.wait(), 2)
+                async with subscriber.stream('GET', f'http://127.0.0.1:{listener.port}/events') as subscription:
+                    self.assertEqual(subscription.status_code, 200)
+                    lines = subscription.aiter_lines()
+                    self.assertEqual(await anext(lines), 'data: SUBSCRIBED')
+                    self.assertFalse(stream_stopped.is_set())
+                    closing = asyncio.create_task(sibling.__aexit__(None, None, None))
+                    await asyncio.wait_for(sibling_draining.wait(), 2)
+                    self.assertTrue(stream_stopped.is_set())
+                    self.assertEqual(await anext(lines), '')
+                    with self.assertRaises(StopAsyncIteration):
+                        await asyncio.wait_for(anext(lines), 2)
+                    # Allow the SDK's .5 s signal watcher to see the closing listener.
+                    await asyncio.sleep(.7)
+                    finish_request.set()
+                    result = await asyncio.wait_for(response, 2)
+                self.assertEqual([item.text for item in result.content], ['MCP_FIXTURE_OK'])
+                self.assertIs(signal.getsignal(signal.SIGTERM), original_term)
+            finally:
+                finish_request.set()
+                finish_shutdown.set()
+                if not response.done():
+                    response.cancel()
+                await asyncio.gather(response, return_exceptions=True)
+                if closing is None:
+                    await sibling.__aexit__(None, None, None)
+                else:
+                    await closing
+        async with http_service(mcp_app()) as successor, client_at(successor.port) as client:
+            result = await asyncio.wait_for(client.call_tool('read_fixture', {}), 2)
+            self.assertEqual([item.text for item in result.content], ['MCP_FIXTURE_OK'])
+
     async def test_real_http_port_zero_and_lifespan_close(self):
         events = []
         @asynccontextmanager
@@ -50,6 +137,46 @@ class HttpServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events, ['started', 'stopped'])
         with self.assertRaises(OSError):
             await asyncio.open_connection('127.0.0.1', service.port)
+
+    async def test_stream_shutdown_wakes_receive_that_started_before_response_headers(self):
+        phase = []
+
+        async def early_receive(scope, receive, send):
+            if scope['type'] == 'lifespan':
+                await receive()
+                await send({'type': 'lifespan.startup.complete'})
+                await receive()
+                phase.append('lifespan stopped')
+                await send({'type': 'lifespan.shutdown.complete'})
+                return
+            await receive()
+            async def wait_for_disconnect():
+                phase.append('receiving disconnect')
+                phase.append((await receive())['type'])
+            reader = asyncio.create_task(wait_for_disconnect())
+            try:
+                await asyncio.sleep(0)
+                await send({'type': 'http.response.start', 'status': 200,
+                            'headers': [(b'content-type', b'text/event-stream')]})
+                await send({'type': 'http.response.body', 'body': b'data: EARLY\n\n', 'more_body': True})
+                await reader
+            finally:
+                if not reader.done():
+                    reader.cancel()
+                    await asyncio.gather(reader, return_exceptions=True)
+
+        async with httpx2.AsyncClient(trust_env=False) as http:
+            server = http_service(early_receive, stop_timeout=1)
+            service = await server.__aenter__()
+            async with http.stream('GET', f'http://127.0.0.1:{service.port}') as response:
+                lines = response.aiter_lines()
+                self.assertEqual(await anext(lines), 'data: EARLY')
+                self.assertEqual(phase, ['receiving disconnect'])
+                await server.__aexit__(None, None, None)
+                self.assertEqual(await anext(lines), '')
+                with self.assertRaises(StopAsyncIteration):
+                    await asyncio.wait_for(anext(lines), 2)
+        self.assertEqual(phase, ['receiving disconnect', 'http.disconnect', 'lifespan stopped'])
 
     async def test_body_error_is_preserved_and_listener_closes(self):
         expected = ValueError('body failed')

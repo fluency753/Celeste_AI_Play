@@ -4,7 +4,7 @@ from __future__ import annotations
 GAME_ACTIONS = frozenset({'observe', 'act', 'cutscene', 'exit_level', 'travel', 'simulate', 'finish_goal',
                           'goto_room', 'start_speedrun_recording', 'practice_savestate'})
 CONTROL_TOOLS = frozenset({'narrate', 'set_effort'})
-REPORT_TOOLS = frozenset({'stop_run'})
+REPORT_TOOLS = frozenset({'stop_run', 'request_map_entry'})
 
 
 def tool_name(name):
@@ -65,7 +65,8 @@ def denial(controller, name, arguments=None):
                 '账本保存在主控侧，不需要在工作区查找文件。')
     if getattr(controller, 'model_waiting', False):
         return '模型服务恢复等待中，本次游戏工具未执行。'
-    if controller.paused or getattr(controller, 'pausing', False):
+    requesting_scope_recovery = name == 'request_map_entry' and getattr(session, '_map_task_scope_fault', None)
+    if getattr(controller, 'pausing', False) or (controller.paused and not requesting_scope_recovery):
         return '用户已暂停试玩，不能观察、操作游戏或请求模拟预测；工作区仍可使用。'
     from .modes import game_tools
     if name not in game_tools(controller.cfg):

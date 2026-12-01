@@ -6,6 +6,7 @@ from contextvars import ContextVar
 from copy import deepcopy
 import json
 from pathlib import Path
+from secrets import compare_digest
 import time
 import uuid
 
@@ -236,6 +237,13 @@ class RecordedMCPServer(MCPServer):
     async def call_tool(self, name, arguments, context=None):
         record = self.journal.new(name, arguments)
         token = self.journal.current.set(record)
+        request_token = None
+        guard = getattr(self.journal.session, 'external_tool_guard', None)
+        trusted = name == 'act' and self._authenticated_retry(context)
+        if guard or trusted:
+            from .game_session import REQUEST_TICKET, RequestTicket
+            request_token = REQUEST_TICKET.set(RequestTicket(lambda: guard(name, arguments) if guard else None,
+                                                             call_id=record['id'], trusted_program=trusted))
         try:
             try:
                 result = await super().call_tool(name, arguments, context)
@@ -251,4 +259,17 @@ class RecordedMCPServer(MCPServer):
                 result.content.append(TextContent(type='text', text=warning))
             return result
         finally:
+            if request_token is not None:
+                REQUEST_TICKET.reset(request_token)
             self.journal.current.reset(token)
+
+    def _authenticated_retry(self, context):
+        expected = getattr(self.journal.session.cfg, '_host_retry_token', None)
+        if expected is None or context is None:
+            return False
+        try:
+            request = context.request_context.request
+        except ValueError:
+            return False
+        actual = request.headers.get('X-Celeste-Host-Retry', '') if request is not None else ''
+        return actual.isascii() and compare_digest(expected, actual)

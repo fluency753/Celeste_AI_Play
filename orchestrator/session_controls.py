@@ -13,6 +13,7 @@ from dataclasses import dataclass
 
 from .control import RunControl
 from .button_prompts import notification
+from .play_lifecycle import PlayLifecycle
 from .token_drift import TOKEN_CHANGES, token_observe_notice
 from .run_log import log_exception
 
@@ -39,8 +40,9 @@ class RuntimeCapabilities:
     effort_levels: tuple[str, ...] | None = None
 
 
-class SessionControls:
+class SessionControls(PlayLifecycle):
     capabilities = RuntimeCapabilities()
+    external_transport = False
 
     def _begin_model_turn(self, **timing):
         if (not self.chat_only and not self.paused and self.metrics.playing
@@ -393,10 +395,10 @@ class SessionControls:
             raise ValueError(note)
         return await self._validate_effort(value)
 
-    def _public_message(self, ident, text):
+    def _public_message(self, ident, text, *, wall=None):
         from .telemetry import publish
         if text.strip():
-            publish(self.run_dir, 'public:' + str(ident), text)
+            publish(self.run_dir, 'public:' + str(ident), text, wall=wall)
             if self.control:
                 self.control.reply(str(ident), text)
 
@@ -417,7 +419,7 @@ class SessionControls:
             response['contentItems'].append({'type': 'inputText', 'text': text})
         return response
 
-    def _public_compaction(self, ident, *, completed=False, reminder_key=None):
+    def _public_compaction(self, ident, *, completed=False, reminder_key=None, wall=None):
         """ident：历史里这次压缩的编号（开始与完成用同一个，完成时替换"正在压缩"那一条）；
         reminder_key：笔记、指南与留言提醒按它去重（Claude Code 的 compact_boundary 带 uuid），不给时用 ident。"""
         self.metrics.set_compacting(not completed)
@@ -425,14 +427,14 @@ class SessionControls:
             self._exclude_token_window('compacting', discard=False)
         notes = getattr(self, 'note_reminders', None)
         resend = False
-        if completed and notes is not None:
+        if completed and notes is not None and not self.external_transport:
             resend = notes.compacted(ident if reminder_key is None else reminder_key,
                                      guide=getattr(self, '_guide_reading', None))
         from .telemetry import publish
         done = '上下文压缩完成。' + ('局间留言原文会在智能体压缩后的第一次工具调用时重发给它。' if resend else '')
         publish(self.run_dir, 'system:compaction:' + str(ident),
                 done if completed else '正在压缩上下文，完成后继续处理对话…',
-                role='system', kind='系统')
+                role='system', kind='系统', wall=wall)
 
     def _game_guard(self):
         return self._tool_guard('act')
@@ -495,7 +497,7 @@ class SessionControls:
 
     def _agent_pause(self, reason, *, kind='blockage', category=None, error=None):
         """智能体用 stop_run 报告任务阻塞（在工具线程里调用）：与用户在 HUD 暂停相同，试玩暂停、章节内保持冻结，菜单正常运行，
-        由用户在 HUD 继续或停止；只是不打断当前轮（工具结果已让智能体结束本轮）。"""
+        由用户在 HUD 继续或停止；只是不打断当前轮（工具结果已让智能体结束本轮）。kind 为 None 时仅暂停，不触发故障回调。"""
         if getattr(self, 'prepare_only', False) or self.chat_only:
             return False
         self.paused = True
@@ -504,7 +506,8 @@ class SessionControls:
             self.metrics.pause()
         self.metrics.update(status='paused')
         report = getattr(self.session, 'agent_stop', None) or {}
-        self._failure_callback(reason, kind=kind, category=category or report.get('category'), error=error)
+        if kind is not None:
+            self._failure_callback(reason, kind=kind, category=category or report.get('category'), error=error)
         return True
 
     def _workspace_notice(self):
@@ -531,10 +534,34 @@ class SessionControls:
             self.metrics.refresh_wall_budget()
             self.control.heartbeat(paused=self.paused and not self.pausing,
                 phase="pausing" if self.pausing else "chatting" if self.turn_active else "idle",
-                session_id=self.session_id, chat_only=self.chat_only, note_control=True,
+                session_id=self.session_id, chat_only=self.chat_only, note_control=not self.external_transport,
                 **self._fast_status(),
                 **self._effort_status(), **self._goal_status(), **self._cutscene_status(), **self._chapter_status(), **self._sim_status(), **self._act_limit_status(), **self._chapter_reset_status(), **self._detour_status(), **self._bridge_reload_status(), **self._playback_status())
             await asyncio.sleep(.5)
+
+    def _applied_control(self, row, note, status):
+        if self.external_transport:
+            self.control.mark(row['id'], 'submitted', status)
+        else:
+            self.pending_messages.append({**row, 'text': note})
+            self.control.mark(row['id'], 'waiting', status + '，正在通知 agent')
+
+    def _resume_play(self):
+        was_paused = self.paused
+        if self.pause_at is not None and not getattr(self, 'model_waiting', False):
+            self.paused_seconds += time.monotonic() - self.pause_at
+            self.pause_at = None
+            self.metrics.resume(quota=False)
+        self.paused = False
+        if was_paused:
+            from .pause_callback import owner
+            owner(self.cfg, self.run_dir).resumed()
+            if not self.external_transport:
+                self.resume_notice = notification('resume', facts='用户已恢复试玩；任务范围、权限和停止条件未改变。', cfg=self.cfg)
+
+    async def _resume_control(self, row):
+        self._resume_play()
+        self.control.mark(row['id'], 'submitted', '已继续试玩')
 
     async def _controls(self):
         try:
@@ -542,6 +569,8 @@ class SessionControls:
                 await self._check_goal()
                 for row in self.control.pending():
                     try:
+                        if self.external_transport and row['kind'] in {'message', 'note', 'effort'}:
+                            raise ValueError('请在已绑定的桌面会话中发送消息或调整推理强度')
                         if row["kind"] in {"goal", "goal_clear", "stop"}:
                             if self.session is None or self.session.done:
                                 raise ValueError("当前未在试玩，不能修改停止目标")
@@ -562,8 +591,7 @@ class SessionControls:
                                     note = notification('goal', facts="用户更新了目标：" + describe_goal(goal) + "。停止条件由主控核验。", cfg=self.cfg)
                                 await self._check_goal()
                                 if not self.session.done:
-                                    self.pending_messages.append({**row, "text": note})
-                                    self.control.mark(row["id"], "waiting", "目标已生效，正在通知 agent")
+                                    self._applied_control(row, note, '目标已生效')
                                 else:
                                     self.control.mark(row["id"], "submitted", "目标条件已满足，正在保存录像")
                         elif row["kind"] == "map_task_entry":
@@ -580,8 +608,8 @@ class SessionControls:
                                 note = await asyncio.to_thread(self.session.set_plan, data["segments"])
                             else:
                                 note = await asyncio.to_thread(self.session.set_chapter_queue, data.get("queue", []))
-                            self.pending_messages.append({**row, "text": notification('chapters', facts=note, cfg=self.cfg)})
-                            self.control.mark(row["id"], "waiting", "要通关的范围已更新，正在通知 agent")
+                            self._applied_control(row, notification('chapters', facts=note, cfg=self.cfg),
+                                                  '要通关的范围已更新')
                         elif row['kind'] == 'bridge_reload':
                             await self._reload_bridge(row)
                         elif row['kind'] in {'chapter_reset', 'action_permissions'}:
@@ -604,8 +632,7 @@ class SessionControls:
                                 configure(self.cfg, permissions)
                                 configure(self.session.cfg, permissions)
                             note = notification('action_permissions', facts='用户更新了' + permissions.instructions(experiments=getattr(self.session.cfg, 'play_scope', 'chapter') == 'visited'), cfg=self.cfg)
-                            self.pending_messages.append({**row, 'text': note})
-                            self.control.mark(row['id'], 'waiting', '章节重置策略已生效，正在通知 agent')
+                            self._applied_control(row, note, '章节重置策略已生效')
                         elif row['kind'] == 'detour':
                             if not self._detour_status()['detour_control']:
                                 raise ValueError('当前没有在单章或顺序范围内试玩，或会话未加载新版操作策略，不能修改计划外地图许可')
@@ -626,8 +653,8 @@ class SessionControls:
                                     permissions_note = '同时开启了返回地图权限。' + permissions.instructions()
                                 self.control.set_detour(allowed)
                                 self.cfg.allow_detour = self.session.cfg.allow_detour = allowed
-                            self.pending_messages.append({**row, 'text': notification('action_permissions', facts=notice(self.session.cfg, allowed, permissions_note, travel=bool(getattr(self.session, 'travel_tool', False))), cfg=self.cfg)})
-                            self.control.mark(row['id'], 'waiting', '计划外地图许可已生效，正在通知 agent')
+                            note = notification('action_permissions', facts=notice(self.session.cfg, allowed, permissions_note, travel=bool(getattr(self.session, 'travel_tool', False))), cfg=self.cfg)
+                            self._applied_control(row, note, '计划外地图许可已生效')
                         elif row['kind'] == 'playback':
                             if not self._playback_status()['playback_control']:
                                 raise ValueError('当前没有可切换的规划回放')
@@ -641,7 +668,7 @@ class SessionControls:
                                 setattr(self.cfg, snapshot['key'], snapshot['frames'])
                                 self.cfg.tuning = dict(self.session.cfg.tuning)
                             self.control.mark(row['id'], 'submitted', '动作帧数上限已生效，无需重启主控或录制')
-                            if snapshot['changed']:
+                            if snapshot['changed'] and not self.external_transport:
                                 self.pending_messages.append({**row, 'next_turn': True,
                                     'text': notification('act_limit', facts=f"单次 act 帧数范围：{snapshot['min_frames']}～{snapshot['frames']} 帧，配置项 {snapshot['key']}。"
                                                          '新范围优先于旧工具说明中的数字；自写推演和模拟额度未改变。', cfg=self.cfg)})
@@ -722,7 +749,8 @@ class SessionControls:
                             self.control.mark(row['id'],'submitted','剧情模式已更新，当前菜单操作完成后生效')
                             if self.session is not None:
                                 self.session.cfg.cutscene_mode=row['text']
-                                self.pending_messages.append({**row,'text':notification('cutscene_mode', facts='用户将剧情处理切换为 '+row['text']+'。agent模式下自行决定观看、推进、选择选项或跳过；不得用advance代选对话选项。', cfg=self.cfg)})
+                                if not self.external_transport:
+                                    self.pending_messages.append({**row,'text':notification('cutscene_mode', facts='用户将剧情处理切换为 '+row['text']+'。agent模式下自行决定观看、推进、选择选项或跳过；不得用advance代选对话选项。', cfg=self.cfg)})
                         elif row['kind'] == 'effort':
                             value=None if row['text']=='auto' else row['text']
                             if value is not None:
@@ -764,29 +792,20 @@ class SessionControls:
                                 raise RuntimeError('游戏操作已归还并保持暂停，但模型中断未确认：' + str(interrupt_error)) from interrupt_error
                             self.control.mark(row["id"], "submitted", "当前动作已结束，试玩已暂停")
                         elif row["kind"] == "resume":
-                            if reason := getattr(self.session, '_map_task_scope_fault', None):
-                                raise ValueError(reason)
-                            if getattr(self.session, '_map_task_sync_fault', None):
-                                await asyncio.to_thread(self.session.recheck_map_task)
-                                if reason := (self.session._map_task_sync_fault or getattr(self.session, '_map_task_scope_fault', None)):
-                                    raise ValueError(reason)
                             if self.token_drift is not None and self.token_drift.unknown:
                                 raise ValueError('Token 推进执行范围未确认，请先人工核验 token_drift.json；保持暂停，不自动重放。')
                             if getattr(self, '_bridge_reload_failed', False):
                                 raise ValueError('桥接重载尚未接回，请先重试重载；不能直接恢复游戏输入')
                             if self.chat_only:
                                 raise ValueError("本次试玩已经完成。当前只能聊天，开始新试玩需要另行指定目标。")
-                            was_paused = self.paused
-                            if self.pause_at is not None and not getattr(self, 'model_waiting', False):
-                                self.paused_seconds += time.monotonic() - self.pause_at
-                                self.pause_at = None
-                                self.metrics.resume(quota=False)
-                            self.paused = False
-                            if was_paused:
-                                from .pause_callback import owner
-                                owner(self.cfg, self.run_dir).resumed()
-                                self.resume_notice = notification('resume', facts='用户已恢复试玩；任务范围、权限和停止条件未改变。', cfg=self.cfg)
-                            self.control.mark(row["id"], "submitted", "已继续试玩")
+                            map_fault = (getattr(self.session, '_map_task_scope_fault', None)
+                                         or getattr(self.session, '_map_task_sync_fault', None))
+                            if map_fault:
+                                await asyncio.to_thread(self.session.recheck_map_task)
+                                if reason := (getattr(self.session, '_map_task_sync_fault', None)
+                                              or getattr(self.session, '_map_task_scope_fault', None)):
+                                    raise ValueError(reason)
+                            await self._resume_control(row)
                     except Exception as exc:
                         self.control.mark(row["id"], "error", str(exc))
                     finally:
@@ -815,7 +834,7 @@ class SessionControls:
                             self.control.mark(row["id"], "waiting", "等待下一轮提交")
                             await self._interrupt_user()
                 self.control.heartbeat(paused=self.paused, phase="chatting" if self.turn_active else "idle",
-                    session_id=self.session_id, chat_only=self.chat_only, note_control=True,
+                    session_id=self.session_id, chat_only=self.chat_only, note_control=not self.external_transport,
                     **self._fast_status(),
                     **self._effort_status(), **self._goal_status(), **self._cutscene_status(), **self._chapter_status(), **self._sim_status(), **self._act_limit_status(), **self._chapter_reset_status(), **self._detour_status(), **self._bridge_reload_status(), **self._playback_status())
                 await asyncio.sleep(.1)
@@ -885,7 +904,7 @@ class SessionControls:
             recording_note = ('原录像继续' if (result.get('before') or {}).get('recording', {}).get('active')
                               else '原录制状态保持不变')
             self.control.mark(row['id'], 'submitted', f'桥接 {result.get("version")} 已接回，{recording_note}')
-            if not self.session.done:
+            if not self.session.done and not self.external_transport:
                 scene_note = ('游戏场景保持原对象与进度，未代按确认。' if result.get('scene_mode') == 'preserve' else
                               '当前房间经 Everest 正常重载，主控仍核验原存档与房间。')
                 self.pending_messages.append({**row, 'id': 'bridge_reload:' + str(row['id']), 'next_turn': True,
@@ -951,10 +970,10 @@ class SessionControls:
                 'chapter_reset_guard_supported': bool(getattr(self.session, 'chapter_reset_guard_supported', False))}
 
     def _detour_status(self):
-        """计划外地图开关：与三项权限同样只在试玩期间、新版操作策略下可改；已到访地图自由探索不使用。"""
+        """计划外地图开关仅用于章节计划，试玩期间可调整。"""
         session = self.session
         enabled = (session is not None and not session.done and not self.chat_only
-                   and getattr(self.cfg, 'play_scope', 'chapter') != 'visited'
+                   and getattr(self.cfg, 'play_scope', 'chapter') not in {'visited', 'map_task'}
                    and getattr(session, 'action_policy_supported', None) == 1)
         return {'detour_control': bool(enabled), 'allow_detour': bool(getattr(self.cfg, 'allow_detour', False)),
                 'detour_supported': bool(getattr(session, 'map_entry_set_supported', False))}
@@ -972,7 +991,7 @@ class SessionControls:
         self._fast_yield_requested=key
 
     def _effort_status(self):
-        return {'effort_control':True, 'interrupt_control': bool(getattr(self, 'supports_interrupt', False)),'effort':self.metrics.state.effort,
+        return {'effort_control':not self.external_transport, 'interrupt_control': bool(getattr(self, 'supports_interrupt', False)),'effort':self.metrics.state.effort,
                 'park_control': self._can_park(),
                 'effort_pending':self.metrics.state.effort_pending,'effort_manual':self.manual_effort,
                 'effort_levels':getattr(self, 'runtime_efforts', self.capabilities.effort_levels)}
@@ -991,7 +1010,8 @@ class SessionControls:
     def _chapter_status(self):
         if self.session is None or not hasattr(self.session, "chapter_plan") or self.chat_only:
             return {"chapters_control": False}
-        return {"chapters_control": not self.session.done and not getattr(self.session, 'map_task', None),
+        return {"chapters_control": not (self.session.done or self.external_transport
+                                         or getattr(self.session, 'map_task', None)),
                 "chapter_plan": self.session.chapter_plan()}
 
     def _goal_status(self):

@@ -41,16 +41,16 @@ import sys
 import uuid
 from pathlib import Path
 
-from .config import REPO_ROOT, RunConfig, autocompact_window, compact_budget, find_claude_exe, find_docker_exe
+from .config import REPO_ROOT, RunConfig, autocompact_window, compact_budget, find_docker_exe
 from .game_session import GameSession
 from .kb_study import KbStudy
 from .metrics import Metrics
-from .execution import workspace_capabilities
+from .execution import execution_environment, workspace_capabilities
+from .play_lifecycle import MAX_IDLE_TURNS
 from .session_controls import RuntimeCapabilities, SessionControls
 from .session_store import load_json, write_json
-from .sim_mode import agent_sim
 from .prompting import (play_prompt, study_prompt, resume_prompt, net_resume_prompt, model_resume_prompt,
-                        first_play_prompt, continue_play_prompt)
+                        first_play_prompt)
 from .telemetry import publish
 
 GAME_TOOLS = ['mcp__celeste__' + name for name in
@@ -194,6 +194,7 @@ class ClaudeRunner(SessionControls):
                  include_task=True, announce_goal=True):
         """resume=True：用 --resume 接着 session_id 这个已有的会话（续跑）；resume_note 不为空时代替开局的第一条消息。"""
         self.cfg = cfg
+        self.execution = execution_environment(cfg)
         # 续跑时省略任务目标（include_task/announce_goal=False）只用于 Codex；主控对 Claude 照旧传 True：
         # 续跑、网络或额度恢复、唤起聊天时规则里都带上任务目标与已登记目标（与原来相同）
         self.include_task, self.announce_goal = include_task, announce_goal
@@ -469,9 +470,10 @@ class ClaudeRunner(SessionControls):
         return list(self._provider_env()) if self.cfg.third_party else ["CLAUDE_CODE_OAUTH_TOKEN"]
 
     def _common_args(self) -> list[str]:
+        permission = self.execution.claude_permission_mode
         args = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
                 "--model", self._model_name(), "--effort", self.effort,
-                "--strict-mcp-config", "--permission-mode", "dontAsk",
+                "--strict-mcp-config", "--permission-mode", permission,
                 *(["--resume", self.session_id] if self.resume else ["--session-id", self.session_id])]
         autocompact = autocompact_window(self.cfg)
         if autocompact:
@@ -524,44 +526,11 @@ class ClaudeRunner(SessionControls):
             self._startup_guide['read_plan'] = self._guide_reading.read_plan()
         rules = runtime_prompt(self.cfg, guide=self._startup_guide, include_task=self.include_task)
         self._startup_rules_digest = hashlib.sha256(rules.encode("utf-8")).hexdigest()
-        if workspace_capabilities(self.cfg).agent_location == "container":
-            mcp = json.dumps({"mcpServers": {"celeste": {
-                "type": "http", "url": f"http://host.docker.internal:{self.cfg.mcp_port}/mcp"}}})
-            prompt = rules + self._lifecycle_prompt()
-            (self.run_dir / "system_prompt.md").write_text(prompt, encoding="utf-8")
-            return [
-                find_docker_exe(), "exec", "-i", "-u", "agent", "-w", "/workspace",
-                *[arg for name in self._credential_names() for arg in ("-e", name)],
-                "-e", "MCP_TOOL_TIMEOUT=900000", "-e", "MAX_MCP_OUTPUT_TOKENS=40000",
-                # 后台任务只在不限额的速通开放（见 background_tasks）；其余模式关闭：后台跑的程序会绕过单次程序时长与
-                # 按轮计量的限制。前台命令照旧受下面的 Bash 时长上限约束，超时就结束，不会转入后台
-                *([] if background_tasks(self.cfg) else ["-e", "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1"]),
-                # Bash 等子进程里清掉凭据变量（ANTHROPIC_AUTH_TOKEN 等）：第三方的 API 密钥不能让智能体的程序看到。
-                # 不设时 Claude Code 只清订阅令牌，实测 Bash 里能读到 ANTHROPIC_AUTH_TOKEN
-                "-e", "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1",
-                # Bash 的时长上限（可调参数）：速通模式默认 5 分钟、最长 10 分钟；探索模式两者都是单次规划程序的上限（默认 120 秒）
-                "-e", f"BASH_DEFAULT_TIMEOUT_MS={bash_limits_ms(self.cfg)[0]}",
-                "-e", f"BASH_MAX_TIMEOUT_MS={bash_limits_ms(self.cfg)[1]}",
-                self.container, "claude", *self._common_args(),
-                # 受限模式：不读取用户、项目与本地设置文件（智能体改不了自己的配置），文件工具只能访问工作区与知识库
-                "--restricted", "--add-dir", "/kb", *(["--add-dir", "/sim"] if agent_sim(self.cfg) else []),
-                "--tools", ",".join(self._builtin_tools()),
-                "--mcp-config", mcp,
-                "--allowedTools", *self._builtin_tools(), *self._game_tools(),
-                "--append-system-prompt", prompt,
-            ]
-        mcp_config = self.run_dir / "mcp.json"
-        mcp_config.write_text(json.dumps({"mcpServers": {"celeste": {
-            "type": "http", "url": f"http://127.0.0.1:{self.cfg.mcp_port}/mcp"}}}), encoding="utf-8")
         prompt_file = self.run_dir / "system_prompt.md"
         prompt_file.write_text(rules + self._lifecycle_prompt(), encoding="utf-8")
-        return [
-            find_claude_exe(), *self._common_args(),
-            "--tools", "",
-            "--mcp-config", str(mcp_config),
-            "--allowedTools", *self._game_tools(),
-            "--system-prompt-file", str(prompt_file),
-        ]
+        return self.execution.launch_claude(self.cfg, self.container, self._common_args(), prompt_file,
+                                            self._builtin_tools(), self._game_tools(), self._credential_names(),
+                                            bash_limits_ms(self.cfg), background_tasks(self.cfg))
 
     def _game_tools(self) -> list[str]:
         if self.prepare_only or self.chat_only:
@@ -586,6 +555,8 @@ class ClaudeRunner(SessionControls):
     def _allowed_tool(self, name: str) -> bool:
         if name.startswith("mcp__celeste__"):
             return True
+        if self.execution.local_files and self.execution.capabilities.builtin_tools:
+            return not name.startswith("mcp__")
         return workspace_capabilities(self.cfg).builtin_tools and name in self._builtin_tools()
 
     def _env(self) -> dict[str, str]:
@@ -602,8 +573,8 @@ class ClaudeRunner(SessionControls):
             return env
         config_dir = REPO_ROOT / "agent-home" / self.cfg.agent
         config_dir.mkdir(parents=True, exist_ok=True)
+        env.update(self._provider_env() if self.cfg.third_party else {"CLAUDE_CODE_OAUTH_TOKEN": self.token})
         env.update({
-            "CLAUDE_CODE_OAUTH_TOKEN": self.token,
             "CLAUDE_CONFIG_DIR": str(config_dir),
             "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
             "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
@@ -612,11 +583,14 @@ class ClaudeRunner(SessionControls):
             "MCP_TOOL_TIMEOUT": "900000",
             "MAX_MCP_OUTPUT_TOKENS": "40000",
         })
+        if self.execution.local_files:
+            env["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] = "1"
         return env
 
     async def run(self) -> str:
         try:
-            workdir = self.run_dir / "agent_cwd"
+            workdir = (self.cfg.workspace_dir if self.execution.local_files and self.execution.capabilities.workspace_read
+                       else self.run_dir / "agent_cwd")
             workdir.mkdir(exist_ok=True)
             if self.resume_note:
                 first = self.resume_note
@@ -803,13 +777,11 @@ class ClaudeRunner(SessionControls):
                     return True
                 self.idle_turns = (self.idle_turns + 1 if self._tool_calls_this_turn == 0
                                    and not self.user_interrupted and not self.paused and not self.chat_only else 0)
-                if self.idle_turns >= 3:
-                    self.stop_reason = "连续 3 轮没有调用工具"
+                if self.idle_turns >= MAX_IDLE_TURNS:
+                    self.stop_reason = f"连续 {MAX_IDLE_TURNS} 轮没有调用工具"
                     return True
                 note = await self._switch_effort() if self.metrics.state.effort_pending else ""
-                from .prompting import controller_turn_prompt
-                next_prompt = (controller_turn_prompt(self.study.reminder(), cfg=self.cfg)
-                               if self.study is not None and not self.study.ready() else continue_play_prompt(self.cfg))
+                next_prompt = self._continue_turn_prompt()
                 if not await self._next_user_turn(next_prompt, context=note):
                     self.stop_reason = self.session.done_reason if self.session.done else (self.stop_reason or '用户停止')
                     return True
@@ -1033,9 +1005,6 @@ class ClaudeRunner(SessionControls):
         if self.naming_only or self.chat_only:
             return self.cfg.budget_seconds - (time.monotonic() - started)
         return self._play_budget_remaining()
-
-    def _play_budget_remaining(self) -> float:
-        return self.cfg.budget_seconds - self.metrics.elapsed()
 
     async def _wait_turn(self, timeout: float) -> bool:
         """等这一轮结束；超时返回 False（这一轮仍在进行）。"""
@@ -1331,10 +1300,13 @@ class ClaudeRunner(SessionControls):
                         self.playback.note_tool_result(str(block.get("tool_use_id")))
                     result = event.get('tool_use_result')
                     if self._guide_reading is not None and isinstance(result, dict) and not block.get('is_error'):
-                        self._guide_reading.note_result(result.get('file'))
+                        file = result.get('file')
+                        if isinstance(file, dict):
+                            self._guide_reading.note_result({**file, 'filePath': self.execution.journal_path(
+                                self.cfg, file.get('filePath'))})
             if self.study is None or self.study.finished is not None:
                 return
-            if self.study.note_result(event):
+            if self.study.note_result(event, normalize=lambda path: self.execution.journal_path(self.cfg, path)):
                 print(f"[agent] 知识库已读完：{len(self.study.files)} 个文件，"
                       f"用时 {self.study.finished - self.study.started:.0f} 秒", flush=True)
                 self.metrics.update(kb_progress=round(self.study.progress(), 4))

@@ -128,7 +128,7 @@ class NetWaitIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     return False
                 return await orig(self, fallback, **kwargs)
 
-            with patch('orchestrator.agent.find_claude_exe', return_value=sys.executable), \
+            with patch('orchestrator.config.find_claude_exe', return_value=sys.executable), \
                  patch('orchestrator.personal_prompts.STORE', root / 'personal.json'), \
                  patch.object(ClaudeRunner, "_command", command), \
                  patch.object(ClaudeRunner, "_probe_network", probe), \

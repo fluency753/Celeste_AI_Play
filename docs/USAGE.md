@@ -272,6 +272,7 @@ agent 操作触发关卡街机或主菜单 PICO-8 入口时，在切场景及解
 | `--skip-enter` | 关 | 已在关卡内可操作时跳过菜单宏 |
 | `--no-agent` | 关 | 只启动游戏工具服务、不启动智能体，用于手动调试 |
 | `--runtime` | `container` | `container`：智能体在容器里运行；`host`：在本机运行，只开放游戏工具、不能运行代码（早期的过渡方式，没有工作区程序沙箱，Claude 不能开预置模拟器） |
+| `--environment` | 沿用配置或原会话 | `container`：隔离文件、程序网络和子代理。模型服务由项目现有连接访问。`host`：使用本机权限。容器和本机共用主控、目标、录像、HUD 与试玩设置。控制台的「运行环境」可选本机。 |
 | `--autocompact` | 依次取模型档案、提供方的设置；都没有时开了节省上下文用 500000，否则 Claude Code 默认 | 上下文自动压缩的窗口：`auto`，或 100000～1000000 的 token 数（只对 Claude 执行器生效）。模型档案是 `configs/providers.json` 模型行的 `autocompact`；控制台的输入框留空时显示实际默认值和来源。续跑沿用原运行显式设的值 |
 | `--tune 名称=值` | 不改 | 修改一个可调参数（可以写多个），见 4.11 节；续跑沿用 |
 | `--kb-deny 文件,...` | 全部可读 | 不给智能体看的知识库文件，见 4.12 节；续跑沿用 |
@@ -294,6 +295,8 @@ agent 操作触发关卡街机或主菜单 PICO-8 入口时，在切场景及解
 - 主控在每轮开始时核对智能体拿到的工具列表，出现上面以外的工具会立即停止。
 
 `--runtime host` 时（早期的过渡方式）：Claude Code 直接在本机运行，以 `--tools ""` 关闭全部内置工具，只能调用游戏工具；使用独立配置目录 `agent-home/<标签>/`，并关闭 CLAUDE.md 与自动记忆。
+
+`--environment host` 启动由主控管理的完整本机执行器。Codex 使用本机登录和原生 App Server，Claude 使用本机 CLI。文件读取与工作区程序使用本机路径。Windows 的 `act` 计划重算命令由 PowerShell 运行，Linux 由本机 Shell 运行。主控仍核验先前已执行的游戏动作、时间预算和录像交接。更换执行环境时可使用 `--resume <运行目录> --fresh-session --environment host` 继续同一次游戏任务，模型线程从新环境启动。
 
 准备阶段（读知识库）：
 
@@ -629,6 +632,31 @@ M5 验收（2026-10-23，桥接 0.7.0，当时的网页 HUD）：`python calibra
 选择整章 7A 时，任务默认在山顶片尾之后继续完成尾声。可在控制台取消「山顶完成后继续尾声」，或用 `--chapter 7 --no-summit-epilogue` 只设 7A 目标。显式选入计划的尾声仍按原顺序执行，普通续跑沿用已保存的计划。7A 的限时目标只核验 7A 的有效单次成绩，达标后沿用同一录像完成尾声。原生衔接需要 Bridge 1.16.1 或更新版本。
 
 时间目标需要 Bridge 1.14.0 或更新版本，且需要允许录像。默认续跑沿用目标；练习续跑仍不录像，已开录则尝试接续原录像。录像采集重建或 Bridge 重载后，Player 须从章首重新跑才能取得连续录像凭据。旧版本自动开启的录像须先收尾；旧 Codex 会话缺少开录工具时，使用 `--fresh-session` 建立新 Player 会话。可用 `--speedrun-target-seconds` 覆盖，或用 `--no-speedrun-target` 恢复整章通关即完成。追加另一张地图时按新地图重新指定秒数。
+
+已有本机 Codex 桌面会话也可以直接作为 Player。将会话工作目录设为 `workspaces/<agent>`，在该项目的 `.codex/config.toml` 配置本机 MCP：
+
+```toml
+[mcp_servers.celeste_host]
+url = "http://127.0.0.1:47820/mcp"
+startup_timeout_sec = 5
+tool_timeout_sec = 900
+```
+
+在仓库根目录启动主控，按实际游戏进程、存档、桌面会话和目标填写参数。已经在目标存档的选章页或关卡内时可加 `--skip-enter`：
+
+```powershell
+python -m orchestrator.run --agent <agent> --save <存档名> --save-slot <槽位> --chapter 1 --mode speedrun --cutscene-mode agent --speedrun-target-seconds 49.079 --max-minutes 120 --mcp-port 47820 --external-player <桌面会话ID>
+```
+
+工具在桌面端以 `mcp__celeste_host__` 开头。桌面使用本机文件和程序工具，`act(plan_file=...)` 可提交本机工作区内的计划。计划的 `retry.command` 按本机执行环境运行。桌面会话 ID 用于运行归属，MCP 通过本机回环地址提供。推理强度与用户消息在桌面会话内处理。控制台的暂停、继续和停止管理游戏操作与预算，桌面端已经开始的模型轮次仍可能继续计算。由主控管理的 `--environment host` 会话可直接中断自身的模型轮次。
+
+已有桌面会话经 MCP 使用 `retry.command` 时，用 `--host-retry-token-file` 指定本机令牌文件，并为该 MCP 连接配置同值的 `X-Celeste-Host-Retry` 请求头。令牌用 32–160 个 URL 安全字符，留在本机配置中。受管会话由主控建立对应的受信调用渠道。
+
+装有本机版模拟器时可以加 `--sim`。主控在动作边界把当前真实帧写入工作区的 `game/sim_state.json`，由桌面 Player 自行调用 `sim/dist` 下的本机可执行文件，模拟次数不限。
+
+主控复用相同的练习、开录、锁步和成绩核验流程。现实预算耗尽后主控停止接收游戏输入并保留续跑交接。使用 `--resume <运行目录>` 自动沿用桌面会话和原录像；若原预算已用完，须用 `--max-minutes` 指定大于已用时间的累计上限。普通 `--no-agent` 仍是调试工具服务。
+
+Windows 上加 `--external-player-wake` 可由控制台的「继续」唤起原 Codex 桌面会话。主控启动后先暂停待命。用户点击「继续」时接管该会话的活动轮次，空闲时由主控启动试玩轮次。新轮次须确认收到本次主控排队项，才开放游戏操作和恢复现实预算。轮次正常结束后，主控用与容器版相同的自动续轮提示开启下一轮。轮次交接期间暂停计时并关闭游戏工具。用户暂停、智能体报告阻塞、目标达成、预算用完或唤起失败时停止自动续轮。连续三轮没有调用工具时也会暂停并报告，本机程序执行计入工具活动。桌面端的 HUD 沿用主控公开消息流，接收已接管轮次的公开解说、最终回复和上下文压缩状态。此选项需要支持 `codex://threads/wake/` 的桌面版及可读取本机 JSONL 会话记录的 Codex CLI。
 
 速通模式（单章或顺序试玩）可选用 Bridge 1.16.0 的 `practice_savestate`（Codex 为 `celeste_practice_savestate`），需要在游戏内加载 Speedrun Tool 3.29.2 或兼容版本。项目 1.44.0 起不设时间目标的速通也提供：没有开录这一步，整趟都是练习，随时可以存读档。`status` 查询两个内存槽，`save` 保存当前可操作帧，`load` 显式恢复同存档、同章同面的已存状态。读档使本趟计时变灰，Player 需要默认 observe，再提交使用新请求编号的模拟或新动作。正式开录后禁用工具的写入和恢复；Bridge 保持原生有效用时的判定。槽位属于当前 Bridge，退出游戏或重载 Bridge 后重新存档。练习死亡仍由 Player 决定是否读档。
 

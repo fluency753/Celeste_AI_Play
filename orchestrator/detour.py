@@ -15,13 +15,14 @@ OFFICIAL_MAPS = sorted(({'sid': CHAPTER_SIDS[i], 'side': side} for i in CHAPTER_
 
 
 def enabled(cfg) -> bool:
-    """开关打开且不是已到访地图自由探索（那里有自己的地图许可，不使用计划）。"""
-    return bool(getattr(cfg, 'allow_detour', False)) and getattr(cfg, 'play_scope', 'chapter') != 'visited'
+    """绕行开关只适用于章节计划。"""
+    return bool(getattr(cfg, 'allow_detour', False)) and getattr(cfg, 'play_scope', 'chapter') not in {'visited', 'map_task'}
 
 
 def classifying(cfg) -> bool:
     """续跑预检也须保留分类；当前入场权限仍只由 enabled 决定。"""
-    return (enabled(cfg) or bool(getattr(cfg, 'resume_detour_classifying', False))) and getattr(cfg, 'play_scope', 'chapter') != 'visited'
+    return ((enabled(cfg) or bool(getattr(cfg, 'resume_detour_classifying', False)))
+            and getattr(cfg, 'play_scope', 'chapter') not in {'visited', 'map_task'})
 
 
 def map_label(sid, side) -> str:

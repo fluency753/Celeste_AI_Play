@@ -1,6 +1,24 @@
 """Read the loaded map identities from the bridge's existing connection."""
 
+from contextlib import nullcontext
+import sys
+
 FORMAT = 1
+
+
+def read_idle_catalog(port, *, timeout):
+    """Hold the same Windows lease as the controller through the whole connection."""
+    from .game_process import controller_lease, idle_bridge_listener
+    from tools.bridge_client import BridgeClient
+
+    with controller_lease() if sys.platform == 'win32' else nullcontext():
+        if sys.platform == 'win32':
+            idle_bridge_listener(port)
+        client = BridgeClient(port=port, timeout=timeout)
+        try:
+            return read_catalog(client)
+        finally:
+            client.close()
 
 
 def read_catalog(client):

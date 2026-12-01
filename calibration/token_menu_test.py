@@ -569,6 +569,7 @@ class MenuDebtTests(unittest.IsolatedAsyncioTestCase):
         await self.usage(1000)
         self.bridge.dialogue_on_resume = True
         await self.act(['1,P'])
+        self.cfg.environment = 'container'
         self.s.container = 'isolated-fixture'
         self.cfg.pause_limit = False
         self.s.workspace = self.root/'workspace'
@@ -577,7 +578,7 @@ class MenuDebtTests(unittest.IsolatedAsyncioTestCase):
         (self.s.workspace/'plan.json').write_text(json.dumps({'inputs': ['20,L'],
             'retry': {'command': 'python planner.py', 'max': 2, 'on': ['done']}}), encoding='utf-8')
         before = len(self.bridge.steps)
-        with patch('orchestrator.game_session.run_program') as program:
+        with patch('orchestrator.sandbox.run_program') as program:
             reply = await self.tool(plan_file='plan.json', thought='继续处理当前剧情')
         self.assertEqual(len(self.bridge.steps)-before, 1)
         self.assertEqual(self.bridge.steps[-1]['inputs'], ['1,L'])

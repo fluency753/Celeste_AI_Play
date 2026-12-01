@@ -14,7 +14,7 @@ from .config import CHAPTER_SIDS, REPO_ROOT
 from .efforts import valid_effort
 from .modes import EXPLORE, SPEEDRUN
 from .runtimes import RUNTIMES
-from .execution import workspace_capabilities
+from .execution import environment_form_value, execution_environment, workspace_capabilities
 from .session_store import load_json
 
 AGENT_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]{0,39}"
@@ -147,8 +147,14 @@ def normalize(options: dict) -> dict:
     if o['token_drift'] and o['stiffness']:
         raise ValueError('Token 推进与按时间思考僵直不能同时开启')
     from .action_policy import ActionPermissions
-    o['action_permissions'] = (ActionPermissions.legacy(o['allow_chapter_reset']) if o['action_permissions'] is None
-                               else ActionPermissions.read(o['action_permissions'])).snapshot()
+    defaults = ActionPermissions.legacy(o['allow_chapter_reset'])
+    selected = o['action_permissions']
+    if o['map_task'] is not None and o['mode'] == EXPLORE:
+        if 'allow_chapter_reset' not in options:
+            defaults = defaults.update({'restart_chapter': True, 'return_to_map': True})
+        if isinstance(selected, dict):
+            selected = {**defaults.snapshot(), **selected}
+    o['action_permissions'] = (defaults if selected is None else ActionPermissions.read(selected)).snapshot()
     if o['allow_detour']:
         o['action_permissions']['return_to_map'] = True   # 计划外地图要靠暂停菜单的"返回地图"离开计划章节
     if o['mode'] == SPEEDRUN:
@@ -219,12 +225,11 @@ def normalize(options: dict) -> dict:
     o["autocompact"] = compact
     if o["map"] not in MAPS:
         raise ValueError("目前只支持蔚蓝官方章节")
-    if o["runtime"] not in ("container", "host"):
-        raise ValueError("运行方式须为容器或本机")
-    if o['engine'] == 'codex':
+    environment = environment_form_value(o["runtime"])
+    if o['engine'] == 'codex' and environment is None:
         o['runtime'] = 'container'
     from types import SimpleNamespace
-    capabilities = workspace_capabilities(SimpleNamespace(engine=o['engine'], runtime=o['runtime']))
+    capabilities = workspace_capabilities(SimpleNamespace(engine=o['engine'], runtime=o['runtime'], environment=environment))
     if o['mode'] == SPEEDRUN and o['sim'] and not o['limit_planning']:
         if not capabilities.programs:
             raise ValueError("当前本机执行器没有沙箱，不能直接调用预置模拟器（可开规划硬限额改用主控预测）")
@@ -332,7 +337,9 @@ def build(options: dict, profile: str | None = None) -> list[str]:
     if o["autocompact"]:
         argv += ["--autocompact", o["autocompact"]]
     d = DEFAULTS
-    if o["runtime"] != d["runtime"]:
+    if environment := environment_form_value(o["runtime"]):
+        argv += ["--environment", environment]
+    elif o["runtime"] != d["runtime"]:
         argv += ["--runtime", o["runtime"]]
     for key, flag in (("study_minutes", "--study-minutes"), ("quota_wait_max_hours", "--quota-wait-max-hours"),
                       ("play_speed", "--play-speed"), ("auto_speed", "--auto-speed"),
@@ -425,6 +432,9 @@ def config_for(options: dict, profile: str | None = None):
     o = normalize(options)
     cfg = RunConfig(agent=o["agent"], save=o["save"]["name"], model=o["model"], effort=o["effort"], provider=o["provider"])
     cfg.engine, cfg.runtime, cfg.mode = o["engine"], o["runtime"], o["mode"]
+    cfg.environment = environment_form_value(cfg.runtime)
+    if cfg.environment:
+        cfg.runtime = execution_environment(cfg).capabilities.agent_location
     cfg.knowledge_profile = KNOWLEDGE_OF_MODE[o["mode"]]
     # 与 run.parse_args 相同的几项：提示词里会写到时间上限、存档槽位与提供方（calibration/prompt_parity_test.py 对照）
     cfg.max_minutes = float(o["max_minutes"])

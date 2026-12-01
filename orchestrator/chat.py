@@ -18,7 +18,7 @@ from .lifecycle import host_runner
 from .runtimes import runtime, config_from_state
 from .container import ensure_container
 from .metrics import Metrics
-from .execution import workspace_capabilities
+from .execution import execution_environment, workspace_capabilities
 from .session_store import load_json, write_json
 from . import run_log
 
@@ -158,7 +158,8 @@ async def chat(directory, name_request=None, allow_programs=False, sim=False, fr
     if capabilities.needs_container:
         from .kb_access import prepare_view
         prepare_view(cfg)
-    container = await asyncio.to_thread(ensure_container, cfg) if capabilities.needs_container else None
+    environment = execution_environment(cfg)
+    container = await asyncio.to_thread(environment.prepare, cfg, provision=lambda settings, _: ensure_container(settings))
     metrics = Metrics(directory / "metrics.json", cfg.agent, cfg.model, cfg.effort, cfg.budget_seconds)
     metrics.restore(previous, str(directory))
     try:

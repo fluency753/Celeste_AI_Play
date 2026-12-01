@@ -21,7 +21,7 @@ namespace CelesteAI.Bridge;
 /// 任务完成后回报并恢复对应场景的空闲策略。加载场景自动走完。
 /// </summary>
 internal static class Bridge {
-    public const string Version = "1.24.1";
+    public const string Version = "1.24.2";
     private sealed record ChapterCapture(object? Capture);
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Session, ChapterCapture> chapterCaptures = new();
     private static object captureEpoch = new();
@@ -922,7 +922,8 @@ internal static class Bridge {
                 MapTaskBoundary.Bind(a);
                 if (a.TryGetProperty("watermark", out var watermark))
                     MapTaskBoundary.Acknowledge(GetString(a, "epoch", ""), watermark.GetInt64());
-                IpcServer.Send(Reply.Ok(req.Id));
+                if (GetBool(a, "verify_context", false)) SendObservation(req.Id, a, defaultImage: false);
+                else IpcServer.Send(Reply.Ok(req.Id));
                 break;
 
             case "deactivate":
