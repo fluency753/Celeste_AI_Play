@@ -4,6 +4,7 @@ Only the external resident RPC boundary is replaced; the worker, persistence,
 file installation and SessionControls consumer remain production code.
 """
 import asyncio
+from contextlib import ExitStack
 import copy
 import json
 from pathlib import Path
@@ -1434,11 +1435,11 @@ class ReloadControlTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(owner.control.snapshot()['actions'][0]['status'], 'error')
 
 
-class ReloadCliTests(unittest.TestCase):
-    def invoke(self, failed=False, lost_prepare=False, refresh_fail=False):
+class ReloadCliTests(unittest.IsolatedAsyncioTestCase):
+    async def invoke(self, failed=False, lost_prepare=False, refresh_fail=False):
         from overlay.server import HudServer, make_handler
         from orchestrator.agent import ClaudeRunner
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as cleanup:
             root = Path(directory)
             target = root/'CelesteAIBridge.dll'
             target.write_bytes(b'installed')
@@ -1466,87 +1467,68 @@ class ReloadCliTests(unittest.TestCase):
             (root/'run_state.json').write_text(json.dumps({'agent': 'test', 'save': 'test', 'engine': 'claude', 'model': 'test'}), encoding='utf-8')
             metrics = Metrics(root/'metrics.json', 'test', 'test', 'high', 60)
             session.metrics = metrics
-            ready, stop = threading.Event(), threading.Event()
-            failures = []
-
-            def consume():
-                async def run():
-                    owner = ClaudeRunner(cfg, root, session, metrics, '')
-                    task = asyncio.create_task(owner._controls())
-                    try:
-                        owner.control.heartbeat(bridge_reload_control=True)
-                        ready.set()
-                        while not stop.is_set():
-                            await asyncio.sleep(.01)
-                        if task.done():
-                            task.result()
-                    finally:
-                        task.cancel()
-                        await asyncio.gather(task, return_exceptions=True)
-                        owner.close_events()
-                try:
-                    asyncio.run(run())
-                except Exception as exc:
-                    failures.append(exc)
-                    ready.set()
-
-            thread = threading.Thread(target=consume, daemon=True)
-            server = HudServer(('127.0.0.1', 0), make_handler(root))
-            http = threading.Thread(target=server.serve_forever, daemon=True)
-            http.start(); thread.start()
-            self.assertTrue(ready.wait(3))
+            owner = ClaudeRunner(cfg, root, session, metrics, '')
+            cleanup.callback(owner.close_events)
+            owner.control.heartbeat(bridge_reload_control=True)
+            server = cleanup.enter_context(HudServer(('127.0.0.1', 0), make_handler(root)))
+            server.daemon_threads = False  # server_close waits for handlers still using the temporary run.
+            http = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .05}, daemon=True)
+            http.start()
+            cleanup.callback(http.join)
+            cleanup.callback(server.shutdown)
+            task = asyncio.create_task(owner._controls())
             try:
-                result = subprocess.run([sys.executable, '-X', 'utf8', 'tools/reload_bridge.py',
-                                         '--hud-port', str(server.server_port), '--timeout', '5'],
-                                        cwd=Path(__file__).resolve().parents[1], capture_output=True,
-                                        encoding='utf-8', timeout=12)
+                result = await asyncio.to_thread(
+                    subprocess.run, [sys.executable, '-X', 'utf8', 'tools/reload_bridge.py',
+                                     '--hud-port', str(server.server_port), '--timeout', '5'],
+                    cwd=Path(__file__).resolve().parents[1], capture_output=True, encoding='utf-8', timeout=12)
                 state = json.loads((root/'bridge_reload.json').read_text(encoding='utf-8'))
                 if lost_prepare or refresh_fail:
                     from tools.reload_bridge import request
                     base = f'http://127.0.0.1:{server.server_port}'
-                    ident = request(base, {'run': str(root), 'kind': 'resume'})['id']
+                    ident = (await asyncio.to_thread(request, base, {'run': str(root), 'kind': 'resume'}))['id']
                     limit = time.monotonic() + 3
                     while time.monotonic() < limit:
-                        action = next(row for row in request(base)['control']['actions'] if row['id'] == ident)
+                        snapshot = await asyncio.to_thread(request, base)
+                        action = next(row for row in snapshot['control']['actions'] if row['id'] == ident)
                         if action['status'] == 'error':
                             break
-                        time.sleep(.02)
+                        await asyncio.sleep(.02)
                     self.assertEqual(action['status'], 'error')
                     self.assertIn('重载尚未接回', action['detail'])
                     self.assertEqual(session.stage, 'prepared' if lost_prepare else 'finished')
-                calls = list(session.calls)
             finally:
-                stop.set(); server.shutdown(); server.server_close()
-                thread.join(3); http.join(3)
-            if failures:
-                raise failures[0]
-            return result, state, calls
+                task.cancel()
+                outcome, = await asyncio.gather(task, return_exceptions=True)
+                if isinstance(outcome, Exception):
+                    raise outcome
+            return result, state, list(session.calls)
 
-    def test_real_cli_http_sqlite_control_and_worker_success(self):
-        result, state, calls = self.invoke()
+    async def test_real_cli_http_sqlite_control_and_worker_success(self):
+        result, state, calls = await self.invoke()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('原录像继续', result.stdout)
         self.assertEqual(state['phase'], 'finished')
         self.assertFalse(any(cmd in {'record', 'step', 'deactivate'} for cmd, _ in calls))
 
-    def test_real_cli_receives_failure_without_stopping_recording(self):
-        result, state, calls = self.invoke(True)
+    async def test_real_cli_receives_failure_without_stopping_recording(self):
+        result, state, calls = await self.invoke(True)
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn('bad build', result.stderr)
         self.assertIn('试玩仍暂停', result.stderr)
         self.assertEqual(state['lease'], 'lease-123')
         self.assertFalse(any(cmd in {'reload_finish', 'record', 'step', 'deactivate'} for cmd, _ in calls))
 
-    def test_real_cli_prepare_ack_loss_and_ui_resume_are_safe(self):
-        result, state, calls = self.invoke(lost_prepare=True)
+    async def test_real_cli_prepare_ack_loss_and_ui_resume_are_safe(self):
+        result, state, calls = await self.invoke(lost_prepare=True)
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn('结果尚未确认', result.stderr)
         self.assertIn('--retry', result.stderr)
         self.assertTrue(state['prepare_outcome_unknown'])
         self.assertFalse(any(cmd in {'reload_commit', 'reload_finish', 'step', 'deactivate'} for cmd, _ in calls))
 
-    def test_real_cli_refresh_failure_after_resident_finish_still_blocks_ui_resume(self):
-        result, state, calls = self.invoke(refresh_fail=True)
+    async def test_real_cli_refresh_failure_after_resident_finish_still_blocks_ui_resume(self):
+        result, state, calls = await self.invoke(refresh_fail=True)
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn('刷新失败', result.stderr)
         self.assertTrue(state['resident_finished'])
