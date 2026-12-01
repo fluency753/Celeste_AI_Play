@@ -196,9 +196,7 @@ def normalize(options: dict) -> dict:
         raise ValueError("请选择存档，或填写新存档名（1～20 个字符）")
     if type(save["create"]) is not bool or (save["slot"] is not None and (type(save["slot"]) is not int or save["slot"] < 0)):
         raise ValueError("存档槽位无效")
-    if save["create"] and o["sides"]:
-        raise ValueError("新建存档不能计划 B／C 面：B 面要先在该章 A 面拿到磁带，C 面要先拿到 8 个 B 面的心")
-    if save["create"] and (save["slot"] is not None or o["chapters"][0] != 0
+    if save["create"] and (save["slot"] is not None or not o["chapters"] or o["chapters"][0] != 0
                            or (o.get("segments") and o["segments"][0] != [0, 0])):
         raise ValueError("新建存档只能从序章开始，且不指定槽位")
     save["name"] = save["name"].strip()

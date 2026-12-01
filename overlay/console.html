@@ -761,7 +761,7 @@
     <label class="check" id="summitEpilogueRow" hidden><input type="checkbox" id="summitEpilogue" checked> 山顶完成后继续尾声</label>
     <div id="sideBox" hidden>
       <div class="subhead" style="margin:16px 0 2px">B 面与 C 面 <span class="aside">整章游玩，排在同一章的 A 面之后</span></div>
-      <p class="hint" style="margin-top:2px">只列有 B/C 面的章节。B 面要先在这一章的 A 面拿到磁带，C 面要先拿到 8 个 B 面的心；开跑前主控按存档核对，没解锁时报错。新建存档不能选。B/C 面不按检查点分段。</p>
+      <p class="hint" style="margin-top:2px">只列有 B/C 面的章节。可以规划尚未解锁的面，实际进入由游戏决定。B/C 面不按检查点分段。</p>
       <div id="sideList"></div>
     </div>
     <div id="segBox" hidden>
@@ -1461,7 +1461,6 @@ function onSaveChange() {
   $("newSaveField").hidden = !isNew;
   if (isNew && ui.chapters[0] !== 0) { ui.chapters = [0, ...ui.chapters.filter(c => c !== 0)]; buildRoute(); }
   if (isNew && (ui.segOff[0] || []).includes(0)) { ui.segOff[0] = ui.segOff[0].filter(k => k !== 0); buildRoute(); }
-  if (isNew && ui.sides.length) { ui.sides = []; buildRoute(); }     // 新建存档不能计划 B／C 面
   updateSummary();
   schedulePreview();
 }
@@ -1530,7 +1529,6 @@ function hasSide(id, side) { return ui.sides.some(x => x[0] === id && x[1] === s
 function buildSides() {
   const host = $("sideList"), items = (ui.options && ui.options.sides) || [];
   host.replaceChildren();
-  const isNew = $("save").value === "new";
   for (const side of ["B", "C"]) {
     const row = document.createElement("div"); row.className = "seg-row";
     const title = Object.assign(document.createElement("span"), { className: "seg-ch", textContent: `${side} 面` });
@@ -1539,7 +1537,6 @@ function buildSides() {
       const b = document.createElement("button");
       b.type = "button"; b.append(chapterDisplay(chapterLabel(item.id), side));
       b.setAttribute("aria-pressed", String(hasSide(item.id, side)));
-      b.disabled = isNew;
       b.addEventListener("click", () => {
         ui.sides = hasSide(item.id, side) ? ui.sides.filter(x => !(x[0] === item.id && x[1] === side))
           : [...ui.sides, [item.id, side]].sort((a, c) => a[0] - c[0] || a[1].localeCompare(c[1]));
@@ -1634,7 +1631,7 @@ function chapterText(long) {
       if (i) parts.push(long ? "、" : " → ");
       parts.push(chapterDisplay(chapterLabel(id), side));
     });
-    if (long) parts.push("；B/C 面整章游玩，开跑前按存档核对已解锁。");
+    if (long) parts.push("；B/C 面整章游玩。");
     return parts;
   }
   const names = selected.map(chapterLabel);

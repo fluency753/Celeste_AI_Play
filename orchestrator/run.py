@@ -832,7 +832,7 @@ def startup_step_options(client, cfg):
     return step_options(cfg, maps=maps, slot=cfg.save_slot, departure=True)
 
 
-def enter_save(cfg: RunConfig, recorder: Recorder | None = None) -> None:
+def enter_save(cfg: RunConfig, recorder: Recorder | None = None, *, player=True) -> None:
     """菜单宏进入存档。录制时开局也录进去：先（不录、快进）退回选档页，从那里开始录制，
     再按正常速度选存档、进地图、选章节、进关卡、用暂停菜单跳过开场剧情。"""
     from tools.enter_save import enter_save as macro, load_save_and_freeze, to_file_select  # noqa: WPS433（延迟导入，避免 --help 时连接游戏）
@@ -844,6 +844,14 @@ def enter_save(cfg: RunConfig, recorder: Recorder | None = None) -> None:
         # Every chapter-mode caller must hand over the playlist owner; a bare
         # Recorder would bypass rotation and fail after capture already started.
         raise RecordingError('分章录制对象未接入分章清单；未连接游戏或发送菜单输入')
+    let_player_navigate = (player and cfg.cutscene_mode == 'agent'
+                           and getattr(cfg, 'allow_detour', False) and first_side(cfg) != 'A')
+    if let_player_navigate and cfg.save_slot is None:
+        from .saves import inventory
+        slots = [save['slot'] for save in inventory() if save['name'] == cfg.save]
+        if len(slots) != 1:
+            raise ValueError('请选择具体存档槽位并刷新列表')
+        cfg.save_slot = slots[0]
     client = BridgeClient(port=cfg.bridge_port, timeout=120)
     # Startup navigation is explicitly requested by the user, before the agent
     # owns this connection. Allow leaving a previously loaded map to enter the
@@ -862,7 +870,7 @@ def enter_save(cfg: RunConfig, recorder: Recorder | None = None) -> None:
         raise RuntimeError('已到访地图自由探索需要支持地图集合门禁的新版桥接；未发送游戏输入')
     client.call('activate', **menu_options(cfg))
     def navigate(**options):
-        if getattr(cfg, 'play_scope', 'chapter') == 'visited':
+        if getattr(cfg, 'play_scope', 'chapter') == 'visited' or let_player_navigate:
             return load_save_and_freeze(client, cfg.save, save_slot=cfg.save_slot, **options)
         # 计划里有 B／C 面时明确给出第一截的面：菜单宏在面板里选面、从开头进入并核对面（只有 A 面时与原来相同）
         from .segments import plan_has_sides
@@ -1100,19 +1108,6 @@ def check_resume_position(cfg: RunConfig) -> bool:
         raise
     finally:
         client.close()
-
-
-def check_sides(cfg: RunConfig) -> None:
-    """开跑前（录像、连接游戏之前）核对计划里的 B／C 面在所选存档里已经解锁（只读存档文件）；没有 B／C 面时什么都不做。"""
-    from .segments import plan_has_sides
-    plan = getattr(cfg, 'plan', None)
-    if not plan_has_sides(plan):
-        return
-    from .saves import validate_sides
-    try:
-        validate_sides(plan, create=bool(getattr(cfg, 'create_save', False)), slot=cfg.save_slot, name=cfg.save)
-    except ValueError as exc:
-        raise SystemExit(str(exc)) from None
 
 
 def first_side(cfg: RunConfig) -> str:
@@ -1847,7 +1842,6 @@ def _main(cfg, args) -> int:
     if cfg.create_save:
         from .saves import validate_selection
         validate_selection(cfg.save, True, cfg.chapter)
-    check_sides(cfg)
     if args.prepared:
         # 在选档、录制或连接游戏前验证，错误的准备目录不能导致游戏动作。
         from .prepared import load_preparation
@@ -1992,7 +1986,7 @@ def _main(cfg, args) -> int:
                 recorder.bind_run(run_dir)
                 from .chapter_recording import wrap
                 recorder = wrap(cfg,recorder)
-            enter_save(cfg, recorder)
+            enter_save(cfg, recorder, player=not args.no_agent)
             handoff_needed = True
         summary = asyncio.run(run_async(cfg, args, run_dir, token, previous, recorder))
     except KeyboardInterrupt:

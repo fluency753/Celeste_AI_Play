@@ -1,4 +1,4 @@
-"""官方章节的 B／C 面：计划解析、存档解锁核对、菜单宏选面、完成判定与计划外判定、续跑追加、控制台选项的回归。
+"""官方章节的 B／C 面：计划解析、启动、菜单宏选面、完成判定与计划外判定、续跑追加、控制台选项的回归。
 
 游戏边界只用替身：会话沿用 detour_test 的 DetourGame（按桥接门禁、暂停菜单与通关规则），菜单宏用 PanelGame
 （按反编译的 OuiChapterPanel 建模选面与检查点列表）。主控的解析、核对、记账与菜单宏都走生产代码。
@@ -12,7 +12,6 @@ from unittest.mock import patch
 
 from orchestrator.config import CHAPTER_SIDS, chapter_name_by_id, chapter_number, parse_chapter_item, side_code
 from orchestrator.launch_options import build, command_line, normalize
-from orchestrator.saves import side_locked_reason, side_progress, validate_sides
 from orchestrator.segments import (Piece, load_table, parse_chapters, parse_segments, piece_label, pieces_of,
                                    plan_has_sides, validate_segments)
 from tools.enter_save import enter_save
@@ -24,16 +23,7 @@ CORE, RIDGE, CITY = CHAPTER_SIDS[9], CHAPTER_SIDS[4], CHAPTER_SIDS[1]
 SIDE_CHAPTERS = (1, 2, 3, 4, 5, 6, 7, 9)
 
 
-def save_xml(cassettes=(), b_hearts=(), cheat=None):
-    """存档 XML（只写主控读的字段）：哪些章拿到了磁带、哪些章的 B 面拿到了心。"""
-    rows = []
-    for ident, sid in CHAPTER_SIDS.items():
-        modes = ''.join(f'<AreaModeStats HeartGem="{str(i == 1 and ident in b_hearts).lower()}"><Checkpoints /></AreaModeStats>'
-                        for i in range(3))
-        rows.append(f'<AreaStats ID="{ident}" Cassette="{str(ident in cassettes).lower()}" SID="{sid}"><Modes>{modes}</Modes></AreaStats>')
-    cheat_xml = '' if cheat is None else f'<CheatMode>{str(cheat).lower()}</CheatMode>'
-    return (f'<?xml version="1.0" encoding="utf-8"?><SaveData><Name>s</Name>{cheat_xml}<UnlockedAreas>10</UnlockedAreas>'
-            f'<Areas>{"".join(rows)}</Areas></SaveData>')
+LOCKED_SAVE_XML = '<SaveData><Name>test</Name><Areas><AreaStats ID="4" Cassette="false"/></Areas></SaveData>'
 
 
 class ParseTests(unittest.TestCase):
@@ -89,52 +79,6 @@ class ParseTests(unittest.TestCase):
         for bad in ([[0, 0, 'B']], [[4, 1, 'B']], [[4, 0, 'D']]):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 validate_segments(bad, table)
-
-
-class UnlockTests(unittest.TestCase):
-    def progress(self, **kw):
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / '3.celeste'
-            path.write_text(save_xml(**kw), encoding='utf-8')
-            return side_progress(path)
-
-    def test_b_side_needs_the_cassette(self):
-        progress = self.progress(cassettes={4})
-        self.assertIsNone(side_locked_reason(progress, 4, 'B'))
-        self.assertIn('磁带', side_locked_reason(progress, 5, 'B'))
-        self.assertIsNone(side_locked_reason(progress, 5, 'A'))
-        self.assertIn('没有 B 面', side_locked_reason(progress, 10, 'B'))
-        self.assertIsNone(side_locked_reason(self.progress(cheat=True), 5, 'B'))    # 作弊模式：全部开放
-
-    def test_c_side_needs_all_eight_b_side_hearts(self):
-        all_hearts = self.progress(b_hearts=set(SIDE_CHAPTERS))
-        self.assertIsNone(side_locked_reason(all_hearts, 4, 'C'))
-        self.assertIsNone(side_locked_reason(all_hearts, 9, 'C'))
-        missing = self.progress(b_hearts=set(SIDE_CHAPTERS) - {9}, cassettes=set(SIDE_CHAPTERS))
-        reason = side_locked_reason(missing, 4, 'C')
-        self.assertIn('8 章的 B 面都拿到心', reason)
-        self.assertIn('8 核心的 B 面', reason)
-        self.assertIsNone(side_locked_reason(self.progress(cheat=True), 9, 'C'))
-        self.assertIn('没有 C 面', side_locked_reason(all_hearts, 0, 'C'))
-
-    def test_validate_sides_reads_only_when_needed(self):
-        with patch('orchestrator.saves.save_file', side_effect=AssertionError('只有 A 面时不读存档')):
-            validate_sides([Piece(1), Piece(2)], create=True)
-        with self.assertRaisesRegex(ValueError, '新建存档不能计划'):
-            validate_sides([Piece(4, 0, None, 'B')], create=True)
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / '3.celeste'
-            path.write_text(save_xml(cassettes={4}), encoding='utf-8')
-            with patch('orchestrator.saves.save_file', return_value=path):
-                validate_sides([Piece(4, 0, None, 'B')], create=False, slot=3)
-                with self.assertRaisesRegex(ValueError, 'C 面在这个存档里还没有解锁'):
-                    validate_sides([Piece(4, 0, None, 'B'), Piece(4, 0, None, 'C')], create=False, slot=3)
-            with patch('orchestrator.saves.save_file', return_value=Path(folder) / 'missing.celeste'), \
-                    self.assertRaisesRegex(ValueError, '读不到存档'):
-                validate_sides([Piece(4, 0, None, 'B')], create=False, slot=3)
-            with patch('orchestrator.saves.inventory', return_value=[{'slot': 1, 'name': 's'}, {'slot': 2, 'name': 's'}]), \
-                    self.assertRaisesRegex(ValueError, '槽位'):
-                validate_sides([Piece(4, 0, None, 'B')], create=False, name='s')
 
 
 class PanelGame:
@@ -508,21 +452,19 @@ class RunArgsTests(unittest.TestCase):
             cfg, _ = self.parse(root, '--resume', str(run))
             self.assertEqual((cfg.plan, cfg._side_plan), ([Piece(4)], True))
 
-    def test_main_checks_unlock_before_any_game_input(self):
+    def test_locked_side_plan_reaches_normal_startup(self):
         from orchestrator import run
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            cfg, _ = self.parse(root, '--chapters', '4B', '--save-slot', '3')
-            path = root / '3.celeste'
-            path.write_text(save_xml(cassettes=set()), encoding='utf-8')
-            with patch('orchestrator.saves.save_file', return_value=path), self.assertRaisesRegex(SystemExit, '磁带'):
-                run.check_sides(cfg)
-            path.write_text(save_xml(cassettes={4}), encoding='utf-8')
-            with patch('orchestrator.saves.save_file', return_value=path):
-                run.check_sides(cfg)
-            cfg.create_save = True
-            with self.assertRaisesRegex(SystemExit, '新建存档不能计划'):
-                run.check_sides(cfg)
+            saves = root / 'Saves'
+            saves.mkdir()
+            (saves / '3.celeste').write_text(LOCKED_SAVE_XML, encoding='utf-8')
+            cfg, args = self.parse(root, '--chapters', '4B,8C', '--save-slot', '3')
+            # Terminate at the normal startup boundary before connecting to real game or provider.
+            with patch('orchestrator.saves.celeste_dir', return_value=root), \
+                    patch('orchestrator.parked_run.check_reserved_slot', side_effect=RuntimeError('startup reached')), \
+                    self.assertRaisesRegex(RuntimeError, 'startup reached'):
+                run._main(cfg, args)
 
 
 class ConsoleTests(unittest.TestCase):
@@ -538,7 +480,7 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn('--chapter 0', command_line(build(self.options())))
         for bad, phrase in (({'sides': [[0, 'B']]}, '没有'), ({'sides': [[4, 'A']]}, '须写成'),
                             ({'sides': [[4, 'B']], 'segments': [[4, 0]]}, '整章'),
-                            ({'sides': [[4, 'B']], 'save': {'name': 'x', 'create': True}}, '新建存档不能计划'),
+                            ({'chapters': [], 'sides': [[4, 'B']], 'save': {'name': 'x', 'create': True}}, '序章'),
                             ({'chapters': [], 'sides': []}, '请选择')):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, phrase):
                 normalize(self.options(**bad))
@@ -627,12 +569,22 @@ class ConsoleTests(unittest.TestCase):
                     self.assertEqual(dump_checkpoints.main(), 1)
                     self.assertEqual(path.read_bytes(), exported)
 
-    def test_console_start_checks_unlock(self):
+    def test_console_start_accepts_locked_side_without_checking_save_progress(self):
         from overlay import console_api
-        with patch('orchestrator.saves.validate_sides', side_effect=ValueError('B 面在这个存档里还没有解锁')), \
-                patch.object(console_api, '_launch', side_effect=AssertionError('没解锁时不启动')), \
-                self.assertRaisesRegex(ValueError, '还没有解锁'):
-            console_api.start(self.options(chapters=[], sides=[[4, 'B']]))
+        with tempfile.TemporaryDirectory() as folder, patch('orchestrator.saves.celeste_dir', return_value=Path(folder)), \
+                patch.object(console_api, '_launch', return_value={'host': 'test'}) as launch:
+            saves = Path(folder) / 'Saves'
+            saves.mkdir()
+            (saves / '7.celeste').write_text(LOCKED_SAVE_XML, encoding='utf-8')
+            result = console_api.start(self.options(chapters=[], sides=[[4, 'B']]), profile='local')
+        self.assertIn('--chapters 4B', result['command'])
+        launch.assert_called_once()
+
+    def test_new_save_can_queue_sides_after_prologue(self):
+        options = self.options(chapters=[0], sides=[[4, 'B'], [4, 'C']], save={'name': 'x', 'create': True})
+        argv = build(options)
+        self.assertIn('--create-save', argv)
+        self.assertEqual(argv[argv.index('--chapters') + 1], '0,4B,4C')
 
     def test_running_plan_control_accepts_side_segments(self):
         from orchestrator.control import RunControl

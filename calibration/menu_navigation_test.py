@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import unittest
+from unittest.mock import patch
 
 from tools.cutscene import leave_level_by_pause_menu, skip_by_pause_menu
 from tools.enter_save import enter_save, load_save_and_freeze, open_chapter_select, to_file_select
@@ -39,6 +40,9 @@ class GameIpc:
         self.calls = []
         self.capability = capability
 
+    def close(self):
+        pass
+
     def call(self, command, **kwargs):
         self.calls.append((command, kwargs))
         if command == 'hello':
@@ -69,6 +73,25 @@ def blocked(obs):
 
 
 class MenuNavigationTests(unittest.TestCase):
+    def test_sided_explore_start_leaves_entry_to_the_player(self):
+        from orchestrator.config import RunConfig
+        from orchestrator.run import enter_save as start_run
+        from orchestrator.segments import Piece
+
+        selected = {'scene': 'Overworld', 'save': {'name': 'test', 'slot': 10},
+                    'menu': {'current': 'OuiChapterSelect', 'area': 3}}
+        for side in ('B', 'C'):
+            with self.subTest(side=side):
+                ipc = GameIpc(file_select(), [reply(selected)])
+                cfg = RunConfig(agent='test', save='test', model='test', chapter=3, save_slot=10,
+                                cutscene_mode='agent', allow_detour=True)
+                cfg.plan = [Piece(3, side=side)]
+                with patch('tools.bridge_client.BridgeClient', return_value=ipc):
+                    start_run(cfg)
+                self.assertEqual(len(ipc.steps), 1)
+                self.assertCountEqual(ipc.steps[0]['stop_on'], ['chapter_loaded', 'menu_prompt'])
+                self.assertEqual(cfg.plan, [Piece(3, side=side)])
+
     def test_load_macro_stops_on_native_loader_prompt_without_resending_input(self):
         prompt = {'scene': 'OverworldLoader', 'save': None, 'level': None,
                   'ui': {'type': 'Postcard', 'inputReady': False}}
