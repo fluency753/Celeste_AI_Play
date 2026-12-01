@@ -33,11 +33,9 @@ class TurnLog:
             if (self.identity is not None and self.identity != identity) or self.offset > size:
                 raise RuntimeError('桌面会话记录已替换，无法确认当前轮次')
             self.identity = identity
-            if self.offset == 0 and size > 1024 * 1024:
-                stream.seek(size - 1024 * 1024)
-                stream.readline()
-            else:
-                stream.seek(self.offset)
+            # Read from the last confirmed offset. On attaching in the middle of
+            # a long turn, its start can precede megabytes of tool results.
+            stream.seek(self.offset)
             # Read complete records, retaining only a possible unfinished line.
             while chunk := stream.read(256 * 1024):
                 self.offset = stream.tell()
@@ -56,8 +54,6 @@ class TurnLog:
                         self.active = event['turn_id']
                     elif event['type'] in {'task_complete', 'turn_aborted'} and (self.active == event.get('turn_id') or self.active is None):
                         self.active = False
-        if self.active is None and size > 1024 * 1024:
-            raise RuntimeError('会话日志近期没有可核对的轮次边界，未发出继续指令')
         return self.active
 
 

@@ -34,6 +34,12 @@ class DesktopWakeTests(unittest.IsolatedAsyncioTestCase):
             stream.write(event('turn_aborted'))
         self.assertFalse(tail.read())
 
+    def test_attach_finds_active_turn_before_a_large_tool_result(self):
+        output = json.dumps({'type': 'response_item', 'payload': {'output': 'x' * (2 * 1024 * 1024)}}).encode()
+        with self.log.open('ab') as stream:
+            stream.write(event('task_started') + output + b'\n')
+        self.assertEqual(TurnLog(self.log).read(), 'round')
+
     async def test_wake_uses_bound_thread_and_removes_only_its_own_item(self):
         for fail in (False, True):
             with self.subTest(fail=fail):
