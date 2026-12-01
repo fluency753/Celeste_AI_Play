@@ -136,17 +136,20 @@ class ToolHistoryTests(unittest.TestCase):
         with patch('orchestrator.control.time.time', return_value=start+18):
             controls.heartbeat(paused=False)
         warm = ToolHistory(self.run, self.home)
-        self.assertNotIn('desktop:item:reattached', [row['id'] for row in warm.snapshot()['items']])
+        with patch('overlay.tool_history.time.time', return_value=start+24):
+            self.assertNotIn('desktop:item:reattached', [row['id'] for row in warm.snapshot()['items']])
         with patch('orchestrator.control.time.time', return_value=start+23):
             controls.heartbeat(paused=False)
-        self.assertEqual(warm.snapshot()['items'], result['items'])
+        with patch('overlay.tool_history.time.time', return_value=start+24):
+            self.assertEqual(warm.snapshot()['items'], result['items'])
 
         replacement = self.native.with_suffix('.old')
         self.native.rename(replacement)
         self.native.write_bytes(replacement.read_bytes())
         row(23, 'task_started', turn_id='next')
         row(23, 'item_completed', turn_id='next', item={'type': 'FileChange', 'id': 'replacement'})
-        checked = reader.snapshot()
+        with patch('overlay.tool_history.time.time', return_value=start+24):
+            checked = reader.snapshot()
         self.assertEqual(checked['items'], result['items'])
         self.assertIn('已替换', checked['warning'])
 
