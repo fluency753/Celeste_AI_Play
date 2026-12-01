@@ -42,6 +42,26 @@ class DesktopWakeTests(unittest.IsolatedAsyncioTestCase):
             stream.write(event('task_started') + output + b'\n')
         self.assertEqual(TurnLog(self.log).read(), 'round')
 
+    def test_records_of_another_shape_are_skipped(self):
+        with self.log.open('ab') as stream:
+            stream.write(event('task_started'))
+            stream.write(b'[1, 2]\n"text"\n{"type":"event_msg"}\n{"type":"event_msg","payload":"text"}\n')
+            stream.write(b'{"type":"response_item","payload":["function_call"]}\n')
+            stream.write(b'{"type":"response_item","payload":{"type":"function_call","call_id":"c",'
+                         b'"internal_chat_message_metadata_passthrough":"text"}}\n')
+            stream.write(event('item_completed', item='CommandExecution'))
+            stream.write(event('item_completed', item={'type': 'AgentMessage', 'id': 'note', 'phase': 'commentary',
+                                                      'content': 'plain text'}))
+            stream.write(event('item_completed', item={'type': 'AgentMessage', 'id': 'shown', 'phase': 'commentary',
+                                                      'content': ['part', {'type': 'Text', 'text': '公开'}]}))
+            stream.write(event('task_complete'))
+        tail = TurnLog(self.log)
+        self.assertFalse(tail.read())
+        active, terminal, messages, used_tools = tail.status('round')
+        self.assertEqual((active, terminal), (False, 'task_complete'))
+        self.assertEqual([row[:3] for row in messages], [('message', 'shown', '公开')])
+        self.assertTrue(used_tools)        # the well-formed function call still counts
+
     def test_unrecoverable_error_ends_turn_even_without_completion(self):
         with self.log.open('ab') as stream:
             stream.write(event('task_started') + event('error', will_retry=True))

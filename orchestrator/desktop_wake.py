@@ -85,10 +85,14 @@ class TurnLog:
                         row = json.loads(raw)
                     except (ValueError, UnicodeError):
                         continue
+                    # A record of another shape is skipped; it must not stop the controller from following turns.
+                    if not isinstance(row, dict) or not isinstance(payload := row.get('payload'), dict):
+                        continue
                     if row.get('type') == 'response_item' and self.active:
-                        call = row['payload']
+                        call = payload
                         kind = call.get('type')
-                        metadata = call.get('internal_chat_message_metadata_passthrough') or {}
+                        metadata = call.get('internal_chat_message_metadata_passthrough')
+                        metadata = metadata if isinstance(metadata, dict) else {}
                         turn = metadata.get('turn_id') or call.get('turn_id') or self.active
                         if (turn == self.active
                                 and (kind == 'tool_search_call'
@@ -97,7 +101,7 @@ class TurnLog:
                         continue
                     if row.get('type') != 'event_msg':
                         continue
-                    event = row['payload']
+                    event = payload
                     kind, turn = event.get('type'), event.get('turn_id')
                     if kind == 'task_started':
                         self.active = turn
@@ -108,7 +112,7 @@ class TurnLog:
                     elif kind == 'error' and self.active and turn in (None, self.active) and not event.get('will_retry'):
                         self._remember(self.terminals, self.active, 'error')
                         self.active = False
-                    elif kind in {'item_started', 'item_completed'} and turn and (item := event.get('item')):
+                    elif kind in {'item_started', 'item_completed'} and turn and isinstance(item := event.get('item'), dict):
                         self._read_item(turn, kind == 'item_completed', item, event)
         return self.active
 
@@ -125,8 +129,9 @@ class TurnLog:
         elif completed and kind == 'UserMessage' and item.get('client_id'):
             self._remember(self.inputs, item['client_id'], turn)
         elif completed and kind == 'AgentMessage' and ident and item.get('phase') in {'commentary', 'final_answer'}:
-            text = ''.join(part['text'] for part in item.get('content', [])
-                           if part.get('type') == 'Text' and isinstance(part.get('text'), str))
+            content = item.get('content')
+            text = ''.join(part['text'] for part in (content if isinstance(content, list) else ())
+                           if isinstance(part, dict) and part.get('type') == 'Text' and isinstance(part.get('text'), str))
             if text.strip():
                 self.public_items.append((turn, 'message', ident, text, wall))
 
