@@ -2,8 +2,8 @@
 import re
 
 
-OPTIONAL_SECTIONS = {'finish_goal', 'goto_room', 'start_speedrun_recording', 'practice_savestate'}
-SECTION_NAMES = ('observe', 'act', 'narrate', 'set_effort', 'stop_run', 'finish_goal', 'exit_level',
+OPTIONAL_SECTIONS = {'finish_goal', 'request_map_entry', 'goto_room', 'start_speedrun_recording', 'practice_savestate'}
+SECTION_NAMES = ('observe', 'act', 'narrate', 'set_effort', 'stop_run', 'finish_goal', 'request_map_entry', 'exit_level',
                  'cutscene', 'simulate', 'travel', 'goto_room', 'practice_savestate', 'start_speedrun_recording', 'files', 'programs')
 PART_NAMES = {f'tool_{name}_zh.md': name for name in SECTION_NAMES}
 _MARKER = re.compile(r'^<!-- (/?)tool:([a-z_]+) -->[ \t]*(?:\r?\n|$)', re.MULTILINE)

@@ -78,3 +78,39 @@ using (var snapshot = Snapshot(5, new[] { gridded })) {
           "Sparse grid was replaced by solid AABB");
 }
 Console.WriteLine("PASS: entity grid retains occupied-cell geometry rather than its bounding rectangle");
+
+var modSpinner = Make<VivHelper.Entities.CustomSpinner>(new Vector2(8, 8), new Circle(6));
+var animatedSpinner = Make<VivHelper.Entities.AnimatedSpinner>(new Vector2(24, 8), new Circle(6));
+var deadlyWater = Make<Celeste.Mod.JackalHelper.Entities.DeadlyWater>(new Vector2(0, 40), new Hitbox(32, 16));
+var coloredWater = Make<Celeste.Mod.PandorasBox.ColoredWater>(new Vector2(40, 40), new Hitbox(32, 16));
+var modRefill = Make<FrostHelper.PlusOneRefill>(new Vector2(80, 8), new Hitbox(16, 16));
+var unknownMod = Make<Unlisted.Helper.Gadget>(new Vector2(100, 8), new Hitbox(8, 8));
+Check(EntityCatalog.Category(modSpinner) == "hazard" && EntityCatalog.MapChar(modSpinner, "hazard") == '*', "Listed mod spinner not classified as hazard");
+Check(EntityCatalog.Category(animatedSpinner) == "hazard", "Subclass of a listed mod hazard lost its category");
+Check(EntityCatalog.Category(deadlyWater) == "hazard", "Mod list did not override the vanilla Water category for deadly water");
+Check(EntityCatalog.Category(coloredWater) == "interactive", "Unlisted Water subclass lost its vanilla category");
+Check(EntityCatalog.Category(modRefill) == "refill", "Listed mod refill not classified");
+Check(EntityCatalog.Category(unknownMod) == "other", "Unlisted mod entity guessed a category");
+using (var snapshot = Snapshot(6, new Entity[] { modSpinner, deadlyWater, modRefill, unknownMod })) {
+    string Kind(string type) => Objects(snapshot).Single(o => o.GetProperty("type").GetString() == type).GetProperty("kind").GetString()!;
+    Check(Kind("CustomSpinner") == "hazard" && Kind("DeadlyWater") == "hazard" && Kind("PlusOneRefill") == "sensor"
+          && Kind("Gadget") == "unknown", "Collision kinds did not follow mod entity categories");
+}
+Console.WriteLine("PASS: listed helper-mod entities (and their subclasses) are classified by type name; unlisted ones stay other");
+
+namespace VivHelper.Entities {
+    public class CustomSpinner : Entity { }
+    public class AnimatedSpinner : CustomSpinner { }
+}
+namespace Celeste.Mod.JackalHelper.Entities {
+    public class DeadlyWater : Water { public DeadlyWater() : base(Vector2.Zero, false, false, 8, 8) { } }
+}
+namespace Celeste.Mod.PandorasBox {
+    public class ColoredWater : Water { public ColoredWater() : base(Vector2.Zero, false, false, 8, 8) { } }
+}
+namespace FrostHelper {
+    public class PlusOneRefill : Entity { }
+}
+namespace Unlisted.Helper {
+    public class Gadget : Entity { }
+}

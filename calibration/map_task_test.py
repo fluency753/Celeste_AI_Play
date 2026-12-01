@@ -182,6 +182,30 @@ class MapTaskTest(unittest.TestCase):
         self.observe(task, fact(2, 'enter', EPILOGUE), live=EPILOGUE)
         self.assertTrue(task.state['completed'])
 
+    def test_map_task_prompt_builds_and_explains_level_set_switching(self):
+        import itertools
+        from orchestrator.config import RunConfig
+        from orchestrator.prompting import play_prompt
+
+        def prompt(**extra):
+            cfg = RunConfig(agent='fixture', save='fixture', model='opus')
+            cfg.cutscene_mode = 'agent'
+            for key, value in extra.items():
+                setattr(cfg, key, value)
+            return play_prompt(cfg)
+
+        task = validate_task({'goals': [goal('clear', MAP_B)]})
+        hint = 'U/D 切换到上一个或下一个地图集'
+        for mode, engine in itertools.product(('explore', 'speedrun'), ('claude', 'codex')):
+            with self.subTest(mode=mode, engine=engine):
+                text = prompt(mode=mode, engine=engine, map_task=task, play_scope='map_task')
+                self.assertIn(hint, text)
+                self.assertIn('申请范围外地图', text)
+                self.assertNotIn('提交达成报告', text)
+                plain = prompt(mode=mode, engine=engine)
+                self.assertNotIn(hint, plain)
+                self.assertNotIn('申请范围外地图', plain)
+
     def test_console_launch_to_run_config_without_legacy_target(self):
         spec = {'goals': [goal('clear', MAP_B)]}
         argv = build({'agent': 'fixture', 'mode': 'explore', 'sim': False, 'map_task': spec,
