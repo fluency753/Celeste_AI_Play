@@ -49,6 +49,8 @@ def exit_game_by_menu(client, process, *, max_actions=120, exit_timeout=20):
         current = menu.get('current')
         if menu.get('next') or obs.get('saving'):
             inputs = ['6']
+        elif current == 'OuiChapterPanel' and menu.get('panelReady') is False:
+            inputs = ['20']
         elif current in {'OuiChapterPanel', 'OuiChapterSelect', 'OuiFileSelect'}:
             inputs = ['1,B', '12']
         elif current == 'OuiTitleScreen':

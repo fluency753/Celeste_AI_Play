@@ -1,6 +1,8 @@
 """Actual runtime event consumers; no bridge, model or user configuration."""
 import base64
+from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import shlex
 import tempfile
@@ -48,6 +50,135 @@ class ToolHistoryTests(unittest.TestCase):
     def app_event(self, method, item=None, **extra):
         self.append(self.run/'codex_events.jsonl', {'method': method, 'wall': 19,
             'params': {'threadId': self.sid, **({'item': item} if item else {}), **extra}})
+
+    def test_desktop_history_backfills_only_bound_turns_and_deduplicates_wrappers(self):
+        self.run = self.root/'runs'/'agent'/'20261202-034839'
+        self.run.mkdir()
+        start = datetime.strptime(self.run.name, '%Y%m%d-%H%M%S').timestamp()
+        self.native.write_text('', encoding='utf-8')
+        self.append(self.native, {'type': 'session_meta', 'payload': {'id': self.sid, 'cwd': str(self.root/'workspaces'/'agent')}})
+        self.append(self.run/'run_state.json', {'engine': 'codex', 'agent': 'agent', 'external_player': self.sid})
+
+        def row(offset, kind, *, stream='event_msg', **fields):
+            when = datetime.fromtimestamp(start+offset, timezone.utc).isoformat()
+            self.append(self.native, {'type': stream, 'timestamp': when, 'payload': {'type': kind, **fields}})
+
+        row(-10, 'task_started', turn_id='attached')
+        row(1, 'item_completed', turn_id='attached', item={'type': 'CommandExecution', 'id': 'already-running',
+            'duration': {'secs': 5, 'nanos': 0}})
+        row(3, 'custom_tool_call', stream='response_item', call_id='wrapper', name='exec', input='PRIVATE_INPUT')
+        item = {'type': 'CommandExecution', 'id': 'cmd', 'command': 'PRIVATE_COMMAND',
+                'aggregated_output': 'PRIVATE_RESULT', 'exit_code': 0}
+        row(4, 'item_started', turn_id='attached', item=item)
+        row(5, 'item_completed', turn_id='attached', item=item)
+        row(6, 'custom_tool_call_output', stream='response_item', call_id='wrapper', output='PRIVATE_OUTPUT')
+        row(7, 'item_completed', turn_id='attached', item={'type': 'AgentMessage', 'id': 'public'})
+        row(8, 'task_complete', turn_id='attached')
+        row(9, 'task_started', turn_id='unrelated')
+        row(10, 'item_completed', turn_id='unrelated', item={'type': 'FileChange', 'id': 'foreign'})
+        row(11, 'task_complete', turn_id='unrelated')
+        row(12, 'task_started', turn_id='next')
+        row(13, 'function_call', stream='response_item', call_id='only-raw', name='read')
+        row(14, 'function_call_output', stream='response_item', call_id='only-raw', output='PRIVATE_BODY')
+        row(14, 'item_started', turn_id='next', item={'type': 'CommandExecution', 'id': 'interrupted'})
+        row(16, 'item_completed', turn_id='next', item={'type': 'CommandExecution', 'id': 'interrupted', 'exit_code': 0})
+        row(16, 'item_completed', turn_id='next', item={'type': 'FileChange', 'id': 'while-paused'})
+        row(19, 'item_completed', turn_id='next', item={'type': 'McpToolCall', 'id': 'reattached', 'status': 'completed',
+            'tool': 'celeste_stop_run', 'arguments': {'command': 'PRIVATE_COMMAND', 'reason': 'PRIVATE_REASON'}})
+        row(20, 'error', turn_id='next', will_retry=False)
+        row(21, 'function_call', stream='response_item', call_id='after-error', name='private')
+        row(22, 'function_call_output', stream='response_item', call_id='after-error', output='PRIVATE_BODY')
+        row(25, 'item_completed', turn_id='next', item={'type': 'McpToolCall', 'id': 'after-run'})
+        (self.run/'summary.json').write_text('{}', encoding='utf-8')
+        os.utime(self.run/'summary.json', (start+24, start+24))
+
+        reader = ToolHistory(self.run, self.home)
+        self.assertEqual(reader.snapshot()['items'], [])
+        self.append(self.run/'public_events.jsonl', {'id': 'public:public', 'text': 'PRIVATE_MESSAGE'})
+        self.append(self.run/'desktop_turns.jsonl', {'thread': 'wrong-thread', 'turn': 'unrelated', 'wall': start+9})
+        for phase, offset in [('start', 12), ('stop', 15), ('start', 18)]:
+            self.append(self.run/'desktop_turns.jsonl', {'thread': self.sid, 'turn': 'next', 'phase': phase, 'wall': start+offset})
+        result = reader.snapshot()
+        self.assertEqual([r['id'] for r in result['items']],
+                         ['desktop:item:cmd', 'desktop:call:only-raw', 'desktop:item:interrupted', 'desktop:item:reattached'])
+        self.assertEqual(result['items'][0]['status'], 'returned')
+        self.assertEqual(result['items'][0]['duration_s'], 1)
+        self.assertEqual(result['items'][2]['status'], 'interrupted')
+        self.assertIsNone(result['items'][2]['result'])
+        self.assertNotIn('PRIVATE', json.dumps(result))
+        self.assertEqual(reader.snapshot(), result)
+
+        row(21, 'task_started', turn_id='unrelated-later')
+        for index in range(500):
+            row(22, 'item_completed', turn_id='unrelated-later', item={'type': 'FileChange', 'id': f'later-{index}'})
+        self.assertEqual(reader.snapshot()['items'], result['items'])
+        self.assertEqual(ToolHistory(self.run, self.home).snapshot()['items'], result['items'])
+        control = self.run/'control.sqlite3'
+        control.write_text('temporarily unreadable', encoding='utf-8')
+        self.assertEqual(reader.snapshot()['items'], result['items'])
+        unverified = ToolHistory(self.run, self.home).snapshot()['items']
+        self.assertNotIn('desktop:item:cmd', [row['id'] for row in unverified])
+        control.unlink()
+
+        # A queued pause timestamp is earlier than an explicit completed handoff.
+        from orchestrator.control import RunControl
+        controls = RunControl(self.run)
+        with patch('orchestrator.control.time.time', return_value=start):
+            first_resume = controls.enqueue('resume')
+        controls.mark(first_resume, 'submitted', 'fixture')
+        with patch('orchestrator.control.time.time', return_value=start+13.5):
+            pause = controls.enqueue('pause')
+        controls.mark(pause, 'submitted', 'fixture')
+        with patch('orchestrator.control.time.time', return_value=start+18):
+            resume = controls.enqueue('resume')
+        controls.mark(resume, 'submitted', 'fixture')
+        self.assertEqual(reader.snapshot()['items'], result['items'])
+        with patch('orchestrator.control.time.time', return_value=start+18):
+            controls.heartbeat(paused=False)
+        warm = ToolHistory(self.run, self.home)
+        with patch('overlay.tool_history.time.time', return_value=start+24):
+            self.assertNotIn('desktop:item:reattached', [row['id'] for row in warm.snapshot()['items']])
+        with patch('orchestrator.control.time.time', return_value=start+23):
+            controls.heartbeat(paused=False)
+        with patch('overlay.tool_history.time.time', return_value=start+24):
+            self.assertEqual(warm.snapshot()['items'], result['items'])
+
+        replacement = self.native.with_suffix('.old')
+        self.native.rename(replacement)
+        self.native.write_bytes(replacement.read_bytes())
+        row(23, 'task_started', turn_id='next')
+        row(23, 'item_completed', turn_id='next', item={'type': 'FileChange', 'id': 'replacement'})
+        with patch('overlay.tool_history.time.time', return_value=start+24):
+            checked = reader.snapshot()
+        self.assertEqual(checked['items'], result['items'])
+        self.assertIn('已替换', checked['warning'])
+
+    def test_legacy_pause_noise_does_not_evict_tools_before_the_public_anchor(self):
+        from orchestrator.control import RunControl
+
+        run = self.root/'runs'/'agent'/'20261202-034839'
+        run.mkdir()
+        start = datetime.strptime(run.name, '%Y%m%d-%H%M%S').timestamp()
+        self.native.write_text('', encoding='utf-8')
+        self.append(self.native, {'type': 'session_meta', 'payload': {'id': self.sid, 'cwd': str(self.root/'workspaces'/'agent')}})
+        self.append(run/'run_state.json', {'engine': 'codex', 'agent': 'agent', 'external_player': self.sid})
+        self.append(run/'public_events.jsonl', {'id': 'public:legacy-anchor'})
+        control = RunControl(run)
+        for kind, offset in [('resume', 1), ('pause', 5)]:
+            with patch('orchestrator.control.time.time', return_value=start+offset):
+                control.mark(control.enqueue(kind), 'submitted', 'fixture')
+
+        def native(offset, kind, **detail):
+            stamp = datetime.fromtimestamp(start+offset, timezone.utc).isoformat()
+            self.append(self.native, {'type': 'event_msg', 'timestamp': stamp,
+                'payload': {'type': kind, 'turn_id': 'resumed', **detail}})
+
+        native(0, 'task_started')
+        native(3, 'item_completed', item={'type': 'FileChange', 'id': 'played'})
+        for index in range(500):
+            native(6, 'item_completed', item={'type': 'FileChange', 'id': f'paused-{index}'})
+        native(7, 'item_completed', item={'type': 'AgentMessage', 'id': 'legacy-anchor'})
+        self.assertEqual([row['id'] for row in ToolHistory(run, self.home).snapshot()['items']], ['desktop:item:played'])
 
     def test_run_owned_app_events_show_native_tools_and_safe_dynamic_projection(self):
         self.begin('dynamic', wall=10)

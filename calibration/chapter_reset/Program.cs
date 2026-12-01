@@ -342,6 +342,29 @@ OuiChapterPanel Panel(int checkpoint = 0) {
     }
     return panel;
 }
+{
+    var panel = Panel();
+    panel.modes = new();
+    foreach (string id in new[] { "A", "B" }) {
+        var option = (OuiChapterPanel.Option)RuntimeHelpers.GetUninitializedObject(typeof(OuiChapterPanel.Option));
+        option.ID = id;
+        panel.modes.Add(option);
+    }
+    foreach (var (focused, instantClose, ready) in new[] { (true, false, true), (false, false, false), (true, true, false) }) {
+        panel.Focused = focused; panel.instantClose = instantClose;
+        using var bytes = new MemoryStream();
+        using (var writer = new System.Text.Json.Utf8JsonWriter(bytes)) {
+            writer.WriteStartObject();
+            typeof(StateExtractor).GetMethod("WriteMenu", flags)!.Invoke(null, new[] { (object)writer, panel.Scene });
+            writer.WriteEndObject();
+        }
+        using var snapshot = System.Text.Json.JsonDocument.Parse(bytes.ToArray());
+        var menu = snapshot.RootElement.GetProperty("menu");
+        Check(menu.GetProperty("panelReady").GetBoolean() == ready
+            && menu.GetProperty("panelModes").EnumerateArray().Select(x => x.GetString()).SequenceEqual(new[] { "A", "B" }),
+            "Chapter panel navigation readiness or native option IDs were reported incorrectly");
+    }
+}
 foreach (bool tas in new[] { false, true }) {
     Feed("", tas); var panel = Panel(); var job = Job(entry: new("test/target", 10)); int before = entries;
     Feed(tas ? "R,J" : "R,C", tas); panel.orig_Update();

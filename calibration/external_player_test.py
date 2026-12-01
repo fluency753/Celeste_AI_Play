@@ -442,5 +442,9 @@ class ExternalPlayerTests(unittest.IsolatedAsyncioTestCase):
                     encoding='utf-8').count('连续 3 轮没有调用工具') == 2)
                 self.assertEqual(desktop.calls, 8)
                 callback.assert_not_called()
+                marks = [json.loads(line) for line in (directory / 'desktop_turns.jsonl').read_text(encoding='utf-8').splitlines()]
+                self.assertEqual([(row['turn'], row['phase']) for row in marks],
+                                 [(str(turn), phase) for turn in range(1, 9) for phase in ('start', 'stop')])
+                self.assertTrue(all(row['thread'] == THREAD for row in marks))
                 control.enqueue('interrupt')
                 await asyncio.wait_for(task, 8)

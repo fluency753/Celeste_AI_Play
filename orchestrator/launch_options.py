@@ -168,7 +168,7 @@ def normalize(options: dict) -> dict:
     if o["continuous_music"] is not None and type(o["continuous_music"]) is not bool:
         raise ValueError("连续播放音乐须为开、关或默认")
     if o["cutscene_mode"] not in ("auto", "agent"):
-        raise ValueError("剧情处理须为自动跳过或交给智能体")
+        raise ValueError("导航与剧情须为主控托管（auto）或智能体自理（agent）")
     if o['map_task'] is not None:
         from .map_task import validate_task
         o['map_task'] = validate_task(o['map_task'])

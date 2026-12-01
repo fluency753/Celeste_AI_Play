@@ -446,7 +446,7 @@ def make_handler(pinned: Path | None):
                 if data.get('kind') == 'detour' and not control.snapshot().get('detour_control'):
                     raise ValueError('当前主控不支持实时修改计划外地图许可（需要单章或顺序范围的试玩与新版操作策略）')
                 if data.get('kind')=='cutscene_mode' and not control.snapshot().get('cutscene_control'):
-                    raise ValueError('请断开并重新连接会话后再切换剧情模式')
+                    raise ValueError('请断开并重新连接会话后再切换导航与剧情模式')
                 if data.get('kind') == 'sim_update' and not control.snapshot().get('sim_control'):
                     raise ValueError('当前主控尚未提供在线推演设置，请先使用支持此功能的主控')
                 if data.get('kind') == 'act_limit' and not control.snapshot().get('act_limit_control'):

@@ -61,9 +61,9 @@ class PromptPartsTests(unittest.TestCase):
             for name in names:
                 self.assertIn(f'## {name}：', text)
             if c.cutscene_mode == 'agent':
-                self.assertIn('当前为 agent 剧情模式', text)
+                self.assertIn('当前为智能体自理模式', text)
             else:
-                self.assertIn('当前 auto 模式由主控推进和跳过剧情', text)
+                self.assertIn('当前为主控托管模式', text)
 
     def test_interface_is_spliced_in(self):
         parts = prompt_parts(cfg(mode="speedrun", engine="codex", sim=True, pause_limit=True, runtime="container"))

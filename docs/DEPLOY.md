@@ -53,7 +53,7 @@
 | --- | --- | --- | --- | --- |
 | Windows | 10 2004（build 19041）或更新、Windows 11 | — | — | 是 |
 | 《蔚蓝》Celeste | Steam 版 1.4.0.0 | 游戏本体 | Steam | 是 |
-| Everest | 标准 .NET 8 版本，建议 6642 或更新（Bridge／Runtime 已用标准 6642 构建验证；`everest.yaml` 仍声明 EverestCore 1.5935.0，5935～6641 未在本轮验证，不等同已验证可编译） | Mod 加载器 | [Olympus](https://everestapi.github.io/) 或 CeleMod | 是 |
+| Everest | 标准 .NET 8 版本，建议 6642 或更新（Bridge／Runtime 已用标准 6642、6722 构建验证；`everest.yaml` 仍声明 EverestCore 1.5935.0，5935～6641 未在本轮验证，不等同已验证可编译） | Mod 加载器 | [Olympus](https://everestapi.github.io/) 或 CeleMod | 是 |
 | .NET SDK | 8.x 或兼容的新 SDK | 仅源码编译桥接 Mod 时需要 | `winget install Microsoft.DotNet.SDK.8` | 预编译安装不需要 |
 | Python | 3.11 或更新（开发中用 3.14） | 主控、工具、部署向导 | `winget install Python.Python.3.13` | 是 |
 | WSL2 | 2.1.5 或更新 | Docker Desktop 的后端 | 管理员终端：`wsl --install --no-distribution`，重启 | 是 |
@@ -282,7 +282,7 @@ winget install Gyan.FFmpeg
 
 HUD 新建的 Codex 会话各用自己的工作区和线程，项目 player 登录只需授权一次。前一个 App Server 退出后，下一个工作区沿用同一份登录，由 Codex 原生续期。既有独立工作区沿用自己的登录；命令行新工作区可选 `--codex-player-login`。刷新失败时，对提示里的容器重新授权，再从原运行目录续跑。协议及必要差异见 [Codex 容器执行](CODEX_CONTAINER.md)。
 
-跨工作区换局请使用各自的存档槽。在关卡内先切到 agent 剧情模式并开放「保存退出」权限，让 player 用原生暂停菜单保存退出。等存档写完并到达菜单后，在 HUD 暂停并点「挂起以切换」。主控收尾录像、关闭 App Server 并交还游戏（Claude 执行器同样可以挂起，结束的是 Claude Code 进程，见使用说明 4.8 节）。控制台的历史运行里可以恢复已挂起的试玩，接回原线程并按原生存档继续，恢复录制时另起一段。房间会按游戏原生机制重建，若载入后停在选章页，由 player 自选章节。自动停止目标等重新进入地图再核验，并跳过切换期间的游戏帧。
+跨工作区换局请使用各自的存档槽。在关卡内先切到「智能体自理」模式并开放「保存退出」权限，让 player 用原生暂停菜单保存退出。等存档写完并到达菜单后，在 HUD 暂停并点「挂起以切换」。主控收尾录像、关闭 App Server 并交还游戏（Claude 执行器同样可以挂起，结束的是 Claude Code 进程，见使用说明 4.8 节）。控制台的历史运行里可以恢复已挂起的试玩，接回原线程并按原生存档继续，恢复录制时另起一段。房间会按游戏原生机制重建，若载入后停在选章页，由 player 自选章节。自动停止目标等重新进入地图再核验，并跳过切换期间的游戏帧。
 
 ## 5. 运行
 

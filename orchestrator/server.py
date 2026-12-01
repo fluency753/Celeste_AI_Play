@@ -31,11 +31,11 @@ from .tool_record import RecordedMCPServer, compact_step
 ACT_DESCRIPTION = """推进游戏若干帧并返回结果、角色状态{act_collision_image}。{observation_delivery_rule} observe(detail="geometry",region=[x,y,w,h])可按需查看最近缓存的局部精确对象；detail="player"查询完整玩家内部状态。不把当帧阻挡当成永久不可达。{save_context_rule}
 
 inputs：按顺序执行的按键段，每段写作 "帧数,按键"，例如 ["12,R", "1,R,J", "15,R,J", "8,R"]。
-input_format：省略为 celeste_ai；显式 celeste_tas 使用 TAS 离散按键 J/K 双跳、X/C 双冲刺、Z/V 双蹲冲、G/H 双抓、S 暂停、Q 重试、N 日志、O 确认，并保留兼用绑定。须 agent 剧情模式与桥接1.0.20。TAS执行和观察不自动补帧；不支持的模拟或脚本命令明确报错。
+input_format：省略为 celeste_ai；显式 celeste_tas 使用 TAS 离散按键 J/K 双跳、X/C 双冲刺、Z/V 双蹲冲、G/H 双抓、S 暂停、Q 重试、N 日志、O 确认，并保留兼用绑定。须 智能体自理模式与桥接1.0.20。TAS执行和观察不自动补帧；不支持的模拟或脚本命令明确报错。
   切换格式前须用原格式显式执行一帧空输入松键，不能靠切换格式制造按下边沿。
   按键：L R U D 方向，J 跳，X 冲刺，Z crouch dash，G 抓墙，T 交互；K、Y、V 是第二个跳、冲刺、crouch dash 键
   （按住 J 时按下 K 也算一次新的"按下"，可以在相邻两帧各跳一次）；A:角度 是推满的左摇杆：角度以度为单位、逆时针（0 右、90 上、180 左、270 下），方向分量为 (cos, sin)，出现时取代 L R U D；L R U D 是数字输入，斜向时两个分量都是 1。
-  C 是确认键，两种剧情模式都可用：画面冻结在等确认的界面（如第一次拿到磁带后的"B 面已解锁"、吃心后的诗句）时按它，auto 剧情模式下主控会先替你按；速通模式与 agent 剧情模式还可用 B 返回、P 暂停、N 日志，直接操作暂停菜单（速通模式下含重试、重启章节、返回地图等；选项与 Mod 选项由主控拦截）、对白与结算。
+  C 是确认键，两种模式都可用：画面冻结在等确认的界面（如第一次拿到磁带后的"B 面已解锁"、吃心后的诗句）时按它，主控托管模式下主控会先替你按；速通模式与 智能体自理模式还可用 B 返回、P 暂停、N 日志，直接操作暂停菜单（速通模式下含重试、重启章节、返回地图等；选项与 Mod 选项由主控拦截）、对白与结算。
   只写帧数表示这些帧不按任何键，例如 "5"。一次至少 {act_min_frames} 帧、最多 {act_max_frames} 帧（不足时自己在末尾补空帧或继续保持按键，不在范围内主控会退回；截断条件照样提前停下）。
 plan_file：（有工作区时可用）工作区里的计划文件路径，与 inputs 二选一。内容是按键段数组，或对象：
   {"inputs": [...], "expect": [[x, y], [x, y, "Dash"], null, ...], "tolerance": 0.5,
@@ -47,8 +47,8 @@ plan_file：（有工作区时可用）工作区里的计划文件路径，与 i
 thought：给观众的一句中文解说{thought_brief}，会显示给观众。这是对外的一句话，不需要复述你的推理过程；只写结论性的判断（难点在哪、怎么取舍、打算怎么过），
   不写具体数值（帧数、坐标、速度、推演条数等），也不写用了什么算法、程序搜出了什么路线。{thought_mood_short}{formal_thought_act}
 stop_on：提前停下的条件，可选 death room uncontrollable controllable land refill complete story_input story_decision；
-  默认 ["death", "room", "complete"]，death 总会生效；agent 模式已登记通关后不再用 complete 反复截断结算操作。
-celeste_ai格式下，{auto_handling}agent剧情模式下主控在剧情可尝试跳过时先交回，可选skip或watch继续观看到实际输入节点或恢复控制。celeste_tas格式下不自动补这些帧，由明确输入推进。读取storyDecision、storyInput与story；inCutscene标记本身不表示角色失控。"""
+  默认 ["death", "room", "complete"]，death 总会生效；智能体自理时已登记通关后不再用 complete 反复截断结算操作。
+celeste_ai格式下，{auto_handling}智能体自理模式下主控在剧情可尝试跳过时先交回，可选skip或watch继续观看到实际输入节点或恢复控制。celeste_tas格式下不自动补这些帧，由明确输入推进。读取storyDecision、storyInput与story；inCutscene标记本身不表示角色失控。"""
 
 WORKSPACE_NOTE = "（完整观测：/workspace/game/latest_obs.json；统一碰撞：/workspace/game/collision.json，image指向同一快照的碰撞图；本次逐帧轨迹：/workspace/game/last_act.json；最近游戏工具调用：/workspace/game/last_tool.json）"
 SIM_NOTE = WORKSPACE_NOTE[:-1] + "；模拟仅通过主控 simulate 工具请求，工作区不提供模拟器）"

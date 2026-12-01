@@ -43,7 +43,7 @@ from tools.enter_save import PANEL_SIDES  # noqa: E402
 
 LETTERS = set("LRUDJXZGTKYVCBPN")    # 桥接认识的全部按键
 PLAY_LETTERS = set("LRUDJXZGTKYV")   # 游玩按键（思考僵直时只保持这些）
-AGENT_LETTERS = PLAY_LETTERS | {"C"}  # 自动剧情模式可用的按键：游玩按键加 C 确认；agent 模式开放桥接的全部按键
+AGENT_LETTERS = PLAY_LETTERS | {"C"}  # 主控托管模式可用的按键：游玩按键加 C 确认；agent 模式开放桥接的全部按键
 DEFAULT_STOP_ON = ["death", "room", "complete"]
 VALID_STOP_ON = {"death", "room", "uncontrollable", "controllable", "land", "refill", "complete", "story_input", "story_decision"}
 END_SCENES = {"LevelExit", "AreaComplete", "Overworld", "OverworldLoader"}
@@ -52,7 +52,7 @@ FROZEN_GIVE_UP_FRAMES = 600          # 画面冻结等确认时，主控最多�
 AGENT_STORY_WAIT_FRAMES = 600        # 每次工具调用中，已确认播放阶段的等待总预算；未知状态不推进。
 TRANSITION_WAIT_FRAMES = 600         # 一次已核实的入场／重生共享预算，按原生帧累计（约 10 秒）。
 PAUSE_WAIT_FRAMES = 180              # auto 模式剧情里游戏暂时不让暂停时，前 3 秒每 10 帧看一次能不能暂停跳过（之后每 30 帧）
-MAP_TRANSITION_WAIT_FRAMES = 1200    # auto 剧情模式：回地图途中（LevelExit、OverworldLoader、菜单切换）最多空帧等 20 秒，仍未就绪就交回
+MAP_TRANSITION_WAIT_FRAMES = 1200    # 主控托管模式：回地图途中（LevelExit、OverworldLoader、菜单切换）最多空帧等 20 秒，仍未就绪就交回
 
 
 def _automatic_loader_transition(obs: dict) -> bool:
@@ -361,7 +361,7 @@ class GameSession:
     _ending_pending = False   # 见 __init__
     _ending_agent = False
     _detour = None            # 计划外地图（--allow-detour）：正在玩的非计划地图 {sid, side, completed, deaths}
-    _detour_ending = False    # auto 剧情模式：计划外地图刚通关，片尾与结算还没走完（这次动作里由 _finish_detour 处理）
+    _detour_ending = False    # 主控托管模式：计划外地图刚通关，片尾与结算还没走完（这次动作里由 _finish_detour 处理）
     _detour_agent = False     # 计划外地图的片尾主控没能走完，已交给智能体：不再自动推进，回到选章地图或进入新地图时清除
     _detour_notes = ()        # 进出计划外地图、计划外通关时给智能体的说明，附在这次动作或观测的结果后面
     _detour_latched = False   # 本次会话里开关打开过：之后关掉也继续区分计划内外，地图分类不随开关来回变
@@ -413,7 +413,7 @@ class GameSession:
 
     def __init__(self, cfg: RunConfig, run_dir: Path, metrics: Metrics):
         if (cfg.play_scope == 'visited' or getattr(cfg, 'completion_policy', 'stop') == 'continue') and cfg.cutscene_mode != 'agent':
-            raise ValueError('自由探索或通关后继续需要 agent 剧情模式，由智能体操作结算与选章')
+            raise ValueError('自由探索或通关后继续需要 智能体自理模式，由智能体操作结算与选章')
         self.cfg = cfg
         self.run_dir = run_dir
         self.metrics = metrics
@@ -492,7 +492,7 @@ class GameSession:
         self._detour_ending = bool(previous_detour and previous_detour.get('completed')) and cfg.cutscene_mode != 'agent'
         if self._detour_latched:
             self.metrics.update(detour_classifying=True)
-        self._ending_pending = False    # auto 剧情模式：最终章刚通关，片尾还没走完（这次动作里由 _finish_ending 处理）
+        self._ending_pending = False    # 主控托管模式：最终章刚通关，片尾还没走完（这次动作里由 _finish_ending 处理）
         self._ending_agent = False      # 片尾主控没能走完，交给智能体：开放全部按键，回到选章地图才算完成
         self._idle_handover = False     # 不可操作又不在剧情里等满 IDLE_GIVE_UP_FRAMES，已交给智能体（状态变了就清掉）
         self._seeker_act = False        # 这次动作开始时在操控 PlayerSeeker：Madeline 被它碰到的 death 不计死亡
@@ -1761,8 +1761,8 @@ class GameSession:
         return stop
 
     def _allowed_letters(self) -> set[str]:
-        """这次 act 可用的按键：速通模式（开放全部游戏操作）、agent 剧情模式、片尾交给智能体时，以及开了计划外地图
-        （要自己用 P、B 操作暂停菜单与选章界面）时开放桥接的全部按键；其余 auto 剧情模式只开放游玩按键与 C。"""
+        """这次 act 可用的按键：速通模式（开放全部游戏操作）、智能体自理模式、片尾交给智能体时，以及开了计划外地图
+        （要自己用 P、B 操作暂停菜单与选章界面）时开放桥接的全部按键；其余 主控托管模式只开放游玩按键与 C。"""
         if (getattr(self.cfg, 'full_control', False)
                 or self.cfg.cutscene_mode == 'agent' or self._ending_agent or self._detour_agent
                 or self._speedrun_menu_allowed() or self._speedrun_retry_ending(self.last_obs or {})
@@ -1874,7 +1874,7 @@ class GameSession:
 
     def _check_plan(self, plan: PlanSpec) -> list[str]:
         if plan.input_format == 'celeste_tas':
-            if self.cfg.cutscene_mode != 'agent':raise ActError('TAS输入须使用agent剧情模式，避免主控额外输入改变时序')
+            if self.cfg.cutscene_mode != 'agent':raise ActError('TAS输入须使用智能体自理模式，避免主控额外输入改变时序')
             try:frames = tas.expand(plan.inputs, act_frame_cap(self.cfg))
             except ValueError as exc:raise ActError(str(exc)) from exc
             with self.lock:
@@ -2189,7 +2189,7 @@ class GameSession:
 
     @staticmethod
     def _settled(obs: dict) -> bool:
-        """auto 剧情模式下可以把按键交给智能体了：角色可操作，而且剧情（含正在跳过的剧情）已经结束。
+        """主控托管模式下可以把按键交给智能体了：角色可操作，而且剧情（含正在跳过的剧情）已经结束。
         有的剧情在跳过的淡出过程中角色已报告可操作（例如 5A 开场），这时还要接着推进到剧情结束。"""
         level = obs.get('level') or {}
         return bool(obs.get('controllable')) and not (level.get('inCutscene') or level.get('skippingCutscene'))
@@ -3275,12 +3275,12 @@ class GameSession:
                 raise ActError('计划外地图已被用户关闭：travel 只能回到计划章节')
             if self._pending_complete or self._ending_pending or self._ending_agent or self._detour_ending:
                 # 通关待确认或片尾还没走完：先按原来的流程收尾，主控要看见选章地图那一帧才能正确记成绩、结束或换截
-                raise ActError('刚通关的章节还在收尾（片尾、结算或回地图没走完），换图未执行；先按当前剧情模式走完结算'
-                               '（auto 模式先 observe，主控会代为走完），回到选章地图后再用 travel')
+                raise ActError('刚通关的章节还在收尾（片尾、结算或回地图没走完），换图未执行；先按当前导航与剧情模式走完结算'
+                               '（主控托管时先 observe，主控会代为走完），回到选章地图后再用 travel')
             current = self.client.call('observe', image=False, entities=False, tiles=False)['obs']
             level = current.get('level') or {}
             if self.cfg.cutscene_mode == 'agent' and current.get('scene') == 'AreaComplete':
-                raise ActError('现在是结算画面：agent 剧情模式下结算由你自己确认，确认回到选章地图后再用 travel')
+                raise ActError('现在是结算画面：智能体自理模式下结算由你自己确认，确认回到选章地图后再用 travel')
             if (current.get('scene') == 'Level' and level.get('sid') == dest.sid and (level.get('side') or 'A') == 'A'
                     and dest.sid in plan_sids and not permissions_for(self.cfg).restart_chapter):
                 raise ActError('你正在计划章节里：用 travel 重进计划章节等于重启章节，本次没有这项权限，换图未执行')
@@ -3354,7 +3354,7 @@ class GameSession:
                 why = str(failure) if failure is not None else '没有停在目标地图里'
                 notes = [f'主控换图没有完成（{why}）；没有重试。请先看这次观测确认停在哪里，再决定下一步。']
             elif entering:
-                notes = [f'主控已进入{dest.label}，停在入场画面：agent 剧情模式下由你自己确认（cutscene 或 act）。']
+                notes = [f'主控已进入{dest.label}，停在入场画面：智能体自理模式下由你自己确认（cutscene 或 act）。']
             else:
                 level = obs.get('level') or {}
                 room = level.get('room')
@@ -3701,13 +3701,15 @@ class GameSession:
                 and self._at_chapter_menu(obs) and not self._at_chapter_select(obs)):
             if obs.get('saving'):
                 return '章节成绩已登记，当前在章节面板，游戏仍在保存。保存结束后用 observe 核对结算状态。'
+            if obs['menu'].get('panelReady') is False:
+                return '章节成绩已登记。章节面板还在播放动画，请用 act 推进空帧，面板就绪后再返回选章地图。'
             return ('章节成绩已登记，当前仍在章节面板，主控正在等待结算核验。'
                     '请用 act 短按 B 返回上一层并核对菜单。回到选章地图后由主控核验，再按本次任务范围收尾或换章。')
         return None
 
     def _chapter_complete(self, *, timed_ticks=None, ending_finished=False) -> None:
         """当前章节通关：记下分段成绩；还有下一章就等进入下一章，否则本次运行完成。
-        auto 剧情模式的最终章：先不结束，片尾在这次动作里走完（_finish_ending），走不完交给智能体。
+        主控托管模式的最终章：先不结束，片尾在这次动作里走完（_finish_ending），走不完交给智能体。
         计划外地图（--allow-detour）的通关另记一条绕行成绩，不动分段成绩与计划（_detour_complete）。"""
         if self._in_detour():
             if not self.done:
@@ -3746,7 +3748,7 @@ class GameSession:
             self._mark_done("章节完成")
 
     def _finish_ending(self) -> tuple[dict, str | None, list[str]]:
-        """（调用方持有连接锁）auto 剧情模式的最终章刚通关：在这次动作里跳过片尾剧情、确认结算并回到选章地图，
+        """（调用方持有连接锁）主控托管模式的最终章刚通关：在这次动作里跳过片尾剧情、确认结算并回到选章地图，
         回到了就结束本次运行；走不完就把剩下的片尾交给智能体（开放确认、返回、暂停等按键），回到选章地图才算完成。"""
         self._ending_pending = False
         problem, playable = None, None
@@ -3824,7 +3826,7 @@ class GameSession:
         return notes
 
     def _agent_menu(self, obs: dict) -> bool:
-        """auto 剧情模式开了计划外地图（或还在计划外地图里）时，智能体在正常游玩中自己按 P 打开的暂停菜单
+        """主控托管模式开了计划外地图（或还在计划外地图里）时，智能体在正常游玩中自己按 P 打开的暂停菜单
         （不在剧情里）：由它操作，主控不当作跳过剧情留下的菜单关掉，也不自动推进。"""
         level = obs.get('level') or {}
         return (self.cfg.cutscene_mode == 'auto' and (detour_enabled(self.cfg) or self._in_detour() or self._speedrun_menu_allowed())
@@ -3926,7 +3928,7 @@ class GameSession:
 
     def _detour_complete(self) -> None:
         """计划外地图通关：另记一条绕行成绩（metrics.detours），不动分段成绩、总计时、piece_done 与章节队列，
-        不结束本次试玩。auto 剧情模式在这次动作里照常跳过片尾、确认结算（_finish_detour）。"""
+        不结束本次试玩。主控托管模式在这次动作里照常跳过片尾、确认结算（_finish_detour）。"""
         detour = self._detour
         if not detour['completed']:
             detour['completed'] = True
@@ -3941,7 +3943,7 @@ class GameSession:
             self._detour_ending = True
 
     def _finish_detour(self) -> tuple[dict, str | None, list[str]]:
-        """（调用方持有连接锁）auto 剧情模式下计划外地图刚通关：与最终章相同，跳过片尾剧情、确认结算，回到选章地图后
+        """（调用方持有连接锁）主控托管模式下计划外地图刚通关：与最终章相同，跳过片尾剧情、确认结算，回到选章地图后
         交给智能体；不结束本次运行、不选章节。走不完时交给智能体（开放确认、返回、暂停等按键）。"""
         self._detour_ending = False
         problem = None
@@ -3957,7 +3959,7 @@ class GameSession:
         if self.goals.immediate:
             return obs, image, []
         if self._at_chapter_menu(obs):
-            return obs, image, ['计划外地图的片尾与结算已按 auto 剧情模式由主控跳过、确认，已回到选章地图；'
+            return obs, image, ['计划外地图的片尾与结算已按 主控托管模式由主控跳过、确认，已回到选章地图；'
                                 '本次计划尚未完成，接下来选哪张地图由你用 act 操作，主控不代选。']
         self._detour_agent = True
         print(f"[run] 计划外地图的片尾主控没能走完（{problem}），交给智能体处理", flush=True)
@@ -4037,7 +4039,10 @@ class GameSession:
                     self.metrics.add(auto_game_s=time.monotonic() - started)
                     print('[run] 章节结算已确认，停在选章地图，不进入下一章',flush=True)
                     return
-                inputs=['1,B','29'] if menu.get('current')=='OuiChapterPanel' and not menu.get('next') else ['10']
+                if menu.get('current') == 'OuiChapterPanel' and not menu.get('next'):
+                    inputs = ['20'] if menu.get('panelReady') is False else ['1,B', '29']
+                else:
+                    inputs = ['10']
             if obs.get("scene") == "AreaComplete":
                 # 先展示结算，再确认；确认只在AreaComplete内发送，地图中绝不按确认。
                 inputs=['120'] if not results_shown else ['1,C','29']

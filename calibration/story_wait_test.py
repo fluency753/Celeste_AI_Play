@@ -1057,6 +1057,20 @@ class StoryWaitTests(unittest.TestCase):
         self.assertFalse(json.loads(state_path.read_text(encoding='utf-8'))['completion_pending'])
         self.assertEqual(client.steps, [])
 
+    def test_managed_settlement_waits_for_panel_before_sending_back(self):
+        self.session.cfg.cutscene_mode = 'auto'
+        obs = {'scene': 'Overworld', 'frame': 10, 'menu': {'current': 'OuiChapterPanel', 'panelReady': False}}
+
+        def update(client, inputs):
+            if client.obs['menu'].get('panelReady') is True:
+                client.obs['menu'] = {'current': 'OuiChapterSelect'}
+            elif client.obs['menu'].get('panelReady') is False:
+                client.obs['menu']['panelReady'] = True
+
+        client = self.bridge(obs, update)
+        self.session._run_ending_steps(obs)
+        self.assertEqual(client.steps, [['20'], ['1,B', '29'], ['60']])
+
     def test_advance_unknown_preserves_current_frame_and_reports_no_confirmation(self):
         client = self.bridge(observation())
         with self.assertRaisesRegex(ActError, '输入未发送.*已自动等待 0 帧'):

@@ -535,7 +535,7 @@
           <label class="switch"><span class="text"><b>游戏内 HUD</b><span id="hudModNote">画在游戏画面右上角</span></span><input type="checkbox" id="hudMod" checked></label>
           <label class="switch"><span class="text"><b>先读知识库</b><span>开局前的准备阶段，不计现实用时</span></span><input type="checkbox" id="study" checked></label>
           <label class="switch"><span class="text"><b>开始时先暂停</b><span>进入章节后先暂停，点“继续”后才开始</span></span><input type="checkbox" id="startPaused"></label>
-          <label class="switch"><span class="text"><b>剧情交给智能体</b><span>关时由主控自动跳过剧情</span></span><input type="checkbox" id="cutsceneAgent"></label>
+          <label class="switch"><span class="text"><b>导航与剧情：智能体自理</b><span>关时由主控托管选关、剧情与结算</span></span><input type="checkbox" id="cutsceneAgent"></label>
           <label class="switch" id="permsFixed" hidden><span class="text"><b>游戏操作：全部开放</b><span>速通模式固定允许重启章节、返回地图、保存并退出与全部按键；暂停菜单的「选项」「Mod 选项」仍由主控拦截</span></span><input type="checkbox" checked disabled aria-label="游戏操作全部开放"></label>
           <label class="switch" data-perm><span class="text"><b>允许重启章节</b><span>已加载地图任务默认允许，章节计划默认禁止</span></span><input type="checkbox" id="allowRestartChapter"></label>
           <label class="switch" data-perm><span class="text"><b>允许返回地图</b><span>已加载地图任务默认允许，入场仍由任务范围控制</span></span><input type="checkbox" id="allowReturnToMap"></label>
@@ -685,7 +685,7 @@
         <button class="btn blue" type="button" id="pauseToggle">暂停</button>
         <button class="btn" type="button" id="playbackToggle" aria-pressed="false" title="在当前绘制片段结束后切换" hidden>规划回放：关</button>
         <select id="liveEffort" aria-label="推理强度：自动或固定"></select>
-        <select id="liveCutscene" aria-label="剧情处理"><option value="auto">剧情：自动跳过</option><option value="agent">剧情：交给智能体</option></select>
+        <select id="liveCutscene" aria-label="导航与剧情"><option value="auto">主控托管</option><option value="agent">智能体自理</option></select>
         <select id="liveRestartChapter" aria-label="重启章节权限"><option value="deny">重启章节：禁止</option><option value="allow">重启章节：允许</option></select>
         <select id="liveReturnToMap" aria-label="返回地图权限"><option value="deny">返回地图：禁止</option><option value="allow">返回地图：允许</option></select>
         <select id="liveSaveQuit" aria-label="保存退出权限"><option value="deny">保存退出：禁止</option><option value="allow">保存退出：允许</option></select>

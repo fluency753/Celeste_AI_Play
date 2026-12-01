@@ -192,6 +192,12 @@ internal static class StateExtractor {
         if (overworld.Current is OuiChapterPanel panel) {
             w.WriteNumber("panelArea", panel.Area.ID);
             w.WriteString("panelSide", panel.Area.Mode.ToString());
+            // Navigation input, not the raw Enter/Start used to skip the stats animation.
+            w.WriteBoolean("panelReady", panel.initialized && panel.Selected && panel.Focused && !panel.instantClose);
+            w.WriteStartArray("panelModes");
+            if (panel.modes != null)
+                foreach (var option in panel.modes) w.WriteStringValue(option.ID);
+            w.WriteEndArray();
             w.WriteBoolean("panelSelectingMode", panel.selectingMode);
             w.WriteNumber("panelCheckpoint", panel.checkpoint);
             w.WriteNumber("panelCheckpointCount", panel.checkpoints?.Count ?? 0);

@@ -75,6 +75,7 @@ def _enter_save(c: BridgeClient, save_name: str, max_actions: int = 120, chapter
     vignette_tries = 0
     selected_save_slot = save_slot
     side_panel = SidePanel(c, side) if side is not None and chapter is not None and not checkpoint else None
+    panel_animation = PanelAnimation(c)
     for _ in range(max_actions):
         if should_stop is not None and should_stop():
             return obs
@@ -94,6 +95,7 @@ def _enter_save(c: BridgeClient, save_name: str, max_actions: int = 120, chapter
                 return obs  # 原生载入没有在玩章节；保留地图，不代选一章。
         if teleport and not wrong_save and loaded is not None and (
                 scene == "Level" or (scene == "Overworld" and not menu.get("next")
+                                     and menu.get("panelReady") is not False
                                      and menu.get("current") in ("OuiChapterSelect", "OuiChapterPanel"))):
             c.call("enter_checkpoint", chapter=chapter, checkpoint=checkpoint)
             teleport = False
@@ -173,6 +175,9 @@ def _enter_save(c: BridgeClient, save_name: str, max_actions: int = 120, chapter
             continue
 
         current = menu.get("current")
+        if after := panel_animation.wait(obs):
+            obs = after
+            continue
         if stop_at_chapter_select and not wrong_save and current == 'OuiChapterSelect':
             return obs
         if stop_at_chapter_select and not wrong_save and current == 'OuiChapterPanel':
@@ -229,6 +234,32 @@ def enter_save(c: BridgeClient, save_name: str, max_actions: int = 120, chapter:
 MAP_MENUS = ("OuiChapterSelect", "OuiChapterPanel")
 PANEL_SETTLE = 40          # 章节面板切换 A/B 面与检查点列表要半秒（OuiChapterPanel.SwapRoutine），期间不接受按键
 CONFIRM_WAIT = 90          # 面板确认进入后 0.7 秒（StartRoutine）才开始载入；超过这么多帧还停在面板才重按确认
+PANEL_PROGRESS_FRAMES = 1200
+
+
+class PanelAnimation:
+    """Wait in neutral while the native chapter panel is busy with animation or entry."""
+
+    def __init__(self, client):
+        self.client = client
+        self.since = None
+
+    def wait(self, obs, *, speed=1):
+        menu = obs.get('menu') or {}
+        if menu.get('current') != 'OuiChapterPanel' or menu.get('panelReady') is not False:
+            self.since = None
+            return None
+        frame = obs['frame']
+        if self.since is None:
+            self.since = frame
+        if frame - self.since >= PANEL_PROGRESS_FRAMES:
+            raise RuntimeError('章节面板长时间未就绪，没有进入')
+        after = step(self.client, [str(min(20, PANEL_PROGRESS_FRAMES - (frame - self.since)))], speed=speed)['obs']
+        current = after.get('menu') or {}
+        if (after.get('scene') == 'Overworld' and current.get('current') == 'OuiChapterPanel'
+                and not current.get('next') and current.get('panelReady') is False and after['frame'] == frame):
+            raise RuntimeError('等待章节面板时没有取得新帧，没有进入')
+        return after
 
 
 class SidePanel:
@@ -240,14 +271,12 @@ class SidePanel:
       这里左移到第 0 项（开头）再确认，所以总是从章节开头进入。
     - 面板只在空闲（Focused）时接受按键：返回地图后的成绩动画、切换动画期间按下的键被忽略，下一次按观测重按。
       确认开始后面板立刻不再接受按键，0.7 秒后才开始载入：先等 CONFIRM_WAIT 帧，仍停在同一状态才重按（重按不会再进一次）。
-    - 一直按不动（面板空闲时按到头了）说明目标面不在列表里：停下报错，不猜。"""
-    STUCK = 30                  # 同一状态下连续按键都没变化的次数上限（约 20 秒：返回地图后的成绩、解锁动画期间按键被忽略）
-
+    - 就绪时只信原生面列表，动画期间空等。旧桥接用观测帧限制同一状态下的尝试。"""
     def __init__(self, client, side: str):
         self.client, self.side, self.want = client, side, PANEL_SIDES[side]
         self.confirmed = False      # 已在目标面上按过确认（之后进了别的面就是出错，停下）
-        self.confirms = self.waited = self.stuck = 0
-        self.pending = None         # 按确认时的面板状态；还停在这个状态时先等载入
+        self.state_since = self.confirm_frame = None
+        self.last_state = None
 
     @staticmethod
     def _state(menu):
@@ -256,42 +285,49 @@ class SidePanel:
     def step(self, obs: dict) -> dict:
         menu = obs.get("menu") or {}
         state = self._state(menu)
-        if self.pending == state and self.waited < CONFIRM_WAIT:
-            self.waited += 10
-            return step(self.client, ["10"], speed=1)["obs"]       # 确认后约 0.7 秒才开始载入：先等
-        self.pending = None
+        frame = obs["frame"]
+        ready = menu.get("panelReady")
+        available = menu.get("panelModes")
+        if state != self.last_state:
+            self.last_state, self.state_since = state, frame
+            self.confirm_frame = None
+        if ready is None and frame - self.state_since >= PANEL_PROGRESS_FRAMES:
+            raise RuntimeError(f"章节面板长时间没有进展，未能选到 {self.side} 面，没有进入")
+        if ready is None and self.confirm_frame is not None and frame - self.confirm_frame < CONFIRM_WAIT:
+            after = step(self.client, ["20"], speed=1)["obs"]
+            if after.get("scene") == "Overworld" and after["frame"] == frame:
+                raise RuntimeError("等待章节面板时没有取得新帧，没有进入")
+            return after
+        order = SIDE_ORDER
+        if ready is True and isinstance(available, list):
+            if self.side not in available:
+                raise RuntimeError(f"选不到 {self.side} 面：就绪的章节面板未列出该面，没有进入")
+            order = tuple(PANEL_SIDES[side] for side in available if side in PANEL_SIDES)
         selecting, at, index = state
         if not selecting:
             if at != self.want:
-                return self._press("B", state)        # 停在别的面的检查点列表：先退回选面
-            if type(index) is not int:
+                key = "B"        # 停在别的面的检查点列表：先退回选面
+            elif type(index) is not int:
                 raise RuntimeError("章节面板没有报告选中的检查点，没有进入")
-            if index > 0:
-                return self._press("L", state)        # 列表第一项是章节开头
-            return self._confirm(state)
-        if at == self.want:
-            return self._confirm(state)
-        if at not in SIDE_ORDER:
+            else:
+                key = "L" if index > 0 else "C"       # 列表第一项是章节开头
+        elif at == self.want:
+            key = "C"
+        elif at not in order:
             raise RuntimeError(f"章节面板报告的面 {at!r} 无法识别，没有进入")
-        return self._press("R" if SIDE_ORDER.index(self.want) > SIDE_ORDER.index(at) else "L", state)
-
-    def _press(self, key, state) -> dict:
-        after = press(self.client, key, settle=PANEL_SETTLE)["obs"]
-        menu = after.get("menu") or {}
-        if after.get("scene") == "Overworld" and menu.get("current") == "OuiChapterPanel" and self._state(menu) == state:
-            self.stuck += 1
-            if self.stuck >= self.STUCK:
-                raise RuntimeError(f"章节面板里选不到 {self.side} 面（存档里还没有解锁，或面板一直不接受按键），没有进入")
         else:
-            self.stuck = 0
+            key = "R" if order.index(self.want) > order.index(at) else "L"
+        if key == "C":
+            self.confirmed, self.confirm_frame = True, frame
+        after = press(self.client, key, settle=PANEL_SETTLE)["obs"]
+        next_menu = after.get("menu") or {}
+        if (after.get("scene") == "Overworld" and next_menu.get("current") == "OuiChapterPanel"
+                and not next_menu.get("next") and self._state(next_menu) == state):
+            if next_menu.get("panelReady") is True:
+                raise RuntimeError(f"就绪的章节面板未响应 {key} 输入，没有进入")
+            if after["frame"] == frame:
+                raise RuntimeError("操作章节面板时没有取得新帧，没有进入")
         return after
-
-    def _confirm(self, state) -> dict:
-        self.confirms += 1
-        if self.confirms > 6:
-            raise RuntimeError("在章节面板上确认进入后一直没有开始载入，没有进入")
-        self.confirmed, self.pending, self.waited = True, state, 0
-        return press(self.client, "C", settle=PANEL_SETTLE)["obs"]
 
 
 def travel_to(c: BridgeClient, save_name: str, chapter: int, panel_slot, *, save_slot: int | None = None,
@@ -308,6 +344,7 @@ def travel_to(c: BridgeClient, save_name: str, chapter: int, panel_slot, *, save
     obs = c.call("observe", **QUIET)["obs"]
     target = None
     confirms = waited = 0
+    panel_animation = PanelAnimation(c)
     for _ in range(max_actions):
         if should_stop is not None and should_stop():
             return obs
@@ -334,6 +371,9 @@ def travel_to(c: BridgeClient, save_name: str, chapter: int, panel_slot, *, save
                 on_map(obs)
             target = tuple(panel_slot(obs)) if callable(panel_slot) else tuple(panel_slot)
         want, count = target
+        if after := panel_animation.wait(obs):
+            obs = after
+            continue
         if current == "OuiChapterSelect":
             area = menu.get("area")
             if type(area) is not int:
@@ -416,6 +456,7 @@ def to_file_select(c: BridgeClient, max_actions: int = 120, menu_speed: int = 4)
     """从任意画面退回选档页（光标停在存档列表上，没有选中任何存档）。
     录制开局之前用：这一段不进录像，所以可以快进；之后从选档页开始录，选存档、进章节都按正常速度。"""
     obs = c.call("activate", entities=False, tiles=False)["obs"]
+    panel_animation = PanelAnimation(c)
     for _ in range(max_actions):
         scene = obs.get("scene")
         menu = obs.get("menu") or {}
@@ -442,6 +483,9 @@ def to_file_select(c: BridgeClient, max_actions: int = 120, menu_speed: int = 4)
             obs = step(c, ["10"], speed=menu_speed)["obs"]
             continue
         current = menu.get("current")
+        if after := panel_animation.wait(obs, speed=menu_speed):
+            obs = after
+            continue
         if current == "OuiFileSelect":
             if not menu.get("slotSelected"):
                 return obs
