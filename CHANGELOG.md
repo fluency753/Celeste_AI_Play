@@ -4,6 +4,11 @@
 
 ## 2026-12-02
 
+- **Everest 6722 兼容验证与 Bridge 1.22.2 实机核对（版本不变）。** 用户把个人游戏的 Everest 更新到 1.6722.0 ultra（`6722-ultra-69d6e-stable`），同时 Speedrun Tool 更新到 3.29.7。
+  - 官方 Stable Build 6722（`stable-1.6722.0` 的 `lib-stripped.zip`，7815539 字节，SHA256 `2ca928d1…62e4e` 与 GitHub 给出的一致）引用编译 Bridge 1.22.2 与 Runtime 1.1.3：0 警告 0 错误。持续集成仍固定用官方 6642 编译（`c6d307b` 通过），两版都能编译。
+  - 个人游戏（6722 ultra）：旧 Bridge 1.22.1 与 Runtime 1.1.3 照常加载、握手正常，只有 Speedrun Tool 快捷键为 `unguarded`（已由 Bridge 1.22.2 修复）。用 6722 ultra 引用重建后 Runtime 字节与已安装的不同（源码没变），部署时按规则走维护重启：维护退出宏正常退出（退出码 0）→ 部署（备份 `local\backups\20261201-153947-bridge-runtime-deploy`）→ 重启游戏，日志 `loaded v1.22.2`、`input re-init guard on`，握手 `speedrun_tool_hotkeys: guarded`、`practice_savestate` 可用、输入绑定正常。
+  - 确定性：在 6722 ultra 上不经主控按智能体的整章计划重放 1A（测试存档槽位 7，章首用暂停菜单重新开始章节），Run30 实机 0:49.436（2908 帧）、Run40 0:49.079（2887 帧），都与预置模拟器逐帧预测一致，0 死亡；锁步录像缺帧 0、重复 0。
+
 - **项目 1.52.3 / Bridge 1.22.2：Speedrun Tool 3.29.7 上接管期间重新停用它的快捷键。** Speedrun Tool 3.29.7（要求 Everest 1.6696 起）把快捷键改由 `Other.HotkeyManager` 处理，原来挂钩的 `Hotkeys_Rebase.Update(Scene)` 没有了：在 Everest 6722 ultra + Speedrun Tool 3.29.7 上，Bridge 1.22.1 加载时记下"hotkey gate … was not found"，握手报告 `speedrun_tool_hotkeys: unguarded`，接管期间手柄或键盘又能触发读档、传送房间、刷出望远镜（2026-11-22 那类事故）。现在按版本找门闸：3.29.7 起挂 `HotkeyManager.CanInvoke(Scene)`（有快捷键按下时它决定能不能触发，CelesteTAS 运行时同样返回 false），旧版仍挂 `Hotkeys_Rebase.Update(Scene)`；接管期间返回 false，交还控制后照常。`practice_savestate` 走 TAS 接口，不受影响。主控开跑前的提醒注明 3.29.7 起需要 Bridge 1.22.2。Runtime 不变，游戏开着、没有主控时可空闲维护热重载。
   验证：在用户电脑上反编译 Speedrun Tool 3.29.7 核对门闸与调用方式；旧 Bridge 1.22.1 在该版本上握手为 `unguarded`（`practice_savestate` 仍可用）。回归更新后在旧代码上失败。
 

@@ -53,7 +53,7 @@
 | --- | --- | --- | --- | --- |
 | Windows | 10 2004（build 19041）或更新、Windows 11 | — | — | 是 |
 | 《蔚蓝》Celeste | Steam 版 1.4.0.0 | 游戏本体 | Steam | 是 |
-| Everest | 标准 .NET 8 版本，建议 6642 或更新（Bridge／Runtime 已用标准 6642 构建验证；`everest.yaml` 仍声明 EverestCore 1.5935.0，5935～6641 未在本轮验证，不等同已验证可编译） | Mod 加载器 | [Olympus](https://everestapi.github.io/) 或 CeleMod | 是 |
+| Everest | 标准 .NET 8 版本，建议 6642 或更新（Bridge／Runtime 已用标准 6642、6722 构建验证；`everest.yaml` 仍声明 EverestCore 1.5935.0，5935～6641 未在本轮验证，不等同已验证可编译） | Mod 加载器 | [Olympus](https://everestapi.github.io/) 或 CeleMod | 是 |
 | .NET SDK | 8.x 或兼容的新 SDK | 仅源码编译桥接 Mod 时需要 | `winget install Microsoft.DotNet.SDK.8` | 预编译安装不需要 |
 | Python | 3.11 或更新（开发中用 3.14） | 主控、工具、部署向导 | `winget install Python.Python.3.13` | 是 |
 | WSL2 | 2.1.5 或更新 | Docker Desktop 的后端 | 管理员终端：`wsl --install --no-distribution`，重启 | 是 |
