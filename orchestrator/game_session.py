@@ -551,7 +551,10 @@ class GameSession:
         self.client.step_options = self._step_options
         self.client.step_filter = self._token_step_filter
         self.client.after_step = self._after_step
-        self.client.cancel_check = lambda: self.goals.immediate or (self.goals.stop_motion.is_set() and self.done_reason != "章节完成") or (self._token_advancing and (self._token_cancel.is_set() or not self.token_guard()))
+        self.client.cancel_check = lambda: (self.goals.immediate
+            or (self.goals.stop_motion.is_set() and self.done_reason != "章节完成")
+            or (self.done_reason != "章节完成" and getattr(self, 'wall_budget_expired', lambda: False)())
+            or (self._token_advancing and (self._token_cancel.is_set() or not self.token_guard())))
         from .chapter_recording import menu_options
         reply = self.client.call("activate", entities=False, tiles=False, continuous_music=self.cfg.continuous_music,
                                  **menu_options(self.cfg))
@@ -2676,6 +2679,9 @@ class GameSession:
                 'chapter_elapsed_seconds':ticks/10_000_000 if ticks is not None else None},
                 'real':{'elapsed_seconds':values['elapsed'], 'playing':self.metrics.playing},
                 'goal':self.goals.time_status(values)}
+            if getattr(self.cfg, 'external_player', None):
+                result['real'].update(budget_seconds=self.cfg.budget_seconds,
+                                      remaining_seconds=max(0.0, self.cfg.budget_seconds - values['elapsed']))
             target_ticks = self.speedrun_target_ticks
             summit_epilogue = getattr(self.cfg, 'speedrun_summit_epilogue', False)
             if summit_epilogue and self.piece == Piece(8):

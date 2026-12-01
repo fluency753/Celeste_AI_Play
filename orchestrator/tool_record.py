@@ -236,6 +236,10 @@ class RecordedMCPServer(MCPServer):
     async def call_tool(self, name, arguments, context=None):
         record = self.journal.new(name, arguments)
         token = self.journal.current.set(record)
+        request_token = None
+        if guard := getattr(self.journal.session, 'external_tool_guard', None):
+            from .game_session import REQUEST_TICKET, RequestTicket
+            request_token = REQUEST_TICKET.set(RequestTicket(lambda: guard(name, arguments), call_id=record['id']))
         try:
             try:
                 result = await super().call_tool(name, arguments, context)
@@ -251,4 +255,6 @@ class RecordedMCPServer(MCPServer):
                 result.content.append(TextContent(type='text', text=warning))
             return result
         finally:
+            if request_token is not None:
+                REQUEST_TICKET.reset(request_token)
             self.journal.current.reset(token)

@@ -630,6 +630,27 @@ M5 验收（2026-10-23，桥接 0.7.0，当时的网页 HUD）：`python calibra
 
 时间目标需要 Bridge 1.14.0 或更新版本，且需要允许录像。默认续跑沿用目标；练习续跑仍不录像，已开录则尝试接续原录像。录像采集重建或 Bridge 重载后，Player 须从章首重新跑才能取得连续录像凭据。旧版本自动开启的录像须先收尾；旧 Codex 会话缺少开录工具时，使用 `--fresh-session` 建立新 Player 会话。可用 `--speedrun-target-seconds` 覆盖，或用 `--no-speedrun-target` 恢复整章通关即完成。追加另一张地图时按新地图重新指定秒数。
 
+已有本机 Codex 桌面会话可以直接作为正式速通 Player。将会话工作目录设为 `workspaces/<agent>`，在该项目的 `.codex/config.toml` 配置本机 MCP：
+
+```toml
+[mcp_servers.celeste_host]
+url = "http://127.0.0.1:47820/mcp"
+startup_timeout_sec = 5
+tool_timeout_sec = 900
+```
+
+在仓库根目录启动主控，按实际游戏进程、存档、桌面会话和目标填写参数。已经在目标存档的选章页或关卡内时可加 `--skip-enter`：
+
+```powershell
+python -m orchestrator.run --agent <agent> --save <存档名> --save-slot <槽位> --chapter 1 --mode speedrun --cutscene-mode agent --speedrun-target-seconds 49.079 --max-minutes 120 --mcp-port 47820 --external-player <桌面会话ID>
+```
+
+工具在桌面端以 `mcp__celeste_host__` 开头。桌面自己读取或运行工作区里的文件，`act(plan_file=...)` 可提交本机工作区内的计划。计划内自动运行 `retry.command` 需要容器，桌面 Player 可以自行计算重试输入。桌面会话 ID 用于运行归属，MCP 通过本机回环地址提供。推理强度和用户消息在桌面会话内处理，暂停、继续和停止由控制台管理。
+
+装有本机版模拟器时可以加 `--sim`。主控在动作边界把当前真实帧写入工作区的 `game/sim_state.json`，由桌面 Player 自行调用 `sim/dist` 下的本机可执行文件，模拟次数不限。
+
+主控复用相同的练习、开录、锁步和成绩核验流程。现实预算耗尽后主控停止接收游戏输入并保留续跑交接。使用 `--resume <运行目录>` 自动沿用桌面会话和原录像；若原预算已用完，须用 `--max-minutes` 指定大于已用时间的累计上限。普通 `--no-agent` 仍是调试工具服务。
+
 速通模式（单章或顺序试玩）可选用 Bridge 1.16.0 的 `practice_savestate`（Codex 为 `celeste_practice_savestate`），需要在游戏内加载 Speedrun Tool 3.29.2 或兼容版本。项目 1.44.0 起不设时间目标的速通也提供：没有开录这一步，整趟都是练习，随时可以存读档。`status` 查询两个内存槽，`save` 保存当前可操作帧，`load` 显式恢复同存档、同章同面的已存状态。读档使本趟计时变灰，Player 需要默认 observe，再提交使用新请求编号的模拟或新动作。正式开录后禁用工具的写入和恢复；Bridge 保持原生有效用时的判定。槽位属于当前 Bridge，退出游戏或重载 Bridge 后重新存档。练习死亡仍由 Player 决定是否读档。
 
 Speedrun Tool 的快捷键（存档、读档、清档、传送房间、刷出望远镜、切全屏等）自己读真实键盘与手柄，不看桥接写入的输入；接管期间桥接把"窗口有焦点"设为真，窗口在后台时手柄（包括虚拟手柄）也能触发它们。Bridge 1.22.1 起桥接接管期间（含冻结等待续跑时）停用 Speedrun Tool 的全部快捷键，交还控制后恢复；`practice_savestate` 走 Speedrun Tool 的 TAS 接口，不受影响。握手的 `speedrun_tool_hotkeys` 报告 `guarded`／`absent`／`unguarded`，旧桥接或没挂上时主控开跑前提醒一句。

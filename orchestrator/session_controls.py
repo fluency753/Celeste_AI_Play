@@ -41,6 +41,7 @@ class RuntimeCapabilities:
 
 class SessionControls:
     capabilities = RuntimeCapabilities()
+    external_transport = False
 
     def _begin_model_turn(self, **timing):
         if (not self.chat_only and not self.paused and self.metrics.playing
@@ -531,10 +532,17 @@ class SessionControls:
             self.metrics.refresh_wall_budget()
             self.control.heartbeat(paused=self.paused and not self.pausing,
                 phase="pausing" if self.pausing else "chatting" if self.turn_active else "idle",
-                session_id=self.session_id, chat_only=self.chat_only, note_control=True,
+                session_id=self.session_id, chat_only=self.chat_only, note_control=not self.external_transport,
                 **self._fast_status(),
                 **self._effort_status(), **self._goal_status(), **self._cutscene_status(), **self._chapter_status(), **self._sim_status(), **self._act_limit_status(), **self._chapter_reset_status(), **self._detour_status(), **self._bridge_reload_status(), **self._playback_status())
             await asyncio.sleep(.5)
+
+    def _applied_control(self, row, note, status):
+        if self.external_transport:
+            self.control.mark(row['id'], 'submitted', status)
+        else:
+            self.pending_messages.append({**row, 'text': note})
+            self.control.mark(row['id'], 'waiting', status + '，正在通知 agent')
 
     async def _controls(self):
         try:
@@ -542,6 +550,10 @@ class SessionControls:
                 await self._check_goal()
                 for row in self.control.pending():
                     try:
+                        if self.external_transport and row['kind'] in {'message', 'note', 'effort'}:
+                            raise ValueError('请在已绑定的桌面会话中发送消息或调整推理强度')
+                        if self.external_transport and row['kind'] == 'chapters':
+                            raise ValueError('正式桌面速通须保留本次指定的地图；要更换地图请开始新运行')
                         if row["kind"] in {"goal", "goal_clear", "stop"}:
                             if self.session is None or self.session.done:
                                 raise ValueError("当前未在试玩，不能修改停止目标")
@@ -560,8 +572,7 @@ class SessionControls:
                                     note = notification('goal', facts="用户更新了目标：" + describe_goal(goal) + "。停止条件由主控核验。", cfg=self.cfg)
                                 await self._check_goal()
                                 if not self.session.done:
-                                    self.pending_messages.append({**row, "text": note})
-                                    self.control.mark(row["id"], "waiting", "目标已生效，正在通知 agent")
+                                    self._applied_control(row, note, '目标已生效')
                                 else:
                                     self.control.mark(row["id"], "submitted", "目标条件已满足，正在保存录像")
                         elif row["kind"] == "chapters":
@@ -596,8 +607,7 @@ class SessionControls:
                                 configure(self.cfg, permissions)
                                 configure(self.session.cfg, permissions)
                             note = notification('action_permissions', facts='用户更新了' + permissions.instructions(experiments=getattr(self.session.cfg, 'play_scope', 'chapter') == 'visited'), cfg=self.cfg)
-                            self.pending_messages.append({**row, 'text': note})
-                            self.control.mark(row['id'], 'waiting', '章节重置策略已生效，正在通知 agent')
+                            self._applied_control(row, note, '章节重置策略已生效')
                         elif row['kind'] == 'detour':
                             if not self._detour_status()['detour_control']:
                                 raise ValueError('当前没有在单章或顺序范围内试玩，或会话未加载新版操作策略，不能修改计划外地图许可')
@@ -618,8 +628,8 @@ class SessionControls:
                                     permissions_note = '同时开启了返回地图权限。' + permissions.instructions()
                                 self.control.set_detour(allowed)
                                 self.cfg.allow_detour = self.session.cfg.allow_detour = allowed
-                            self.pending_messages.append({**row, 'text': notification('action_permissions', facts=notice(self.session.cfg, allowed, permissions_note, travel=bool(getattr(self.session, 'travel_tool', False))), cfg=self.cfg)})
-                            self.control.mark(row['id'], 'waiting', '计划外地图许可已生效，正在通知 agent')
+                            note = notification('action_permissions', facts=notice(self.session.cfg, allowed, permissions_note, travel=bool(getattr(self.session, 'travel_tool', False))), cfg=self.cfg)
+                            self._applied_control(row, note, '计划外地图许可已生效')
                         elif row['kind'] == 'playback':
                             if not self._playback_status()['playback_control']:
                                 raise ValueError('当前没有可切换的规划回放')
@@ -633,7 +643,7 @@ class SessionControls:
                                 setattr(self.cfg, snapshot['key'], snapshot['frames'])
                                 self.cfg.tuning = dict(self.session.cfg.tuning)
                             self.control.mark(row['id'], 'submitted', '动作帧数上限已生效，无需重启主控或录制')
-                            if snapshot['changed']:
+                            if snapshot['changed'] and not self.external_transport:
                                 self.pending_messages.append({**row, 'next_turn': True,
                                     'text': notification('act_limit', facts=f"单次 act 帧数范围：{snapshot['min_frames']}～{snapshot['frames']} 帧，配置项 {snapshot['key']}。"
                                                          '新范围优先于旧工具说明中的数字；自写推演和模拟额度未改变。', cfg=self.cfg)})
@@ -712,7 +722,8 @@ class SessionControls:
                             self.control.mark(row['id'],'submitted','剧情模式已更新，当前菜单操作完成后生效')
                             if self.session is not None:
                                 self.session.cfg.cutscene_mode=row['text']
-                                self.pending_messages.append({**row,'text':notification('cutscene_mode', facts='用户将剧情处理切换为 '+row['text']+'。agent模式下自行决定观看、推进、选择选项或跳过；不得用advance代选对话选项。', cfg=self.cfg)})
+                                if not self.external_transport:
+                                    self.pending_messages.append({**row,'text':notification('cutscene_mode', facts='用户将剧情处理切换为 '+row['text']+'。agent模式下自行决定观看、推进、选择选项或跳过；不得用advance代选对话选项。', cfg=self.cfg)})
                         elif row['kind'] == 'effort':
                             value=None if row['text']=='auto' else row['text']
                             if value is not None:
@@ -799,7 +810,7 @@ class SessionControls:
                             self.control.mark(row["id"], "waiting", "等待下一轮提交")
                             await self._interrupt_user()
                 self.control.heartbeat(paused=self.paused, phase="chatting" if self.turn_active else "idle",
-                    session_id=self.session_id, chat_only=self.chat_only, note_control=True,
+                    session_id=self.session_id, chat_only=self.chat_only, note_control=not self.external_transport,
                     **self._fast_status(),
                     **self._effort_status(), **self._goal_status(), **self._cutscene_status(), **self._chapter_status(), **self._sim_status(), **self._act_limit_status(), **self._chapter_reset_status(), **self._detour_status(), **self._bridge_reload_status(), **self._playback_status())
                 await asyncio.sleep(.1)
@@ -869,7 +880,7 @@ class SessionControls:
             recording_note = ('原录像继续' if (result.get('before') or {}).get('recording', {}).get('active')
                               else '原录制状态保持不变')
             self.control.mark(row['id'], 'submitted', f'桥接 {result.get("version")} 已接回，{recording_note}')
-            if not self.session.done:
+            if not self.session.done and not self.external_transport:
                 scene_note = ('游戏场景保持原对象与进度，未代按确认。' if result.get('scene_mode') == 'preserve' else
                               '当前房间经 Everest 正常重载，主控仍核验原存档与房间。')
                 self.pending_messages.append({**row, 'id': 'bridge_reload:' + str(row['id']), 'next_turn': True,
@@ -956,7 +967,7 @@ class SessionControls:
         self._fast_yield_requested=key
 
     def _effort_status(self):
-        return {'effort_control':True, 'interrupt_control': bool(getattr(self, 'supports_interrupt', False)),'effort':self.metrics.state.effort,
+        return {'effort_control':not self.external_transport, 'interrupt_control': bool(getattr(self, 'supports_interrupt', False)),'effort':self.metrics.state.effort,
                 'park_control': self._can_park(),
                 'effort_pending':self.metrics.state.effort_pending,'effort_manual':self.manual_effort,
                 'effort_levels':getattr(self, 'runtime_efforts', self.capabilities.effort_levels)}
@@ -975,7 +986,7 @@ class SessionControls:
     def _chapter_status(self):
         if self.session is None or not hasattr(self.session, "chapter_plan") or self.chat_only:
             return {"chapters_control": False}
-        return {"chapters_control": not self.session.done, "chapter_plan": self.session.chapter_plan()}
+        return {"chapters_control": not (self.session.done or self.external_transport), "chapter_plan": self.session.chapter_plan()}
 
     def _goal_status(self):
         if self.session is None or not hasattr(self.session, "goals"):

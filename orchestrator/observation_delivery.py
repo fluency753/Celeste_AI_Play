@@ -29,11 +29,12 @@ def observation_file(session, obs):
         return None
     level = obs.get('level') or {}
     collision = current_collision(obs)
+    root = session.workspace.as_posix() if getattr(getattr(session, 'cfg', None), 'external_player', None) else '/workspace'
     return {
         'encoding': 'workspace-files-v1', 'frame': obs.get('frame'),
         'sid': level.get('sid'), 'room': level.get('room'), 'snapshot_id': observation_id(obs),
         'snapshot_id_scope': 'geometry-cache',
-        'files': {'observation': '/workspace/game/latest_obs.json', 'last_tool': '/workspace/game/last_tool.json'},
+        'files': {'observation': f'{root}/game/latest_obs.json', 'last_tool': f'{root}/game/last_tool.json'},
         'collision': ({**{key: collision[key] for key in
                           ('scope', 'bounds', 'coverage', 'complete', 'geometryComplete')},
                        'object_count': len(collision['objects'])} if collision is not None else None),

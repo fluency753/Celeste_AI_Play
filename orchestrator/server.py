@@ -77,6 +77,16 @@ COMPACT_OBSERVE_DESCRIPTION = '''获取新观测{observe_collision_image}，可�
 
 
 def observation_tool_description(cfg, name):
+    if getattr(cfg, 'external_player', None):
+        if name == 'observe':
+            if cfg.sim:
+                path = (cfg.workspace_dir / 'game/sim_state.json').as_posix()
+                return OBSERVE_DESCRIPTION + f'当前帧可模拟时，状态写入 {path}，用于本机模拟器。'
+            return OBSERVE_DESCRIPTION
+        before, rest = ACT_DESCRIPTION.split('  retry：', 1)
+        return (before.replace('/workspace/', cfg.workspace_dir.as_posix() + '/')
+                + '  桌面 Player 在本机自行执行规划脚本，计划 JSON 不支持 retry。\nthought：'
+                + rest.split('thought：', 1)[1])
     from .prompt_environment import reference_path
     observation = reference_path(cfg, 'observation.md')
     actions = reference_path(cfg, 'actions.md')
@@ -137,6 +147,8 @@ def build_server(session: GameSession, study: KbStudy | None = None, *, catalog:
     from .sim_mode import agent_sim
     legacy_sim = agent_sim(session.cfg)
     ws_note = (AGENT_SIM_NOTE if legacy_sim else SIM_NOTE) if session.cfg.sim else WORKSPACE_NOTE
+    if getattr(session.cfg, 'external_player', None):
+        ws_note = ws_note.replace('/workspace/', session.workspace.as_posix() + '/')
     explore = is_explore(session.cfg)
     # 工具按模式注册（modes.game_tools）：narrate 所有模式都有；exit_level 只在直播模式（用户要求时退出关卡）；
     # cutscene 在探索、直播或 --cutscene-mode agent 时；simulate 只在探索模式开了限额短路线预测时。
@@ -162,7 +174,7 @@ def build_server(session: GameSession, study: KbStudy | None = None, *, catalog:
     session.reset_observation_delivery = reset_observation_delivery
 
     def observation_context(obs, *, force=False, compact=False):
-        files_enabled = workspace_capabilities(session.cfg).programs
+        files_enabled = bool(getattr(session.cfg, 'external_player', None)) or workspace_capabilities(session.cfg).programs
         context, file_context, candidate = delivery.prepare(
             session, obs, files_enabled=files_enabled, force=force, compact=compact)
         # Bridge entity IDs restart with the game process as well as on a bridge reload.
@@ -351,7 +363,8 @@ def build_server(session: GameSession, study: KbStudy | None = None, *, catalog:
         except Exception as exc:  # noqa: BLE001
             # 画图失败时游戏可能已经推进：照常返回结果，只少这张图（报错会让智能体以为没执行而重发同样的按键）
             journal.log_failure(exc, phase='render_collision')
-            content.append('（这次没有附碰撞图：画图失败；碰撞数据仍在 /workspace/game/latest_obs.json。）')
+            file_root = session.workspace.as_posix() if getattr(session.cfg, 'external_player', None) else '/workspace'
+            content.append(f'（这次没有附碰撞图：画图失败；碰撞数据仍在 {file_root}/game/latest_obs.json。）')
             return content
         if collision is not None:
             content.append(tagged(collision, 'collision'))
@@ -832,7 +845,8 @@ def build_server(session: GameSession, study: KbStudy | None = None, *, catalog:
             journal.log_failure(exc, phase='publish_narration')
         return [("已更新（控制台解说）。" if temp_thoughts else "已更新。") + (cut_note + "。" if cut_note else "")]
 
-    @server.tool(name="set_effort", description=SET_EFFORT_DESCRIPTION, structured_output=False)
+    @optional_tool(not getattr(session.cfg, 'external_player', None), name="set_effort",
+                   description=SET_EFFORT_DESCRIPTION, structured_output=False)
     async def set_effort(level: str, reason: str = "") -> list:
         journal.start_current()
         # 不推进游戏、不受准备阶段限制，也不开始计现实用时；耗时可以忽略

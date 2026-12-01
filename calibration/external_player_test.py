@@ -1,0 +1,281 @@
+import asyncio
+from contextlib import asynccontextmanager
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+import httpx2
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+
+from calibration.speedrun_attempt_test import CITY, SpeedrunBridge
+from orchestrator import run
+from orchestrator.control import RunControl
+from orchestrator.session_store import load_json
+
+
+THREAD = 'aaaabbbb-2222-3333-4444-555566667777'
+START = ['--agent', 'desktop-test', '--save', 'Speedrun', '--save-slot', '14', '--chapter', '1',
+         '--mode', 'speedrun', '--cutscene-mode', 'agent', '--skip-enter', '--no-hud', '--no-hud-mod',
+         '--speedrun-target-seconds', '49.079', '--mcp-port', '0', '--bridge-port', '47778']
+
+
+def parse(*arguments):
+    with patch.object(sys, 'argv', ['run', *arguments]):
+        return run.parse_args()
+
+
+class Capture:
+    def __init__(self, *_args, **_kwargs):
+        self.started = False
+        self._recovery_start = None
+        self.starts = 0
+        self.retained = False
+        self.acknowledge_start = None
+
+    def bind_run(self, _directory):
+        pass
+
+    def start(self, *, before_request):
+        if self.acknowledge_start:
+            self.acknowledge_start()
+        before_request()
+        self.started = True
+        self.starts += 1
+
+    def check_window(self):
+        pass
+
+    def segment_failed(self):
+        return None
+
+    def stop(self, **_kwargs):
+        self.started = False
+        return {'state': 'finished'}
+
+    def retain(self):
+        self.retained = True
+        return {'state': 'live'}
+
+
+class Bridge(SpeedrunBridge):
+    def call(self, command, **options):
+        reply = super().call(command, **options)
+        if command == 'hello':
+            reply['settings_menu_guard'] = True
+        if command == 'sim_state':
+            return {'state': {'frame': self.frame}}
+        return reply
+
+
+@asynccontextmanager
+async def mcp(port):
+    async with httpx2.AsyncClient(trust_env=False) as http:
+        async with streamable_http_client(f'http://127.0.0.1:{port}/mcp', http_client=http) as (read, write):
+            async with ClientSession(read, write) as client:
+                await client.initialize()
+                yield client
+
+
+class ExternalPlayerTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.enterContext(patch('orchestrator.config.REPO_ROOT', self.root))
+        self.cfg, self.args = parse(*START, '--external-player', THREAD)
+        self.cfg.thought_lead_s = 0
+        self.cfg.collision_image = 'off'
+        self.bridge = Bridge(start=(CITY, 'A'), slot=14, save='Speedrun')
+
+    async def wait_for(self, condition):
+        async with asyncio.timeout(8):
+            while not condition():
+                await asyncio.sleep(.02)
+
+    @asynccontextmanager
+    async def controller(self):
+        capture = Capture()
+        run_dir = self.root / 'run'
+        run_dir.mkdir()
+        with (patch('orchestrator.game_session.BridgeClient', return_value=self.bridge),
+              patch('orchestrator.run.Recorder', return_value=capture),
+              patch('orchestrator.run.ensure_obs', return_value=False) as ensure_obs):
+            task = asyncio.create_task(run.run_async(self.cfg, self.args, run_dir, None))
+            try:
+                await self.wait_for(lambda: self.cfg.mcp_port or task.done())
+                if task.done():
+                    await task
+                yield task, run_dir, capture, ensure_obs
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+    def test_requires_recording_and_does_not_promote_legacy_debug_service(self):
+        for options in (['--no-agent'], ['--external-player', THREAD, '--no-record'],
+                        ['--external-player', THREAD, '--max-minutes', 'nan']):
+            with self.subTest(options=options), patch('sys.stderr', new=io.StringIO()), self.assertRaises(SystemExit):
+                parse(*START, *options)
+        self.assertEqual(self.cfg.runtime, 'host')
+        self.assertEqual(self.cfg.engine, 'codex')
+        self.assertEqual(self.cfg.speedrun_target_ticks, 490_790_000)
+
+    async def test_http_formal_play_preserves_recording_and_strict_time_across_attempts(self):
+        dist = self.cfg.sim_dir
+        dist.mkdir(parents=True)
+        (dist / ('celeste-sim.exe' if os.name == 'nt' else 'celeste-sim')).touch()
+        self.cfg, self.args = parse(*START, '--external-player', THREAD, '--sim', '--collision-image', 'off')
+        self.cfg.thought_lead_s = 0
+        async with self.controller() as (task, directory, capture, obs):
+            async with mcp(self.cfg.mcp_port) as client:
+                tools = {tool.name for tool in (await client.list_tools()).tools}
+                self.assertIn('start_speedrun_recording', tools)
+                self.assertNotIn('set_effort', tools)
+                self.assertFalse(obs.called)
+                self.assertTrue((await client.call_tool('start_speedrun_recording', {})).is_error)
+
+                async def tool(name, arguments):
+                    response = await client.call_tool(name, arguments)
+                    self.assertFalse(response.is_error, response.content)
+                    return response.content
+
+                async def act(inputs=None, **options):
+                    return await tool('act', {'inputs': inputs, 'thought': '验证输入', **options})
+
+                async def enter_chapter():
+                    self.bridge.panel_target = (CITY, 'A')
+                    await act(['1,C'])
+                    await act(['1,C', '60'])
+                    self.assertEqual(self.bridge.state, 'level')
+
+                async def settle():
+                    await tool('cutscene', {'action': 'skip'})
+                    await act(['1,C'])
+                    self.assertEqual(self.bridge.state, 'select')
+
+                observation = await tool('observe', {})
+                self.assertIn((self.cfg.workspace_dir / 'game/latest_obs.json').as_posix(),
+                              '\n'.join(block.text for block in observation if block.type == 'text'))
+                self.assertEqual(load_json(self.cfg.workspace_dir / 'game/sim_state.json')['frame'], self.bridge.frame)
+
+                plan = self.cfg.workspace_dir / 'attempt.json'
+                plan.write_text('["1,R"]', encoding='utf-8')
+                self.bridge.ticks = 490_000_000
+                await act(plan_file=str(plan))
+                self.assertEqual(self.bridge.step_speed, 4)
+                await settle()
+                await tool('start_speedrun_recording', {})
+                await tool('start_speedrun_recording', {})
+                self.assertEqual(capture.starts, 1)
+                obs.assert_called_once()
+                await enter_chapter()
+                denied = await client.call_tool('practice_savestate', {'action': 'load', 'slot': 1})
+                self.assertIn('正式录像', denied.content[0].text)
+                self.bridge.captured_head = True
+                self.bridge.ticks = 490_790_000
+                await act(['1,R'])
+                self.assertEqual(self.bridge.step_speed, 1)
+                await settle()
+                self.assertTrue(capture.started)
+                self.assertFalse(task.done())
+                await enter_chapter()
+                self.bridge.captured_head = True
+                self.bridge.ticks = 490_789_999
+                await act(['1,R'])
+                await settle()
+            result = await asyncio.wait_for(task, 8)
+            self.assertTrue(result['completed'])
+            self.assertEqual(result['splits'][0]['ticks'], 490_789_999)
+            self.assertEqual(result['recording']['state'], 'finished')
+            self.assertEqual(load_json(directory/'run_state.json')['external_player'], THREAD)
+
+    async def test_pause_resume_and_budget_cutoff_use_the_desktop_run(self):
+        self.args.start_paused = True
+        self.bridge.state = 'select'
+        async with self.controller() as (task, directory, capture, obs):
+            async with mcp(self.cfg.mcp_port) as client:
+                denied = await client.call_tool('act', {'inputs': ['1,R'], 'thought': '验证暂停拦截'})
+                self.assertIn('暂停', denied.content[0].text)
+                self.assertFalse(self.bridge.steps)
+                control = RunControl(directory)
+                control.enqueue('resume', '')
+                await self.wait_for(lambda: not control.pending())
+                result = await client.call_tool('observe', {'detail': 'time'})
+                self.assertFalse(result.is_error)
+                clock = json.loads(result.content[0].text)['real']
+                self.assertTrue(clock['playing'])
+                self.assertGreater(clock['remaining_seconds'], 0)
+                self.assertFalse((await client.call_tool('start_speedrun_recording', {})).is_error)
+                self.cfg.max_minutes = 0
+            summary = await asyncio.wait_for(task, 8)
+            self.assertEqual(summary['stop_reason'], '现实时间预算用完')
+            self.assertEqual(summary['wall_budget_remaining_s'], 0)
+            self.assertFalse(summary['completed'])
+            self.assertFalse(summary['user_stopped'])
+            self.assertFalse(summary['game_released'])
+            self.assertEqual(capture.starts, 1)
+            self.assertTrue(capture.retained)
+            obs.assert_called_once()
+            resume = ['--agent', self.cfg.agent, '--save', self.cfg.save, '--resume', str(directory)]
+            restored, _ = parse(*resume, '--max-minutes', '10')
+            self.assertEqual((restored.external_player, restored.bridge_port, restored.mcp_port, restored.speedrun_target_ticks),
+                             (THREAD, 47778, self.cfg.mcp_port, 490_790_000))
+
+    async def test_deadline_while_obs_is_opening_refuses_capture_and_waits_for_reply(self):
+        self.bridge.state = 'select'
+        entered, resume_start = threading.Event(), threading.Event()
+
+        def pause_capture_start():
+            entered.set()
+            if not resume_start.wait(5):
+                raise TimeoutError('test failed to release capture startup')
+
+        async with self.controller() as (task, _, capture, _):
+            capture.acknowledge_start = pause_capture_start
+            async with mcp(self.cfg.mcp_port) as client:
+                opening = asyncio.create_task(client.call_tool('start_speedrun_recording', {}))
+                try:
+                    await self.wait_for(entered.is_set)
+                    self.cfg.max_minutes = 0
+                    await asyncio.sleep(.2)
+                    self.assertFalse(task.done())
+                finally:
+                    resume_start.set()
+                response = await asyncio.wait_for(opening, 5)
+                self.assertTrue(response.is_error)
+                self.assertIn('现实时间预算已用完', response.content[0].text)
+            summary = await asyncio.wait_for(task, 8)
+            self.assertEqual(summary['stop_reason'], '现实时间预算用完')
+            self.assertEqual(capture.starts, 0)
+
+    async def test_listener_starts_gated_and_service_failure_retains_capture(self):
+        serve = run.http_service
+        listener = None
+        self.bridge.state = 'select'
+
+        @asynccontextmanager
+        async def inspect_startup(*args, **kwargs):
+            nonlocal listener
+            async with serve(*args, **kwargs) as service:
+                listener = service.task
+                async with mcp(service.port) as client:
+                    response = await client.call_tool('start_speedrun_recording', {})
+                    self.assertIn('正在接回游戏与录像', response.content[0].text)
+                yield service
+
+        with patch.object(run, 'http_service', inspect_startup):
+            async with self.controller() as (task, directory, capture, _):
+                async with mcp(self.cfg.mcp_port) as client:
+                    self.assertFalse((await client.call_tool('start_speedrun_recording', {})).is_error)
+                listener.cancel()
+                with self.assertRaisesRegex(RuntimeError, '工具服务提前退出'):
+                    await asyncio.wait_for(task, 8)
+                self.assertTrue(capture.retained)
+                self.assertFalse(load_json(directory / 'summary.json')['game_released'])

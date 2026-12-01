@@ -38,6 +38,8 @@ _CAPABILITIES = {
 
 
 def workspace_capabilities(cfg) -> WorkspaceCapabilities:
+    if getattr(cfg, 'external_player', None):
+        return WorkspaceCapabilities('host', True, True, None)
     key = (getattr(cfg, 'engine', 'claude'), getattr(cfg, 'runtime', 'container'))
     try:
         return _CAPABILITIES[key]
