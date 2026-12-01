@@ -115,6 +115,8 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
     player.add_argument("--no-agent", action="store_true", help="不启动智能体，只运行工具服务直到 Ctrl+C")
     player.add_argument('--external-player', metavar='THREAD_ID',
                         help='让已有的本机 Codex 桌面会话经 MCP 执行正式限时速通，由主控计预算、录制并核验成绩')
+    ap.add_argument('--external-player-wake', action=argparse.BooleanOptionalAction, default=None,
+                    help='Windows 桌面速通：按继续时唤起原会话，确认模型开跑后才计时')
     ap.add_argument("--autocompact", help="上下文自动压缩的窗口大小：auto，或 100000~1000000 的 token 数。不写时依次取模型档案（providers.json 模型行）、提供方的设置，开了节省上下文时用 500000，否则用 Claude Code 默认；续跑沿用原运行显式设的值")
     ap.add_argument("--no-study", action="store_true", help="跳过开始前的读知识库阶段（调试用）")
     ap.add_argument("--study-minutes", type=float, default=60.0,
@@ -439,6 +441,10 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
     cfg.runtime = args.runtime
     cfg.engine = args.engine or (previous["state"].get("engine", "claude") if previous else "claude")
     cfg.external_player = external_player
+    cfg.external_player_wake = (bool(previous and previous['state'].get('external_player_wake'))
+                                if args.external_player_wake is None else args.external_player_wake)
+    if cfg.external_player_wake and (not cfg.external_player or os.name != 'nt'):
+        ap.error('--external-player-wake 需要 Windows 上已有的 --external-player 会话')
     if cfg.external_player:
         if not math.isfinite(cfg.max_minutes) or cfg.max_minutes <= 0:
             ap.error('桌面速通需要大于零且有限的现实时间预算')
@@ -796,6 +802,7 @@ def write_run_state(run_dir: Path, cfg: RunConfig, session_id: str | None, previ
     state['kb_required'] = dict(cfg.kb_required)
     if cfg.external_player:
         state['external_player'] = cfg.external_player
+        state['external_player_wake'] = cfg.external_player_wake
     from .model_profile import profile_state
     state.update(profile_state(cfg))
     if getattr(cfg, '_machine_settings_origin', None):

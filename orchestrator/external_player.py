@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import time
 
+from .run_log import log_exception
 from .session_controls import SessionControls
 
 
@@ -19,7 +20,11 @@ class ExternalPlayer(SessionControls):
         self.retain_for_resume = False
         self.ready = False
         self.budget_reached = False
-        self._init_controls(start_paused=start_paused)
+        self.desktop = self.wake_task = None
+        if getattr(cfg, 'external_player_wake', False):
+            from .desktop_wake import DesktopWake
+            self.desktop = DesktopWake(cfg.external_player, cfg.workspace_dir, run_dir)
+        self._init_controls(start_paused=start_paused or self.desktop is not None)
         self.action_lock = session.tool_lock
         session.external_tool_guard = self._tool_guard
         session.wall_budget_expired = self._deadline_reached
@@ -41,7 +46,57 @@ class ExternalPlayer(SessionControls):
 
     async def _interrupt_user(self):
         # The desktop owns its turn. SessionControls still closes the game gate and waits for its tool lock.
-        pass
+        if self.wake_task is not None:
+            self.wake_cancelled = True
+            self.wake_task.cancel()
+
+    async def _resume_control(self, row):
+        if self.desktop is None or not self.paused:
+            await super()._resume_control(row)
+            return
+        if self.wake_task is not None:
+            raise ValueError('正在等待原桌面会话启动，请勿重复继续')
+        self.control.mark(row['id'], 'waiting', '等待原桌面会话启动，预算保持暂停')
+        self.wake_action = row['id']
+        self.wake_cancelled = False
+        self.wake_observed = False
+        self.wake_task = asyncio.create_task(self.desktop.start())
+
+    async def _sync_desktop(self):
+        if self.wake_task is None and self.paused:
+            return
+        try:
+            active = await self.desktop.active_turn()
+        except (RuntimeError, OSError) as exc:
+            active = False
+            log_exception('[run] 无法读取桌面轮次状态', exc, stack=False)
+        if (active and self.wake_task is not None and not self.wake_observed and not self.wake_cancelled
+                and not self.stop_requested and not self.pausing):
+            self._resume_play()
+            self.wake_observed = True
+            self.control.mark(self.wake_action, 'submitted', '已确认原桌面会话开始，恢复计时')
+        if self.wake_task is not None and self.wake_task.done():
+            task, self.wake_task = self.wake_task, None
+            try:
+                task.result()
+                if not self.wake_observed:
+                    raise ValueError('桌面会话当前没有运行的轮次，预算保持暂停')
+            except asyncio.CancelledError:
+                if not self.wake_observed:
+                    self.control.mark(self.wake_action, 'error', '已取消唤起，预算保持暂停')
+            except TimeoutError:
+                if not self.wake_observed:
+                    self.control.mark(self.wake_action, 'error', '未在时限内确认桌面会话开始，预算保持暂停')
+            except Exception as exc:
+                if self.wake_observed:
+                    log_exception('[run] 桌面唤起后清理队列失败', exc)
+                else:
+                    self.control.mark(self.wake_action, 'error', str(exc))
+        if not self.paused and not active:
+            self.paused = True
+            self.pause_at = time.monotonic()
+            self.metrics.pause()
+            self.metrics.update(status='paused')
 
     def _can_park(self):
         return False
@@ -54,7 +109,7 @@ class ExternalPlayer(SessionControls):
     async def run(self, web_task):
         if self.paused:
             self.pause_at = time.monotonic()
-            self.metrics.pause()
+            self.metrics.pause(since=self.metrics._t0 if self.desktop is not None else None)
             self.metrics.update(status='paused')
         self.metrics.track_wall_budget(self._remaining)
         self.control_task = asyncio.create_task(self._controls())
@@ -83,6 +138,8 @@ class ExternalPlayer(SessionControls):
                             return self.stop_reason
                         self.retain_for_resume = True
                         return '现实时间预算用完'
+                if self.desktop is not None:
+                    await self._sync_desktop()
                 if not self.paused and (gone := self.session.game_exit_notice()):
                     self._agent_pause(gone, kind='error', category='external_dependency')
                 await asyncio.sleep(.1)
@@ -96,6 +153,9 @@ class ExternalPlayer(SessionControls):
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            if self.wake_task is not None:
+                self.wake_task.cancel()
+                await asyncio.gather(self.wake_task, return_exceptions=True)
             async with self.action_lock:
                 await asyncio.to_thread(self._wait_for_bridge_boundary)
             self.metrics.pause()

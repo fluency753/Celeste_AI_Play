@@ -544,6 +544,23 @@ class SessionControls:
             self.pending_messages.append({**row, 'text': note})
             self.control.mark(row['id'], 'waiting', status + '，正在通知 agent')
 
+    def _resume_play(self):
+        was_paused = self.paused
+        if self.pause_at is not None and not getattr(self, 'model_waiting', False):
+            self.paused_seconds += time.monotonic() - self.pause_at
+            self.pause_at = None
+            self.metrics.resume(quota=False)
+        self.paused = False
+        if was_paused:
+            from .pause_callback import owner
+            owner(self.cfg, self.run_dir).resumed()
+            if not self.external_transport:
+                self.resume_notice = notification('resume', facts='用户已恢复试玩；任务范围、权限和停止条件未改变。', cfg=self.cfg)
+
+    async def _resume_control(self, row):
+        self._resume_play()
+        self.control.mark(row['id'], 'submitted', '已继续试玩')
+
     async def _controls(self):
         try:
             while True:
@@ -771,17 +788,7 @@ class SessionControls:
                                 raise ValueError('桥接重载尚未接回，请先重试重载；不能直接恢复游戏输入')
                             if self.chat_only:
                                 raise ValueError("本次试玩已经完成。当前只能聊天，开始新试玩需要另行指定目标。")
-                            was_paused = self.paused
-                            if self.pause_at is not None and not getattr(self, 'model_waiting', False):
-                                self.paused_seconds += time.monotonic() - self.pause_at
-                                self.pause_at = None
-                                self.metrics.resume(quota=False)
-                            self.paused = False
-                            if was_paused:
-                                from .pause_callback import owner
-                                owner(self.cfg, self.run_dir).resumed()
-                                self.resume_notice = notification('resume', facts='用户已恢复试玩；任务范围、权限和停止条件未改变。', cfg=self.cfg)
-                            self.control.mark(row["id"], "submitted", "已继续试玩")
+                            await self._resume_control(row)
                     except Exception as exc:
                         self.control.mark(row["id"], "error", str(exc))
                     finally:

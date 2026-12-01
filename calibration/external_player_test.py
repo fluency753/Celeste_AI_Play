@@ -284,3 +284,42 @@ class ExternalPlayerTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.wait_for(task, 8)
                 self.assertTrue(capture.retained)
                 self.assertFalse(load_json(directory / 'summary.json')['game_released'])
+
+    async def test_desktop_wake_gates_budget_until_turn_starts_and_pauses_at_idle(self):
+        started = asyncio.Event()
+        active = None
+
+        class Desktop:
+            def __init__(self, *_args):
+                self.calls = 0
+
+            async def start(self):
+                self.calls += 1
+                await started.wait()
+                return active
+
+            async def active_turn(self):
+                return active
+
+        self.cfg.external_player_wake = True
+        desktop = Desktop()
+        with patch('orchestrator.desktop_wake.DesktopWake', return_value=desktop):
+            async with self.controller() as (task, directory, _, _):
+                control = RunControl(directory)
+                control.enqueue('resume', '')
+                await self.wait_for(lambda: desktop.calls == 1)
+                control.enqueue('resume', '')
+                await self.wait_for(lambda: not control.pending())
+                self.assertEqual(desktop.calls, 1)
+                self.assertTrue(control.snapshot()['paused'])
+                self.assertEqual(load_json(directory / 'metrics.json')['wall_budget_remaining_s'], self.cfg.budget_seconds)
+                active = 'current-turn'
+                started.set()
+                await self.wait_for(lambda: not control.snapshot()['paused'])
+                async with mcp(self.cfg.mcp_port) as client:
+                    response = await client.call_tool('observe', {'detail': 'time'})
+                    self.assertIn('remaining_seconds', json.loads(response.content[0].text)['real'])
+                active = False
+                await self.wait_for(lambda: control.snapshot()['paused'])
+                control.enqueue('stop', '')
+                await asyncio.wait_for(task, 8)

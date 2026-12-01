@@ -651,6 +651,8 @@ python -m orchestrator.run --agent <agent> --save <存档名> --save-slot <槽�
 
 主控复用相同的练习、开录、锁步和成绩核验流程。现实预算耗尽后主控停止接收游戏输入并保留续跑交接。使用 `--resume <运行目录>` 自动沿用桌面会话和原录像；若原预算已用完，须用 `--max-minutes` 指定大于已用时间的累计上限。普通 `--no-agent` 仍是调试工具服务。
 
+Windows 上加 `--external-player-wake` 可由控制台的「继续」唤起原 Codex 桌面会话。主控启动后先暂停待命；用户点击「继续」才向空闲的原会话提交一条固定的试玩启动指令。确认桌面轮次开始后再开放游戏操作和恢复计时。轮次结束、启动失败或超时均保持或恢复暂停。已有活动轮次时复用该轮，已有其他排队输入时保持暂停并报告。此选项需要支持 `codex://threads/wake/` 的桌面版及可读取本机 JSONL 会话记录的 Codex CLI。
+
 速通模式（单章或顺序试玩）可选用 Bridge 1.16.0 的 `practice_savestate`（Codex 为 `celeste_practice_savestate`），需要在游戏内加载 Speedrun Tool 3.29.2 或兼容版本。项目 1.44.0 起不设时间目标的速通也提供：没有开录这一步，整趟都是练习，随时可以存读档。`status` 查询两个内存槽，`save` 保存当前可操作帧，`load` 显式恢复同存档、同章同面的已存状态。读档使本趟计时变灰，Player 需要默认 observe，再提交使用新请求编号的模拟或新动作。正式开录后禁用工具的写入和恢复；Bridge 保持原生有效用时的判定。槽位属于当前 Bridge，退出游戏或重载 Bridge 后重新存档。练习死亡仍由 Player 决定是否读档。
 
 Speedrun Tool 的快捷键（存档、读档、清档、传送房间、刷出望远镜、切全屏等）自己读真实键盘与手柄，不看桥接写入的输入；接管期间桥接把"窗口有焦点"设为真，窗口在后台时手柄（包括虚拟手柄）也能触发它们。Bridge 1.22.1 起桥接接管期间（含冻结等待续跑时）停用 Speedrun Tool 的全部快捷键，交还控制后恢复；`practice_savestate` 走 Speedrun Tool 的 TAS 接口，不受影响。握手的 `speedrun_tool_hotkeys` 报告 `guarded`／`absent`／`unguarded`，旧桥接或没挂上时主控开跑前提醒一句。
