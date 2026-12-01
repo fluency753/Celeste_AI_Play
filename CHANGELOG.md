@@ -4,6 +4,9 @@
 
 ## 2026-12-02
 
+- **项目 1.52.3 / Bridge 1.22.2：Speedrun Tool 3.29.7 上接管期间重新停用它的快捷键。** Speedrun Tool 3.29.7（要求 Everest 1.6696 起）把快捷键改由 `Other.HotkeyManager` 处理，原来挂钩的 `Hotkeys_Rebase.Update(Scene)` 没有了：在 Everest 6722 ultra + Speedrun Tool 3.29.7 上，Bridge 1.22.1 加载时记下"hotkey gate … was not found"，握手报告 `speedrun_tool_hotkeys: unguarded`，接管期间手柄或键盘又能触发读档、传送房间、刷出望远镜（2026-11-22 那类事故）。现在按版本找门闸：3.29.7 起挂 `HotkeyManager.CanInvoke(Scene)`（有快捷键按下时它决定能不能触发，CelesteTAS 运行时同样返回 false），旧版仍挂 `Hotkeys_Rebase.Update(Scene)`；接管期间返回 false，交还控制后照常。`practice_savestate` 走 TAS 接口，不受影响。主控开跑前的提醒注明 3.29.7 起需要 Bridge 1.22.2。Runtime 不变，游戏开着、没有主控时可空闲维护热重载。
+  验证：在用户电脑上反编译 Speedrun Tool 3.29.7 核对门闸与调用方式；旧 Bridge 1.22.1 在该版本上握手为 `unguarded`（`practice_savestate` 仍可用）。回归更新后在旧代码上失败。
+
 - **项目 1.52.2：读桌面会话记录时跳过格式不同的行。** 主控逐行读取桌面 Codex 的会话记录来确认轮次、工具活动和公开回复。原来遇到合法 JSON 但形状不同的行（不是对象、缺 `payload` 或它不是对象、`item` 不是对象、公开回复的 `content` 不是列表等）会抛出异常，主控因此整体异常退出（保留续跑）。现在这类行直接跳过，其余记录照常统计。主控下次启动生效，Bridge、Runtime 与镜像不变。
   验证：新增回归（混入多种异常行后，轮次结束、公开回复与工具活动仍正确），在旧代码上失败；`desktop_wake_test` 全部通过，启动器文件版本 1.52.2。
 

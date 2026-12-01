@@ -16,6 +16,7 @@ class HotkeyNoticeTests(unittest.TestCase):
         self.assertIsNone(speedrun_tool_hotkey_notice({'speedrun_tool_hotkeys': 'absent'}))
         self.assertIn('1.22.1', speedrun_tool_hotkey_notice({}))
         self.assertIn('没能在接管期间停用', speedrun_tool_hotkey_notice({'speedrun_tool_hotkeys': 'unguarded'}))
+        self.assertIn('1.22.2', speedrun_tool_hotkey_notice({'speedrun_tool_hotkeys': 'unguarded'}))
 
     def test_preflight_prints_the_notice(self):
         from orchestrator import bridge_requirements
@@ -37,8 +38,10 @@ class BridgeGuardSourceTests(unittest.TestCase):
 
     def test_bridge_wraps_the_speedrun_tool_hotkey_gate_while_active(self):
         source = (ROOT / 'game-bridge/Source/SpeedrunToolHotkeys.cs').read_text(encoding='utf-8')
-        self.assertIn('"Celeste.Mod.SpeedrunTool.Other.Hotkeys_Rebase"', source)
-        self.assertIn('GetMethod("Update"', source)
+        # Speedrun Tool 3.29.7 moved the gate to HotkeyManager.CanInvoke(Scene); 3.29.6 and older use Hotkeys_Rebase.Update(Scene).
+        self.assertIn('("Celeste.Mod.SpeedrunTool.Other.HotkeyManager", "CanInvoke")', source)
+        self.assertIn('("Celeste.Mod.SpeedrunTool.Other.Hotkeys_Rebase", "Update")', source)
+        self.assertIn('GetMethod(method,', source)
         self.assertRegex(source, r'bool enabled = orig\(scene\);\s*return enabled && !Bridge\.Active;')
         bridge = (ROOT / 'game-bridge/Source/Bridge.cs').read_text(encoding='utf-8')
         self.assertIn('w.WriteString("speedrun_tool_hotkeys", SpeedrunToolHotkeys.State);', bridge)
