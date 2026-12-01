@@ -102,6 +102,11 @@ class ExternalPlayerTests(unittest.IsolatedAsyncioTestCase):
     @asynccontextmanager
     async def controller(self):
         capture = Capture()
+        # The fake recorder never runs an encoder. Supply a path for production's
+        # ffmpeg resolution so this fixture also works on runners without ffmpeg.
+        ffmpeg = self.root / 'fixture-ffmpeg'
+        ffmpeg.touch()
+        self.args.ffmpeg = str(ffmpeg)
         run_dir = self.root / 'run'
         run_dir.mkdir()
         with (patch('orchestrator.game_session.BridgeClient', return_value=self.bridge),
