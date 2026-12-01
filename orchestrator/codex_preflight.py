@@ -5,6 +5,7 @@ import sys
 from .codex_container import CodexLoginRequired
 from .codex_recovery import requires_login
 from .codex_rpc import CodexRPC, CodexRPCError
+from .execution import execution_environment
 
 
 async def verify_model(cfg, container, directory):
@@ -15,17 +16,17 @@ async def verify_model(cfg, container, directory):
         if method == 'turn/completed' and thread_id and params.get('threadId') == thread_id:
             completed.put_nowait(params['turn'])
 
-    rpc = CodexRPC(directory, on_event=event, container=container)
+    environment = execution_environment(cfg)
+    rpc = CodexRPC(directory, on_event=event, container=container, placement=environment)
     try:
         async with asyncio.timeout(75):
             await rpc.start()
-            params = {'ephemeral': True, 'cwd': '/tmp', 'permissions': 'celeste-read',
-                      'approvalPolicy': 'never', 'selectedCapabilityRoots': [],
+            params = {**environment.codex_thread(cfg, preflight=True), 'ephemeral': True, 'selectedCapabilityRoots': [],
                       'baseInstructions': 'This is a connection check. Reply only OK. Do not use tools.'}
             if cfg.model:
                 params['model'] = cfg.model
             started = await rpc.request('thread/start', params)
-            if (started.get('activePermissionProfile') or {}).get('id') != 'celeste-read':
+            if not environment.verify_codex_thread(params, started):
                 raise RuntimeError('Codex 未采用预检所需的只读权限')
             thread_id = started['thread']['id']
             turn = await rpc.request('turn/start', {'threadId': thread_id, 'effort': cfg.effort,

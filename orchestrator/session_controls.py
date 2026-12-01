@@ -13,6 +13,7 @@ from dataclasses import dataclass
 
 from .control import RunControl
 from .button_prompts import notification
+from .play_lifecycle import PlayLifecycle
 from .token_drift import TOKEN_CHANGES, token_observe_notice
 from .run_log import log_exception
 
@@ -39,7 +40,7 @@ class RuntimeCapabilities:
     effort_levels: tuple[str, ...] | None = None
 
 
-class SessionControls:
+class SessionControls(PlayLifecycle):
     capabilities = RuntimeCapabilities()
     external_transport = False
 
@@ -569,8 +570,6 @@ class SessionControls:
                     try:
                         if self.external_transport and row['kind'] in {'message', 'note', 'effort'}:
                             raise ValueError('请在已绑定的桌面会话中发送消息或调整推理强度')
-                        if self.external_transport and row['kind'] == 'chapters':
-                            raise ValueError('正式桌面速通须保留本次指定的地图；要更换地图请开始新运行')
                         if row["kind"] in {"goal", "goal_clear", "stop"}:
                             if self.session is None or self.session.done:
                                 raise ValueError("当前未在试玩，不能修改停止目标")
@@ -600,8 +599,8 @@ class SessionControls:
                                 note = await asyncio.to_thread(self.session.set_plan, data["segments"])
                             else:
                                 note = await asyncio.to_thread(self.session.set_chapter_queue, data.get("queue", []))
-                            self.pending_messages.append({**row, "text": notification('chapters', facts=note, cfg=self.cfg)})
-                            self.control.mark(row["id"], "waiting", "要通关的范围已更新，正在通知 agent")
+                            self._applied_control(row, notification('chapters', facts=note, cfg=self.cfg),
+                                                  '要通关的范围已更新')
                         elif row['kind'] == 'bridge_reload':
                             await self._reload_bridge(row)
                         elif row['kind'] in {'chapter_reset', 'action_permissions'}:

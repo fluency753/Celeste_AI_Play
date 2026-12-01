@@ -21,11 +21,10 @@ from .session_store import load_json, write_json
 from .navigation import ChapterNavigation
 from .action_policy import BLOCK_STOPS
 from .detour import OFFICIAL_MAPS, enabled as detour_enabled, map_label
-from .execution import workspace_capabilities
+from .execution import execution_environment, workspace_capabilities, workspace_reference
 from .collision_snapshot import current_collision, collision_summary
 from .collision_view import render_collision_view
 from .observation import enrich_obs, fmt_ticks, skip_opportunity_hint
-from .sandbox import run_program
 from .goals import GoalManager
 from .modes import act_frame_cap, act_frame_min, is_explore
 from .token_menu import TokenMenu, TokenMenuBoundary
@@ -293,8 +292,9 @@ class RequestTicket:
     thought lead) happens before the first input, so validity is checked there.
     Once input has started, the rest of the same request keeps its executed range.
     """
-    def __init__(self, check, call_id=None):
+    def __init__(self, check, call_id=None, *, trusted_program=False):
         self.check, self.started, self.call_id = check, False, call_id
+        self.trusted_program = trusted_program
 
     def refused(self):
         return None if self.started else self.check()
@@ -1651,12 +1651,15 @@ class GameSession:
             # 每次尝试都要由智能体自己想过、带一句新的思考语句发起，所以不自动重试
             plan = replace(plan, retry=None)
             pre_notes.append("本次运行关闭了自动重试，计划里的 retry 被忽略")
-        if plan.retry and not self.container:
-            raise ActError("本次运行不能自动重试（没有智能体容器），请去掉计划里的 retry")
+        environment = execution_environment(self.cfg)
+        if plan.retry and not environment.can_run_program(self.container):
+            raise ActError("当前执行环境不能运行自动重试程序，请去掉计划里的 retry")
+        if plan.retry and environment.local_files and not getattr(REQUEST_TICKET.get(), 'trusted_program', False):
+            raise ActError('本机计划重算需要主控验证调用来源。请在当前执行器自行运行重算程序，或配置受信的本机工具连接。')
         plan_path = None
         if plan_file:
             rel = self._plan_path(plan_file).relative_to(self.workspace.resolve())
-            plan_path = "/workspace/" + rel.as_posix()   # 容器里看到的路径
+            plan_path = workspace_reference(self.cfg, self.workspace, *rel.parts)
 
         # 冻结在智能体调用 act 时结束：先算好僵直（不含等规划回放放完、等 HUD 换思考的时间）
         stiff_stats, self.replay_stiffness = (getattr(self, 'replay_stiffness', None) or self.freeze_stats()), None
@@ -1693,9 +1696,10 @@ class GameSession:
                 "deviation": result.get("deviation"), "events": result.get("events"),
                 "consumed": result["consumed"], "planned": result["planned"],
             })
-            program = run_program(self.container, retry.command, retry.timeout_s, env={
+            program = environment.run_program(self.workspace, self.container, retry.command, retry.timeout_s, env={
                 "CELESTE_RETRY_ATTEMPT": attempt, "CELESTE_RETRY_REASON": reason,
-                "CELESTE_RETRY_FILE": "/workspace/game/retry.json", "CELESTE_PLAN_FILE": plan_path,
+                "CELESTE_RETRY_FILE": workspace_reference(self.cfg, self.workspace, 'game', 'retry.json'),
+                "CELESTE_PLAN_FILE": plan_path,
             })
             self.metrics.add(retries=1, replan_s=program.seconds)
             record = {"kind": "replan", "attempt": attempt, "reason": reason, "seconds": round(program.seconds, 2),
@@ -2677,11 +2681,10 @@ class GameSession:
                 'game_process_id':values.get('game_epoch'),
                 'bridge_elapsed_seconds':frame/60 if frame is not None else None,
                 'chapter_elapsed_seconds':ticks/10_000_000 if ticks is not None else None},
-                'real':{'elapsed_seconds':values['elapsed'], 'playing':self.metrics.playing},
+                'real':{'elapsed_seconds':values['elapsed'], 'playing':self.metrics.playing,
+                        'budget_seconds':self.cfg.budget_seconds,
+                        'remaining_seconds':max(0.0, self.cfg.budget_seconds - values['elapsed'])},
                 'goal':self.goals.time_status(values)}
-            if getattr(self.cfg, 'external_player', None):
-                result['real'].update(budget_seconds=self.cfg.budget_seconds,
-                                      remaining_seconds=max(0.0, self.cfg.budget_seconds - values['elapsed']))
             target_ticks = self.speedrun_target_ticks
             summit_epilogue = getattr(self.cfg, 'speedrun_summit_epilogue', False)
             if summit_epilogue and self.piece == Piece(8):

@@ -42,7 +42,9 @@ class TimeQueryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data['game']['bridge_elapsed_seconds'],10)
         self.assertEqual(data['game']['chapter_elapsed_seconds'],2)
         self.assertEqual(data['game']['sample'],'cached_observation_or_progress')
-        self.assertEqual(data['real'],{'elapsed_seconds':0,'playing':False})
+        budget = self.session.cfg.budget_seconds
+        self.assertEqual(data['real'], {'elapsed_seconds': 0, 'playing': False,
+                                       'budget_seconds': budget, 'remaining_seconds': budget})
         self.assertEqual(data['goal']['time_conditions'],[])
         self.assertFalse(self.metrics.playing)
         self.session.client.call.assert_not_called()

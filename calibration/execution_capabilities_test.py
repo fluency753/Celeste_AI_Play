@@ -1,5 +1,6 @@
 """Workspace permissions follow real tool dispatch, not model-client placement."""
 import sys
+import os
 import itertools
 import json
 import tempfile
@@ -10,11 +11,61 @@ from unittest.mock import AsyncMock, patch
 
 from orchestrator.config import RunConfig
 from orchestrator import kb_access
-from orchestrator.execution import workspace_capabilities
+from orchestrator.execution import execution_environment, workspace_capabilities
 from orchestrator.prompting import prompt_parts, play_prompt
 
 
 class WorkspaceCapabilityTests(unittest.TestCase):
+    def test_host_retry_uses_workspace_and_does_not_inherit_controller_secrets(self):
+        from orchestrator.sandbox import run_host_program
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {'CELESTE_TEST_SECRET': 'private'}):
+            command = ("if ($env:CELESTE_TEST_SECRET) { exit 3 }; Set-Content -LiteralPath result.txt -Value $env:CELESTE_PLAN_FILE"
+                       if os.name == 'nt' else 'test -z "$CELESTE_TEST_SECRET" && printf %s "$CELESTE_PLAN_FILE" > result.txt')
+            result = run_host_program(Path(folder), command, 5, env={'CELESTE_PLAN_FILE': '计划 file.json'})
+            self.assertTrue(result.ok, result.stderr)
+            self.assertEqual((Path(folder)/'result.txt').read_text(encoding='utf-8').strip(), '计划 file.json')
+    def test_managed_host_launch_and_preview_select_the_same_environment(self):
+        from orchestrator.launch_options import build, config_for
+        from orchestrator.run import parse_args
+
+        options = {'engine': 'codex', 'agent': 'native', 'runtime': 'env:host', 'mode': 'explore',
+                   'model': 'fixture', 'effort': 'medium', 'sim': False,
+                   'save': {'name': 'test', 'slot': 10, 'create': False}}
+        with patch.object(sys, 'argv', ['run', *build(options)]):
+            config, _ = parse_args()
+        preview = config_for(options)
+        self.assertIs(execution_environment(config), execution_environment(preview))
+        environment = execution_environment(config)
+        self.assertFalse(workspace_capabilities(config).needs_container)
+        self.assertTrue(workspace_capabilities(config).programs)
+        self.assertTrue(environment.network and environment.subagents)
+        self.assertIn(environment.path(config, 'workspace'), play_prompt(config))
+        self.assertNotIn('断网容器', play_prompt(config))
+        self.assertEqual(environment.codex_thread(config)['sandbox'], 'danger-full-access')
+
+    def test_host_file_tools_use_receipt_paths_and_can_read_outside_workspace(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            settings = SimpleNamespace(engine='codex', environment='host',
+                                       workspace_dir=root/'work', kb_dir=root/'kb', sim_dir=root/'sim')
+            settings.workspace_dir.mkdir()
+            settings.kb_dir.mkdir()
+            book = settings.kb_dir/'notes.md'
+            book.write_text('首行\n第二行\n', encoding='utf-8')
+            outside = root/'outside.txt'
+            outside.write_text('宿主机其他文件\n', encoding='utf-8')
+            environment = execution_environment(settings)
+
+            def invoke(operation, **arguments):
+                return environment.codex_file_tool(settings, None, operation, arguments)
+
+            by_alias = invoke('read', file_path='/kb/notes.md', offset=2, limit=1)
+            self.assertEqual(by_alias, invoke('read', file_path=str(book), offset=2, limit=1))
+            self.assertEqual(by_alias['file'], {'filePath': '/kb/notes.md', 'startLine': 2, 'numLines': 1, 'totalLines': 2})
+            self.assertIn('宿主机其他文件', invoke('read', file_path=str(outside))['text'])
+            self.assertIn('/kb/notes.md', invoke('glob', path=str(settings.kb_dir), pattern='*.md')['text'])
+            self.assertIn('第二行', invoke('grep', path='/kb', pattern='第二', output_mode='content')['text'])
+
     def test_fresh_resume_only_requests_notes_when_workspace_is_readable(self):
         from orchestrator.run import opening_note
         with tempfile.TemporaryDirectory() as folder:
@@ -154,7 +205,7 @@ class WorkspaceCapabilityTests(unittest.TestCase):
             root = Path(folder)
             runner = ClaudeRunner(cfg, root, SimpleNamespace(), Metrics(root/'metrics.json', 'test', 'opus', 'high', 60), '')
             try:
-                with patch('orchestrator.agent.find_claude_exe', return_value='claude'):
+                with patch('orchestrator.config.find_claude_exe', return_value='claude'):
                     command = runner._command()
                 self.assertEqual(command[command.index('--tools') + 1], '')
                 self.assertFalse(runner._allowed_tool('Bash'))
@@ -226,7 +277,7 @@ class BackgroundTaskTests(unittest.TestCase):
                 runner = ClaudeRunner(cfg, root, SimpleNamespace(done=False),
                                       Metrics(root / 'metrics.json', 'test', 'opus', 'high', 60), 'celeste-agent-test')
                 try:
-                    with patch('orchestrator.agent.find_docker_exe', return_value='docker'):
+                    with patch('orchestrator.config.find_docker_exe', return_value='docker'):
                         command = runner._command()
                     tools = command[command.index('--tools') + 1].split(',')
                     allowed = command[command.index('--allowedTools') + 1:command.index('--append-system-prompt')]

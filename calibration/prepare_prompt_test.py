@@ -92,7 +92,7 @@ class PreparePromptTests(unittest.IsolatedAsyncioTestCase):
             return [sys.executable, '-X', 'utf8', '-u', str(stub), str(captured)]
 
         with patch.object(runner, '_command', side_effect=command), \
-             patch('orchestrator.agent.find_docker_exe', return_value='unused-container-command'):
+             patch('orchestrator.config.find_docker_exe', return_value='unused-container-command'):
             await asyncio.wait_for(runner.run(), 10)
         self.assertEqual(runner.proc.returncode, 0)
         self.assertTrue(runner._events.closed)

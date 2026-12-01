@@ -121,7 +121,7 @@ class DesktopWake:
     async def request(self, method, **params):
         return await self.rpc.request(method, {'threadId': self.thread, **params}, timeout=8)
 
-    async def start(self, text='继续', *, attach=True, permitted=lambda: True):
+    async def start(self, text='继续', *, attach=True, attach_only=False, permitted=lambda: True):
         if not WINDOWS:
             raise RuntimeError('当前桌面唤起入口需要 Windows Codex')
         self.confirmed_turn = None
@@ -143,6 +143,8 @@ class DesktopWake:
                     raise RuntimeError('原桌面会话已启动其他轮次，自动续轮已暂停')
                 self.confirmed_turn = active
                 return active
+            if attach_only:
+                raise RuntimeError('桌面原轮次已结束，保持暂停并保留现场')
             if (await self.request('thread/queue/list', limit=1))['data']:
                 raise RuntimeError('原桌面会话已有排队输入，请在桌面处理后继续')
             if not permitted():

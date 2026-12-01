@@ -122,13 +122,17 @@ def _finish(anchor, operation):
             raise ValueError('准备结果的执行器身份与本次请求不一致')
         if prepared.get('profile') != operation.get('profile'):
             raise ValueError('准备结果的配置与本次请求不一致')
+        if prepared.get('environment') != operation.get('environment'):
+            raise ValueError('准备结果的运行环境与本次请求不一致')
         state = {'engine': engine, 'provider': provider, 'agent': operation['agent'], 'save': '',
                  'model': metrics['model'], 'requested_model':prepared.get('requested_model', metrics['model']), 'effort': metrics['effort'], 'session_id': prepared['session_id'],
                  'knowledge_profile': 'explore', 'session_kind': 'ready', 'session_name': operation['name'],
                  'codex_player_login': prepared.get('codex_player_login') is True,
-                 'prepared_dir': str(directory), 'runtime': 'container', 'sim': False, 'sim_assist': False,
+                 'prepared_dir': str(directory), 'runtime': prepared.get('runtime', 'container'),
+                 'sim': False, 'sim_assist': False,
                  'max_minutes': 1000,
-                 **{key: prepared[key] for key in ('profile', 'kb_deny', 'kb_allow', 'kb_required') if key in prepared}}
+                 **{key: prepared[key] for key in ('profile', 'environment', 'session_storage', 'session_container',
+                                                  'kb_deny', 'kb_allow', 'kb_required') if key in prepared}}
         write_json(directory / 'run_state.json', state)
         if runtime(engine).fast:
             RunControl(directory).set_fast(operation['fast'])
@@ -191,6 +195,9 @@ def create_session(anchor, current, options):
         raise ValueError('执行器和提供方参数无效')
     adapter = runtime(engine)
     cfg = adapter.configure(RunConfig(agent='pending',save='',model=model), provider)
+    from .execution import environment_form_value
+    from .machine_settings import load as machine_settings
+    cfg.environment = environment_form_value(machine_settings()['runtime'])
     model, effort = adapter.resolve(model, effort, cfg.provider)
     adapter.token(cfg)
     ident = uuid.uuid4().hex[:10]
@@ -201,7 +208,7 @@ def create_session(anchor, current, options):
     operation = {'id': ident, 'kind': 'new', 'status': 'preparing', 'previous': str(current),
                  'directory': str(directory), 'agent': agent, 'name': name or '新会话 ' + time.strftime('%H:%M'),
                  'fast': bool(fast) if adapter.fast else False, 'engine':engine, 'provider':cfg.provider,
-                 'model':model, 'effort':effort, 'profile':profile}
+                 'model':model, 'effort':effort, 'profile':profile, 'environment':cfg.environment}
     operation['cutscene_mode']=RunControl(current).cutscene_preference() or read_json(current/'run_state.json').get('cutscene_mode','auto')
     return _launch_preparation(anchor, current, operation)
 
@@ -213,6 +220,7 @@ def _launch_preparation(anchor, current, operation):
                           '--knowledge','explore','--model',operation['model'],'--effort',operation['effort'],
                           '--output',operation['directory'],'--hud-managed','--fast','on' if operation['fast'] else 'off']
                          + (['--profile', operation['profile']] if operation.get('profile') else [])
+                         + (['--environment', operation['environment']] if operation.get('environment') else [])
                          + (['--codex-player-login'] if operation['engine'] == 'codex' else []),
                          service='prepare')
     except Exception:

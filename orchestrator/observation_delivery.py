@@ -2,6 +2,7 @@
 import json
 
 from .collision_snapshot import current_collision, collision_summary
+from .execution import workspace_reference
 from .geometry_context import GeometryContext, observation_id
 from .observation import room_json
 
@@ -29,7 +30,7 @@ def observation_file(session, obs):
         return None
     level = obs.get('level') or {}
     collision = current_collision(obs)
-    root = session.workspace.as_posix() if getattr(getattr(session, 'cfg', None), 'external_player', None) else '/workspace'
+    root = workspace_reference(getattr(session, 'cfg', None), session.workspace)
     return {
         'encoding': 'workspace-files-v1', 'frame': obs.get('frame'),
         'sid': level.get('sid'), 'room': level.get('room'), 'snapshot_id': observation_id(obs),

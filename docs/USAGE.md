@@ -272,6 +272,7 @@ agent 操作触发关卡街机或主菜单 PICO-8 入口时，在切场景及解
 | `--skip-enter` | 关 | 已在关卡内可操作时跳过菜单宏 |
 | `--no-agent` | 关 | 只启动游戏工具服务、不启动智能体，用于手动调试 |
 | `--runtime` | `container` | `container`：智能体在容器里运行；`host`：在本机运行，只开放游戏工具、不能运行代码（早期的过渡方式，没有工作区程序沙箱，Claude 不能开预置模拟器） |
+| `--environment` | 沿用配置或原会话 | `container`：隔离文件、程序网络和子代理。模型服务由项目现有连接访问。`host`：使用本机权限。容器和本机共用主控、目标、录像、HUD 与试玩设置。控制台的「运行环境」可选本机。 |
 | `--autocompact` | 依次取模型档案、提供方的设置；都没有时开了节省上下文用 500000，否则 Claude Code 默认 | 上下文自动压缩的窗口：`auto`，或 100000～1000000 的 token 数（只对 Claude 执行器生效）。模型档案是 `configs/providers.json` 模型行的 `autocompact`；控制台的输入框留空时显示实际默认值和来源。续跑沿用原运行显式设的值 |
 | `--tune 名称=值` | 不改 | 修改一个可调参数（可以写多个），见 4.11 节；续跑沿用 |
 | `--kb-deny 文件,...` | 全部可读 | 不给智能体看的知识库文件，见 4.12 节；续跑沿用 |
@@ -294,6 +295,8 @@ agent 操作触发关卡街机或主菜单 PICO-8 入口时，在切场景及解
 - 主控在每轮开始时核对智能体拿到的工具列表，出现上面以外的工具会立即停止。
 
 `--runtime host` 时（早期的过渡方式）：Claude Code 直接在本机运行，以 `--tools ""` 关闭全部内置工具，只能调用游戏工具；使用独立配置目录 `agent-home/<标签>/`，并关闭 CLAUDE.md 与自动记忆。
+
+`--environment host` 启动由主控管理的完整本机执行器。Codex 使用本机登录和原生 App Server，Claude 使用本机 CLI。文件读取与工作区程序使用本机路径。Windows 的 `act` 计划重算命令由 PowerShell 运行，Linux 由本机 Shell 运行。主控仍核验先前已执行的游戏动作、时间预算和录像交接。更换执行环境时可使用 `--resume <运行目录> --fresh-session --environment host` 继续同一次游戏任务，模型线程从新环境启动。
 
 准备阶段（读知识库）：
 
@@ -630,7 +633,7 @@ M5 验收（2026-10-23，桥接 0.7.0，当时的网页 HUD）：`python calibra
 
 时间目标需要 Bridge 1.14.0 或更新版本，且需要允许录像。默认续跑沿用目标；练习续跑仍不录像，已开录则尝试接续原录像。录像采集重建或 Bridge 重载后，Player 须从章首重新跑才能取得连续录像凭据。旧版本自动开启的录像须先收尾；旧 Codex 会话缺少开录工具时，使用 `--fresh-session` 建立新 Player 会话。可用 `--speedrun-target-seconds` 覆盖，或用 `--no-speedrun-target` 恢复整章通关即完成。追加另一张地图时按新地图重新指定秒数。
 
-已有本机 Codex 桌面会话可以直接作为正式速通 Player。将会话工作目录设为 `workspaces/<agent>`，在该项目的 `.codex/config.toml` 配置本机 MCP：
+已有本机 Codex 桌面会话也可以直接作为 Player。将会话工作目录设为 `workspaces/<agent>`，在该项目的 `.codex/config.toml` 配置本机 MCP：
 
 ```toml
 [mcp_servers.celeste_host]
@@ -645,7 +648,9 @@ tool_timeout_sec = 900
 python -m orchestrator.run --agent <agent> --save <存档名> --save-slot <槽位> --chapter 1 --mode speedrun --cutscene-mode agent --speedrun-target-seconds 49.079 --max-minutes 120 --mcp-port 47820 --external-player <桌面会话ID>
 ```
 
-工具在桌面端以 `mcp__celeste_host__` 开头。桌面自己读取或运行工作区里的文件，`act(plan_file=...)` 可提交本机工作区内的计划。计划内自动运行 `retry.command` 需要容器，桌面 Player 可以自行计算重试输入。桌面会话 ID 用于运行归属，MCP 通过本机回环地址提供。推理强度和用户消息在桌面会话内处理，暂停、继续和停止由控制台管理。
+工具在桌面端以 `mcp__celeste_host__` 开头。桌面使用本机文件和程序工具，`act(plan_file=...)` 可提交本机工作区内的计划。计划的 `retry.command` 按本机执行环境运行。桌面会话 ID 用于运行归属，MCP 通过本机回环地址提供。推理强度与用户消息在桌面会话内处理。控制台的暂停、继续和停止管理游戏操作与预算，桌面端已经开始的模型轮次仍可能继续计算。由主控管理的 `--environment host` 会话可直接中断自身的模型轮次。
+
+已有桌面会话经 MCP 使用 `retry.command` 时，用 `--host-retry-token-file` 指定本机令牌文件，并为该 MCP 连接配置同值的 `X-Celeste-Host-Retry` 请求头。令牌用 32–160 个 URL 安全字符，留在本机配置中。受管会话由主控建立对应的受信调用渠道。
 
 装有本机版模拟器时可以加 `--sim`。主控在动作边界把当前真实帧写入工作区的 `game/sim_state.json`，由桌面 Player 自行调用 `sim/dist` 下的本机可执行文件，模拟次数不限。
 

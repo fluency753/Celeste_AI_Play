@@ -6,7 +6,6 @@ import time
 
 from .run_log import log_exception
 from .session_controls import SessionControls
-from .prompting import continue_play_prompt
 
 
 class ExternalPlayer(SessionControls):
@@ -32,11 +31,8 @@ class ExternalPlayer(SessionControls):
         session.external_tool_guard = self._tool_guard
         session.wall_budget_expired = self._deadline_reached
 
-    def _remaining(self):
-        return self.cfg.budget_seconds - self.metrics.elapsed()
-
     def _deadline_reached(self):
-        if not self.budget_reached and self._remaining() <= 0:
+        if not self.budget_reached and self._play_budget_remaining() <= 0:
             self.budget_reached = True
         return self.budget_reached
 
@@ -71,10 +67,11 @@ class ExternalPlayer(SessionControls):
             await super()._resume_control(row)
             return
         self.control.mark(row['id'], 'waiting', '等待原桌面会话启动，预算保持暂停')
-        self._wake(row['id'])
+        self._wake(row['id'], attach_only=row.get('text') == 'attach-active')
 
-    def _wake(self, action=None):
+    def _wake(self, action=None, *, attach_only=False):
         self.wake_action = action
+        self.wake_attach_only = attach_only
         self.wake_cancelled = False
         self.wake_observed = False
         self.desktop.confirmed_turn = None
@@ -82,13 +79,12 @@ class ExternalPlayer(SessionControls):
             return (not self.wake_cancelled and self._play_can_continue()
                     and (action is not None or not self.paused))
 
-        text = '继续' if action is not None else continue_play_prompt(self.cfg)
-        self.wake_task = asyncio.create_task(self.desktop.start(text, attach=action is not None, permitted=permitted))
+        text = '继续' if action is not None else self._continue_turn_prompt()
+        self.wake_task = asyncio.create_task(self.desktop.start(text, attach=action is not None,
+                                                               attach_only=attach_only, permitted=permitted))
 
     def _play_can_continue(self):
-        return not (self.stop_requested or self.pausing or self.session.done or self.goal_finishing
-                    or self.session.goals.stop_motion.is_set() or self._deadline_reached()
-                    or self.session.game_exit_notice())
+        return not self._deadline_reached() and self._play_can_start_turn()
 
     def _wake_failed(self, reason):
         if self.wake_observed:
@@ -163,24 +159,21 @@ class ExternalPlayer(SessionControls):
                     self._wake_failed(str(exc))
         if self.desktop_turn is None or active == self.desktop_turn or not self._play_can_continue():
             return
-        if self.pause_at is None:
-            self.pause_at = time.monotonic()
-            self.metrics.pause(status='thinking')
+        self._hold_play_time('thinking')
         if self.wake_task is not None:
             return
         completed = terminal == 'task_complete' and active is False
         if self.paused:
             if not self.wake_observed or self.wake_cancelled or self.wake_action is None:
                 return
-            if not completed:
+            if not completed or self.wake_attach_only:
                 self.control.mark(self.wake_action, 'error', '桌面试玩轮次在恢复前中断，试玩保持暂停')
                 self.wake_action = self.desktop_turn = None
                 return
             self.control.mark(self.wake_action, 'submitted', '已确认原桌面会话运行并结束本轮')
             self.wake_action = None
             self._resume_play()
-            self.pause_at = time.monotonic()
-            self.metrics.pause(status='thinking')
+            self._hold_play_time('thinking')
         self.desktop_turn = None
         if completed:
             self._wake()
@@ -200,7 +193,7 @@ class ExternalPlayer(SessionControls):
             self.pause_at = time.monotonic()
             self.metrics.pause(since=self.metrics._t0 if self.desktop is not None else None)
             self.metrics.update(status='paused')
-        self.metrics.track_wall_budget(self._remaining)
+        self.metrics.track_wall_budget(self._play_budget_remaining)
         self.control_task = asyncio.create_task(self._controls())
         self.heartbeat_task = asyncio.create_task(self._heartbeat())
         self.ready = True

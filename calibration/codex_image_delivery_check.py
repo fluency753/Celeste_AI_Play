@@ -18,7 +18,7 @@ from orchestrator.config import RunConfig
 from orchestrator.metrics import Metrics
 
 
-async def check(model, directory):
+async def check(model, directory, *, managed_host=False):
     directory.mkdir(parents=True, exist_ok=False)
     expected, blocks = [], [{'type': 'text', 'text': '[frame 901] isolated observation fixture'}]
     for role in ('screenshot', 'collision'):
@@ -35,9 +35,11 @@ async def check(model, directory):
                        'data': base64.b64encode(stream.getvalue()).decode(),
                        '_meta': {'celeste': {'frame': 901, 'sid': 'fixture', 'room': 'fixture', 'role': role}}})
     fixture = CallToolResult.model_validate({'content': blocks})
-    cfg = RunConfig(agent='image-transport-check', save='unused', model=model, engine='codex')
+    cfg = RunConfig(agent='image-transport-check', save='unused', model=model, engine='codex',
+                    environment='host' if managed_host else None)
     metrics = Metrics(directory/'metrics.json', cfg.agent, model, 'low', 180)
-    runner = CodexRunner(cfg, directory, None, metrics, None,
+    session = SimpleNamespace(cfg=cfg, metrics=metrics, done=False)
+    runner = CodexRunner(cfg, directory, session, metrics, None,
                          game_server=SimpleNamespace(call_tool=AsyncMock(return_value=fixture)))
     state = {'calls': 0, 'reply': '', 'image_inputs': 0, 'outer_chars': 0, 'base64_text_outputs': 0}
     done = asyncio.Event()
@@ -61,20 +63,26 @@ async def check(model, directory):
         if params.get('tool') != 'celeste_observe':
             raise RuntimeError('Only fixture observation is allowed')
         state['calls'] += 1
-        response = await runner._request(method, params)
+        response = await runner._rpc_request(method, params)
         state['tool_result_chars'] = len(json.dumps(response))
         state['tool_result_contains_images'] = 'data:image/' in json.dumps(response)
+        if not response.get('success'):
+            state['tool_error'] = [item.get('text') for item in response.get('contentItems', [])]
         return response
-    rpc = CodexRPC(directory, on_event=event, on_request=request)
+    rpc = CodexRPC(directory, on_event=event, on_request=request, placement=runner.execution if managed_host else None)
     runner.rpc = rpc
     try:
         await rpc.start()
-        thread = await rpc.request('thread/start', {'model': model, 'ephemeral': True, 'experimentalRawEvents': True,
-            'cwd': str(directory.resolve()), 'sandbox': 'read-only', 'approvalPolicy': 'never',
+        permissions = runner.execution.codex_thread(cfg) if managed_host else {
+            'sandbox': 'read-only', 'approvalPolicy': 'never'}
+        thread = await rpc.request('thread/start', {**permissions, 'model': model, 'ephemeral': True, 'experimentalRawEvents': True,
+            'cwd': str(directory.resolve()),
             'baseInstructions': 'This is an isolated visual transport test. Only call the client celeste_observe tool.',
             'selectedCapabilityRoots': [], 'config': {'model_reasoning_effort': 'low'},
             'dynamicTools': [{'name': 'celeste_observe', 'description': 'Get a fixture observation. Application image attachments arrive in the same turn, not in the tool value.',
                               'inputSchema': {'type': 'object', 'properties': {}, 'additionalProperties': False}}]})
+        if managed_host and not runner.execution.verify_codex_thread(permissions, thread):
+            raise RuntimeError('Host test did not get the managed host permission mode')
         runner.session_id = thread['thread']['id']
         runner.turn_active = True
         turn = await rpc.request('turn/start', {'threadId': runner.session_id, 'effort': 'low', 'serviceTierForTurn': 'default',
@@ -98,8 +106,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--model', required=True)
     parser.add_argument('--output', type=Path, required=True, help='New local evidence directory')
+    parser.add_argument('--managed-host', action='store_true', help='Use the production host execution environment')
     args = parser.parse_args()
-    return 0 if asyncio.run(check(args.model, args.output)) else 1
+    return 0 if asyncio.run(check(args.model, args.output, managed_host=args.managed_host)) else 1
 
 
 if __name__ == '__main__':

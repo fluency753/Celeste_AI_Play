@@ -424,8 +424,9 @@ def fill(text: str, cfg) -> str:
     }
     for key, value in values.items():
         text = text.replace(key, value)
+    from .execution import execution_environment
     from .prompt_environment import render_tool_references
-    text = render_tool_references(text, cfg)
+    text = execution_environment(cfg).render_paths(cfg, render_tool_references(text, cfg))
     # 占位符换进来的中文前后留着模板里的空格（如“满 半分钟 未更新”“不用 原生 Shell”）：两边都是中文时去掉
     return CJK_GAP.sub("", text)
 

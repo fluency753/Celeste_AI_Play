@@ -99,7 +99,7 @@ class KbStudy:
 
     # ---------------- 输出流
 
-    def note_result(self, event: dict) -> bool:
+    def note_result(self, event: dict, *, normalize=None) -> bool:
         """处理一条 user 事件；返回这一条是否让知识库刚好读完。"""
         result = event.get("tool_use_result")
         if not isinstance(result, dict):
@@ -108,6 +108,8 @@ class KbStudy:
         if not isinstance(info, dict):
             return False
         path = str(info.get("filePath") or "")
+        if normalize:
+            path = normalize(path)
         prefix = CONTAINER_KB + "/"
         if path in self.extra:
             rel = path

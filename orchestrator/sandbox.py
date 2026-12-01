@@ -9,6 +9,9 @@
 from __future__ import annotations
 
 import subprocess
+import os
+import shutil
+import signal
 import time
 from dataclasses import dataclass
 
@@ -49,3 +52,48 @@ def run_program(container: str, command: str, timeout_s: float, env: dict[str, s
     seconds = time.monotonic() - t0
     result = ProgramResult(returncode, _text(stdout), _text(stderr), seconds, timed_out=returncode in (124, 137))
     return result
+
+
+def run_host_program(workspace, command, timeout_s, *, env):
+    """Run a requested retry in the host environment, limiting its run time."""
+    windows = os.name == 'nt'
+    if windows:
+        shell = shutil.which('pwsh') or shutil.which('powershell')
+        if not shell:
+            raise RuntimeError('本机未找到 PowerShell，无法执行重算程序')
+        argv = [shell, '-NoProfile', '-NonInteractive', '-Command', command]
+    else:
+        argv = [os.environ.get('SHELL') or '/bin/sh', '-c', command]
+    t0 = time.monotonic()
+    timed_out = False
+    shell_paths = {'PATH', 'PATHEXT', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'TEMP', 'TMP', 'USERPROFILE',
+                   'HOME', 'LANG', 'LC_ALL', 'SHELL', 'PROCESSOR_ARCHITECTURE'}
+    program_env = {key: value for key, value in os.environ.items() if key.upper() in shell_paths}
+    program_env.update({key: str(value) for key, value in env.items()})
+    with subprocess.Popen(argv, cwd=workspace, env=program_env,
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          start_new_session=not windows,
+                          creationflags=subprocess.CREATE_NO_WINDOW if windows else 0) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=max(1.0, float(timeout_s)))
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            if windows:
+                try:
+                    subprocess.run(['taskkill', '/PID', str(process.pid), '/T', '/F'], capture_output=True,
+                                   check=False, timeout=5, creationflags=subprocess.CREATE_NO_WINDOW)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass  # The direct child is still stopped below.
+            else:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            if process.poll() is None:
+                process.kill()
+            try:
+                stdout, stderr = process.communicate(timeout=5)
+            except subprocess.TimeoutExpired as exc:
+                stdout, stderr = exc.stdout, exc.stderr
+    return ProgramResult(124 if timed_out else process.returncode, _text(stdout), _text(stderr),
+                         time.monotonic() - t0, timed_out)

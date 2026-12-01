@@ -231,6 +231,7 @@ class StiffnessReviewTests(unittest.TestCase):
         self.assertLess(m.freeze_counters()[1] - before, 0.15)    # 僵直的 0.3 秒是游戏推进，不算工具时间
 
     def test_retry_never_runs_the_plan_after_an_interrupted_stiffness(self):
+        self.s.cfg.environment = 'container'
         self.s.container, self.s.workspace = "container", self.root
         plan = PlanSpec(inputs=["20,J"], retry=RetrySpec("python3 planner.py", 3, 10.0, ("death",)), text="{}")
         self.s.resolve_plan_file = lambda path: plan
@@ -240,7 +241,7 @@ class StiffnessReviewTests(unittest.TestCase):
         self.s._held_input = ("R", "celeste_ai")
         died = ("death", 40, level_obs(dead=True), [{"type": "death", "frame": 140}])
         self.s.client = StepClient([died, ("controllable", None, level_obs(), [])])
-        with patch("orchestrator.game_session.run_program") as program:
+        with patch("orchestrator.sandbox.run_program") as program:
             outcome = self.s.act(None, "跳上去", None, plan_file="plan.json")
         program.assert_not_called()
         self.assertNotIn(["20,J"], [step["inputs"] for step in self.s.client.steps])

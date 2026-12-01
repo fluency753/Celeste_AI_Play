@@ -18,7 +18,7 @@ def load_preparation(path: str, cfg, study):
     if engine != cfg.engine or provider != ('codex' if cfg.engine == 'codex' else cfg.provider):
         raise ValueError('准备会话的执行器或提供方不同，不能跨执行器恢复会话')
     prepared_workspace = workspace_capabilities(SimpleNamespace(
-        engine=data.get('engine', 'codex'), runtime=data.get('runtime', 'container')))
+        engine=data.get('engine', 'codex'), runtime=data.get('runtime', 'container'), environment=data.get('environment')))
     if prepared_workspace != workspace_capabilities(cfg):
         raise ValueError('准备阶段与试玩阶段的运行环境不同，不能恢复同一会话')
     if data.get("knowledge_profile", "full") != cfg.knowledge_profile:

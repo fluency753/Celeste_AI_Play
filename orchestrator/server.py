@@ -24,7 +24,7 @@ from .prompting import fill
 from .collision_view import render_collision_view
 from .geometry_context import geometry_page
 from .observation_delivery import ObservationDelivery, FILE_JSON_HEADER, ROOM_JSON_HEADER
-from .execution import workspace_capabilities
+from .execution import workspace_capabilities, workspace_reference
 from .stop_categories import REASON_MAX_CHARS as STOP_REASON_MAX
 from .tool_record import RecordedMCPServer, compact_step
 
@@ -77,26 +77,21 @@ COMPACT_OBSERVE_DESCRIPTION = '''获取新观测{observe_collision_image}，可�
 
 
 def observation_tool_description(cfg, name):
-    if getattr(cfg, 'external_player', None):
-        if name == 'observe':
-            if cfg.sim:
-                path = (cfg.workspace_dir / 'game/sim_state.json').as_posix()
-                return OBSERVE_DESCRIPTION + f'当前帧可模拟时，状态写入 {path}，用于本机模拟器。'
-            return OBSERVE_DESCRIPTION
-        before, rest = ACT_DESCRIPTION.split('  retry：', 1)
-        return (before.replace('/workspace/', cfg.workspace_dir.as_posix() + '/')
-                + '  桌面 Player 在本机自行执行规划脚本，计划 JSON 不支持 retry。\nthought：'
-                + rest.split('thought：', 1)[1])
+    from .sim_mode import agent_sim
     from .prompt_environment import reference_path
     observation = reference_path(cfg, 'observation.md')
     actions = reference_path(cfg, 'actions.md')
     if observation and (name != 'act' or actions):
         text = COMPACT_ACT_DESCRIPTION if name == 'act' else COMPACT_OBSERVE_DESCRIPTION
-        return text.replace('{observation_reference}', observation).replace('{actions_reference}', actions or '')
-    text = ACT_DESCRIPTION if name == 'act' else OBSERVE_DESCRIPTION
+        text = text.replace('{observation_reference}', observation).replace('{actions_reference}', actions or '')
+    else:
+        text = ACT_DESCRIPTION if name == 'act' else OBSERVE_DESCRIPTION
     if name == 'act' and not workspace_capabilities(cfg).workspace_read:
         before, after = text.split('plan_file：', 1)
         text = before + 'plan_file 当前无文件能力，不可用。\nthought：' + after.split('thought：', 1)[1]
+    elif name == 'observe' and agent_sim(cfg):
+        path = workspace_reference(cfg, None, 'game', 'sim_state.json')
+        text += f'当前帧可模拟时，起始状态写入 {path}。'
     return text
 
 # 实时展示的解说更新计时器：思考状态累计满 RunConfig.live_remind_s 秒没有 narrate，就在智能体下一次调用任何工具时
@@ -147,8 +142,7 @@ def build_server(session: GameSession, study: KbStudy | None = None, *, catalog:
     from .sim_mode import agent_sim
     legacy_sim = agent_sim(session.cfg)
     ws_note = (AGENT_SIM_NOTE if legacy_sim else SIM_NOTE) if session.cfg.sim else WORKSPACE_NOTE
-    if getattr(session.cfg, 'external_player', None):
-        ws_note = ws_note.replace('/workspace/', session.workspace.as_posix() + '/')
+    ws_note = ws_note.replace('/workspace/', workspace_reference(session.cfg, session.workspace) + '/')
     explore = is_explore(session.cfg)
     # 工具按模式注册（modes.game_tools）：narrate 所有模式都有；exit_level 只在直播模式（用户要求时退出关卡）；
     # cutscene 在探索、直播或 --cutscene-mode agent 时；simulate 只在探索模式开了限额短路线预测时。
@@ -174,7 +168,7 @@ def build_server(session: GameSession, study: KbStudy | None = None, *, catalog:
     session.reset_observation_delivery = reset_observation_delivery
 
     def observation_context(obs, *, force=False, compact=False):
-        files_enabled = bool(getattr(session.cfg, 'external_player', None)) or workspace_capabilities(session.cfg).programs
+        files_enabled = workspace_capabilities(session.cfg).programs
         context, file_context, candidate = delivery.prepare(
             session, obs, files_enabled=files_enabled, force=force, compact=compact)
         # Bridge entity IDs restart with the game process as well as on a bridge reload.
@@ -363,7 +357,7 @@ def build_server(session: GameSession, study: KbStudy | None = None, *, catalog:
         except Exception as exc:  # noqa: BLE001
             # 画图失败时游戏可能已经推进：照常返回结果，只少这张图（报错会让智能体以为没执行而重发同样的按键）
             journal.log_failure(exc, phase='render_collision')
-            file_root = session.workspace.as_posix() if getattr(session.cfg, 'external_player', None) else '/workspace'
+            file_root = workspace_reference(session.cfg, session.workspace)
             content.append(f'（这次没有附碰撞图：画图失败；碰撞数据仍在 {file_root}/game/latest_obs.json。）')
             return content
         if collision is not None:

@@ -51,6 +51,16 @@ class DesktopWakeTests(unittest.IsolatedAsyncioTestCase):
             stream.write(event('error'))
         self.assertEqual(tail.status('round')[:2], (False, 'error'))
 
+    async def test_attach_only_never_queues_input_for_idle_thread(self):
+        desktop = DesktopWake(THREAD, self.root, self.root)
+        request = AsyncMock(return_value={'thread': {'id': THREAD, 'cwd': str(self.root), 'path': str(self.log)}})
+        with (patch('orchestrator.desktop_wake.WINDOWS', True),
+              patch('orchestrator.desktop_wake.CodexRPC', return_value=AsyncMock()),
+              patch.object(desktop, 'request', request)):
+            with self.assertRaisesRegex(RuntimeError, '原轮次已结束'):
+                await desktop.start(attach_only=True)
+        request.assert_awaited_once_with('thread/read', includeTurns=False)
+
     async def test_wake_uses_bound_thread_and_removes_only_its_own_item(self):
         for fail in (False, True):
             with self.subTest(fail=fail):

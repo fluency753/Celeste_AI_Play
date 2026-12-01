@@ -15,11 +15,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from .prompting import play_prompt
+from .execution import execution_environment
 from .game_policy import GAME_ACTIONS, is_game_tool, tool_name
 from .codex_rpc import CodexRPC, CodexRPCError
 from .codex_container import CodexLoginRequired
 from .codex_recovery import ModelRecovery, is_model_unavailable, is_usage_limit, requires_login
-from .codex_read import read_file, search_files
 from .session_controls import RuntimeCapabilities, SessionControls
 from .session_store import load_json, write_json
 from .telemetry import public_event, publish
@@ -71,6 +71,7 @@ class CodexRunner(ModelRecovery, SessionControls):
                  prepare_only=False, start_paused=False, chat_only=False, naming_only=False,
                  include_task=True, announce_goal=True):
         self.cfg, self.run_dir, self.session, self.metrics = cfg, run_dir, session, metrics
+        self.execution = execution_environment(cfg, engine='codex')
         self.container, self.study, self.game_server = container, study, game_server
         self.session_id, self.resume, self.resume_note = session_id, resume, resume_note
         self.playback, self.prepare_only = playback, prepare_only
@@ -103,9 +104,10 @@ class CodexRunner(ModelRecovery, SessionControls):
         self._native_service = None
         self._native_service_lock = asyncio.Lock()
         self._native_web_task = None
-        self.rpc = CodexRPC(run_dir / "codex-control", self._event, self._request, container=container,
+        self.rpc = CodexRPC(run_dir / "codex-control", self._event, self._rpc_request, container=container,
                             before_start=self._start_native_gate,
-                            environment={'MCP_PORT': str(cfg.mcp_port), 'CELESTE_NATIVE_TOKEN': self.native_token})
+                            environment={'MCP_PORT': str(cfg.mcp_port), 'CELESTE_NATIVE_TOKEN': self.native_token},
+                            placement=self.execution)
         self._events = None
         self._last_public = 0.0
         self._network_usage = None
@@ -250,7 +252,7 @@ class CodexRunner(ModelRecovery, SessionControls):
             log_exception('[codex] 模型等待提示写入失败', exc)
 
     def _event(self, method, params):
-        if method.startswith('rawResponse'):
+        if method.startswith('rawResponse') or method == 'item/mcpToolCall/progress':
             return  # Raw messages may include analysis; never publish them.
         if self.session_id and params.get('threadId') not in (None, self.session_id):
             return
@@ -263,7 +265,7 @@ class CodexRunner(ModelRecovery, SessionControls):
         item = params.get("item") or {}
         if "reasoning" not in method.lower() and item.get("type") != "reasoning" and self._events:
             safe = {"method": method, "wall": time.time(), "params": params}
-            if item.get("type") == "dynamicToolCall":
+            if item.get("type") in {"dynamicToolCall", "mcpToolCall", "collabToolCall"}:
                 safe = {"method": method, "wall": time.time(), "params": {
                     **{k: params[k] for k in ("threadId", "turnId", "startedAtMs", "completedAtMs") if k in params},
                     "item": {k: item.get(k) for k in ("id", "type", "tool", "status", "success", "durationMs")}}}
@@ -311,7 +313,8 @@ class CodexRunner(ModelRecovery, SessionControls):
                     began = starts.pop(item.get("id"), None)
                     # 压缩本身的时长（与 Claude Code 一样记进 compact_s；思考僵直从思考时间里扣掉它）
                     self.metrics.add(compactions=1, compact_s=round(time.monotonic() - began, 3) if began else 0.0)
-            elif item.get("type") in ("mcpToolCall", "collabToolCall"):
+            elif ((item.get("type") == "mcpToolCall" and not self.execution.network)
+                  or (item.get("type") == "collabToolCall" and not self.execution.subagents)):
                 self.fatal = f"独立游戏执行器出现未允许的宿主工具：{item['type']}，已停止"
                 self.turn_done.set()
         elif method == "turn/completed":
@@ -496,6 +499,14 @@ class CodexRunner(ModelRecovery, SessionControls):
             except OSError as exc:
                 print(f'[history] 工具摘要写入失败：{exc}', flush=True)
 
+    async def _rpc_request(self, method, params):
+        if method == 'item/tool/call' and (not self.session_id or not self.turn_id
+                or params.get('threadId') != self.session_id or params.get('turnId') != self.turn_id):
+            return {'contentItems': [{'type': 'inputText',
+                                      'text': '工具请求不属于当前 Player 线程与轮次，未执行。'}],
+                    'success': False}
+        return await self._request(method, params)
+
     async def _request(self, method, params):
         if method != 'item/tool/call':
             return await self._dispatch_request(method, params)
@@ -554,8 +565,8 @@ class CodexRunner(ModelRecovery, SessionControls):
                 worker_args = {**args, '_tool_names': {key: self._file_tool_name(key) for key in FILE_TOOLS}}
                 reader_options = {'sim_root': True} if agent_sim(self.cfg) else {}
                 try:
-                    result = await (asyncio.to_thread(read_file, self.container, worker_args, **reader_options) if name == 'read' else
-                                    asyncio.to_thread(search_files, self.container, name, worker_args, **reader_options))
+                    result = await asyncio.to_thread(self.execution.codex_file_tool, self.cfg, self.container,
+                                                     name, worker_args, **reader_options)
                 except (ValueError, OSError, subprocess.SubprocessError) as exc:
                     result = {'kind': 'error', 'error': str(exc) or type(exc).__name__}
                 return await self._file_response(result, requested, ident, origin_turn)
@@ -622,7 +633,7 @@ class CodexRunner(ModelRecovery, SessionControls):
         # The ticket follows the call into worker threads; the game session checks it
         # after every wait and before the request's first input.
         from .game_session import REQUEST_TICKET, RequestTicket
-        token = REQUEST_TICKET.set(RequestTicket(request_void, call_id=call_id))
+        token = REQUEST_TICKET.set(RequestTicket(request_void, call_id=call_id, trusted_program=True))
         try:
             return await self.game_server.call_tool(name.removeprefix("celeste_"), args)
         finally:
@@ -745,9 +756,6 @@ class CodexRunner(ModelRecovery, SessionControls):
     def _has_play_budget(self):
         return self.session is not None and not (self.chat_only or self.prepare_only or self.naming_only)
 
-    def _play_budget_remaining(self):
-        return self.cfg.budget_seconds - self.metrics.elapsed()
-
     async def _steer_user(self, text):
         await self.rpc.request("turn/steer", {"threadId": self.session_id,
             "expectedTurnId": self.turn_id, "input": [{"type": "text", "text": text}]})
@@ -815,9 +823,11 @@ class CodexRunner(ModelRecovery, SessionControls):
             result = await self.rpc.request("thread/resume", params)
         except RuntimeError as exc:
             if 'not found' in str(exc).lower() or 'no rollout' in str(exc).lower():
-                raise RuntimeError('容器中没有该 Codex 会话；请先用 python -m orchestrator.codex_container '
-                                   '--container <容器名> import-session --file <原 rollout.jsonl> '
-                                   '显式导入原会话后再重试，不会另建会话或退回宿主执行。') from exc
+                if self.execution.capabilities.needs_container:
+                    raise RuntimeError('容器中没有该 Codex 会话；请先用 python -m orchestrator.codex_container '
+                                       '--container <容器名> import-session --file <原 rollout.jsonl> '
+                                       '显式导入原会话后再重试，不会另建会话或退回宿主执行。') from exc
+                raise RuntimeError('本机没有找到原 Codex 会话记录，试玩保持在现有交接点。') from exc
             if "already has an active writer" not in str(exc):
                 raise
             raise RuntimeError('原 Codex 会话仍有写入者，未恢复；请先停止占用该会话的客户端后重试。'
@@ -832,8 +842,7 @@ class CodexRunner(ModelRecovery, SessionControls):
         path = thread.get('path')
         if not path:
             raise RuntimeError('恢复会话未返回工具登记信息，不能确认游戏接口；请新建准备会话。')
-        from .codex_container import read_metadata
-        meta = read_metadata(self.container, path)
+        meta = self.execution.codex_metadata(self.container, path)
         names = {tool['name'] for tool in meta.get('dynamic_tools', [])}
         from .modes import game_tools
         required = {'celeste_' + name for name in game_tools(self.cfg)}
@@ -881,7 +890,7 @@ class CodexRunner(ModelRecovery, SessionControls):
         self.tool_notice = ''.join(notes)
 
     async def run(self):
-        if not self.container:
+        if self.execution.capabilities.needs_container and not self.container:
             raise RuntimeError('Codex 会话必须在智能体容器内运行；请先创建并登录该工作区的容器。')
         from .prompt_guide import GuideReading, startup_context
         guide = startup_context(self.cfg, include_task=self.include_task)
@@ -912,8 +921,8 @@ class CodexRunner(ModelRecovery, SessionControls):
             initial_effort = canonical_codex_effort(self.cfg.model, self.manual_effort or self.cfg.effort)
             # All Player phases retain writable workspace and native Shell capability.
             # celeste-read remains an old-image compatibility profile only.
-            params = {"cwd": "/workspace", "permissions": "celeste-write",
-                      "approvalPolicy": "never", "baseInstructions": prompt, "dynamicTools": await self.tool_specs(),
+            params = {**self.execution.codex_thread(self.cfg),
+                      "baseInstructions": prompt, "dynamicTools": await self.tool_specs(),
                       "config": {"model_reasoning_effort": initial_effort}, "selectedCapabilityRoots": []}
             if self.cfg.model:
                 params["model"] = self.cfg.model
@@ -926,8 +935,8 @@ class CodexRunner(ModelRecovery, SessionControls):
             else:
                 current_tools = params['dynamicTools']
                 result = await self.rpc.request("thread/start", params)
-            if (result.get('activePermissionProfile') or {}).get('id') != params['permissions']:
-                raise RuntimeError('Codex 未采用主控指定的容器权限配置，拒绝运行')
+            if not self.execution.verify_codex_thread(params, result):
+                raise RuntimeError('Codex 未采用主控指定的执行环境权限，拒绝运行')
             self.session_id = result["thread"]["id"]
             if self._guide_reading is not None:
                 self._guide_reading.session_id = self.session_id
@@ -974,7 +983,7 @@ class CodexRunner(ModelRecovery, SessionControls):
             if state_path.exists():
                 state = load_json(state_path)
                 state.update(session_id=self.session_id, engine="codex", model=result["model"],
-                             session_storage='container', session_container=self.container)
+                             session_storage=self.execution.codex_storage, session_container=self.container)
                 state.update(resolved_profile)
                 write_json(state_path, state, indent=2)
             parked_source = getattr(self.cfg, '_parked_source', None)
@@ -1123,9 +1132,7 @@ class CodexRunner(ModelRecovery, SessionControls):
                 if self.prepare_only and self.study and self.study.complete():
                     self.completed_preparation = True
                     return "知识库准备完成"
-                from .prompting import continue_play_prompt, controller_turn_prompt
-                message = (controller_turn_prompt(f"继续准备，用 {self._reader_name()} 分页读取尚未读完的资料。", cfg=self.cfg)
-                           if self.study and not self.study.ready() else continue_play_prompt(self.cfg))
+                message = self._continue_turn_prompt(f"继续准备，用 {self._reader_name()} 分页读取尚未读完的资料。")
             return "现实时间预算用完"
         except (ConnectionError, TimeoutError):
             # Without an acknowledgement the turn might already have run tools.

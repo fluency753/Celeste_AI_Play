@@ -96,7 +96,7 @@ class RestoreTaskTests(RestoreTaskFixture, unittest.TestCase):
                               'unused', session_id='old-session', resume=True, include_task=False,
                               announce_goal=False)
         self.addCleanup(runner.close_events)
-        with patch('orchestrator.agent.find_claude_exe', return_value='fixture-claude'):
+        with patch('orchestrator.config.find_claude_exe', return_value='fixture-claude'):
             command = runner._command()
         self.assertIn('--resume', command)
         prompt = (directory/'system_prompt.md').read_text(encoding='utf-8')
@@ -128,7 +128,7 @@ class ExecutorRestorePolicyTests(RestoreTaskFixture, unittest.TestCase):
             self.addCleanup(runner.close_events)
             self.assertTrue(runner.include_task)
             self.assertTrue(runner.announce_goal)
-            with patch('orchestrator.agent.find_claude_exe', return_value='fixture-claude'):
+            with patch('orchestrator.config.find_claude_exe', return_value='fixture-claude'):
                 runner._command()
             self.assertIn('天空度假村', (directory/'system_prompt.md').read_text(encoding='utf-8'))
             from orchestrator.prompting import current_rules_note

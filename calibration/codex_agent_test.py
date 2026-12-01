@@ -74,6 +74,30 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    async def test_app_server_rejects_tool_call_from_another_thread_or_turn(self):
+        for thread, turn in [('child', 'turn'), ('session', 'old-turn'), ('session', None)]:
+            with self.subTest(thread=thread, turn=turn):
+                denied = await self.runner._rpc_request('item/tool/call',
+                    {'threadId': thread, 'turnId': turn, 'tool': 'celeste_act',
+                     'arguments': {'inputs': ['1,R'], 'thought': '不得推进'}})
+                self.assertFalse(denied['success'])
+                self.assertIn('未执行', response_text(denied))
+        self.server.call_tool.assert_not_awaited()
+
+    def test_host_collaboration_events_follow_environment_capabilities(self):
+        from orchestrator.execution import execution_environment
+        for kind in ('mcpToolCall', 'collabToolCall'):
+            self.runner._event('item/completed', {'threadId': 'session', 'item': {'type': kind}})
+            self.assertTrue(self.runner.fatal)
+            self.runner.fatal = None
+        self.cfg.environment = 'host'
+        self.runner.execution = execution_environment(self.cfg)
+        self.runner.turn_done.clear()
+        for kind in ('mcpToolCall', 'collabToolCall'):
+            self.runner._event('item/completed', {'threadId': 'session', 'item': {'type': kind}})
+        self.assertIsNone(self.runner.fatal)
+        self.assertFalse(self.runner.turn_done.is_set())
+
     def file_result(self, offset=1, *, path='/kb/README.md', text=None, images=None):
         return {'kind': 'text', 'path': path,
                 'text': ('one' if offset == 1 else 'two') if text is None else text,
@@ -81,7 +105,7 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
                 'images': images or []}
 
     async def read(self, offset, *, record=True):
-        with patch('orchestrator.codex_agent.read_file', return_value=self.file_result(offset)) as files:
+        with patch('orchestrator.codex_read.read_file', return_value=self.file_result(offset)) as files:
             result = await self.runner._request('item/tool/call', {'callId': f'read-{offset}',
                 'tool': 'read', 'arguments': {'file_path': '/kb/README.md', 'offset': offset, 'limit': 1}})
         files.assert_called_once()
@@ -241,7 +265,7 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
             await release.wait()
             return {'turnId': 'turn'}
         self.runner.rpc.request = steer
-        with patch('orchestrator.codex_agent.read_file', return_value=self.file_result()):
+        with patch('orchestrator.codex_read.read_file', return_value=self.file_result()):
             task = asyncio.create_task(self.runner._request('item/tool/call', {
                 'callId': 'hidden-kb', 'tool': 'read', 'arguments': {'file_path': '/kb/README.md'}}))
             await asyncio.wait_for(entered.wait(), 1)
@@ -323,7 +347,7 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_timeout_does_not_count_but_late_recorded_input_still_can(self):
         self.runner.rpc.request = AsyncMock(side_effect=TimeoutError('late reply'))
-        with patch('orchestrator.codex_agent.read_file', return_value=self.file_result()):
+        with patch('orchestrator.codex_read.read_file', return_value=self.file_result()):
             result = await self.runner._request('item/tool/call', {'callId': 'timed-read',
                 'tool': 'read', 'arguments': {'file_path': '/kb/README.md'}})
         self.assertFalse(result['success'])
@@ -337,7 +361,7 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
     async def test_truncation_warning_is_in_actual_input_even_when_tool_ack_is_hidden(self):
         page = self.file_result(text='partial')
         page.update(truncated=True, next_offset=2, notice='未返回全部内容，下一页 offset=2。')
-        with patch('orchestrator.codex_agent.read_file', return_value=page):
+        with patch('orchestrator.codex_read.read_file', return_value=page):
             result = await self.runner._request('item/tool/call', {'callId': 'paged-read',
                 'tool': 'read', 'arguments': {'file_path': '/kb/README.md'}})
         text = self.steer_params()['input'][0]['text']
@@ -387,7 +411,7 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_pausing_turn_does_not_steer_reads(self):
         self.runner.pausing = True
-        with patch('orchestrator.codex_agent.read_file', return_value=self.file_result()):
+        with patch('orchestrator.codex_read.read_file', return_value=self.file_result()):
             result = await self.runner._request('item/tool/call', {'callId': 'pausing-kb',
                 'tool': 'read', 'arguments': {'file_path': '/kb/README.md'}})
         self.assertFalse(result['success'])
@@ -397,7 +421,7 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_kb_delivery_failure_does_not_credit_reading(self):
         self.runner.rpc.request = AsyncMock(side_effect=RuntimeError('attachment delivery failed'))
-        with patch('orchestrator.codex_agent.read_file', return_value=self.file_result()):
+        with patch('orchestrator.codex_read.read_file', return_value=self.file_result()):
             result = await self.runner._request('item/tool/call', {'callId': 'failed-kb',
                 'tool': 'read', 'arguments': {'file_path': '/kb/README.md'}})
         self.assertFalse(result['success'])
@@ -406,7 +430,7 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
     async def test_kb_attachment_failure_does_not_credit_text_metadata(self):
         self.runner.rpc.request = AsyncMock(side_effect=RuntimeError('image delivery failed'))
         result_file = self.file_result(images=[{'mimeType': 'image/png', 'data': 'AAAA'}])
-        with patch('orchestrator.codex_agent.read_file', return_value=result_file):
+        with patch('orchestrator.codex_read.read_file', return_value=result_file):
             result = await self.runner._request('item/tool/call', {'callId': 'failed-kb-image',
                 'tool': 'read', 'arguments': {'file_path': '/kb/README.md'}})
         self.assertFalse(result['success'])
@@ -414,7 +438,7 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_kb_acknowledgement_for_other_turn_does_not_credit_reading(self):
         self.runner.rpc.request = AsyncMock(return_value={'turnId': 'replacement'})
-        with patch('orchestrator.codex_agent.read_file', return_value=self.file_result()):
+        with patch('orchestrator.codex_read.read_file', return_value=self.file_result()):
             result = await self.runner._request('item/tool/call', {'callId': 'wrong-turn-kb',
                 'tool': 'read', 'arguments': {'file_path': '/kb/README.md'}})
         self.assertFalse(result['success'])
@@ -437,7 +461,7 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
         page = reader._text_result('/workspace/notes.md', rows.encode(), 1, 2000)
         self.assertGreater(len(page['text']), 60000)
         self.runner.chat_only = self.runner.paused = True
-        with patch('orchestrator.codex_agent.read_file', return_value=page):
+        with patch('orchestrator.codex_read.read_file', return_value=page):
             result = await self.runner._request('item/tool/call', {'callId': 'notes',
                 'tool': 'read', 'arguments': {'file_path': '/workspace/notes.md'}})
         self.assertTrue(result['success'])
@@ -458,7 +482,7 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
     async def test_read_image_is_delivered_as_same_turn_image_in_paused_chat(self):
         self.runner.chat_only = self.runner.paused = True
         image = {'mimeType': 'image/png', 'data': 'AAAA'}
-        with patch('orchestrator.codex_agent.read_file', return_value={
+        with patch('orchestrator.codex_read.read_file', return_value={
                 'kind': 'image', 'path': '/workspace/picture.png', 'images': [image], 'text': 'picture'}):
             result = await self.runner._request('item/tool/call', {'callId': 'picture',
                 'tool': 'read', 'arguments': {'file_path': '/workspace/picture.png'}})
@@ -470,7 +494,7 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
             'data:image/png;base64,AAAA' for part in params['input']))
 
     async def test_read_worker_error_is_not_reported_as_success(self):
-        with patch('orchestrator.codex_agent.read_file', return_value={
+        with patch('orchestrator.codex_read.read_file', return_value={
                 'kind': 'error', 'text': 'file missing'}):
             result = await self.runner._request('item/tool/call', {'callId': 'missing',
                 'tool': 'read', 'arguments': {'file_path': '/workspace/missing'}})
@@ -488,7 +512,7 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
                 self.runner.note_reminders.pending['after'] = (1, 'NOTE-REMINDER-TEXT')
                 self.runner.rpc.request = (AsyncMock(side_effect=steer_error) if steer_error
                                            else AsyncMock(return_value={'turnId': 'turn'}))
-                with patch('orchestrator.codex_agent.read_file', **worker):
+                with patch('orchestrator.codex_read.read_file', **worker):
                     result = await self.runner._request('item/tool/call', {'callId': label,
                         'tool': 'read', 'arguments': {'file_path': '/workspace/x'}})
                 self.assertFalse(result['success'])
@@ -547,7 +571,7 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
         for worker in ({'return_value': self.file_result(path='/workspace/notes.md')},
                        {'return_value': {'kind': 'error', 'error': 'missing'}}):
             with self.subTest(worker=worker), patch.object(self.metrics, 'take_live_reminder', return_value=40.0), \
-                    patch('orchestrator.codex_agent.read_file', **worker):
+                    patch('orchestrator.codex_read.read_file', **worker):
                 result = await self.runner._request('item/tool/call', {'callId': 'live-read',
                     'tool': 'read', 'arguments': {'file_path': '/workspace/notes.md'}})
             self.assertNotIn(LIVE_NOTE, response_text(result))
@@ -613,7 +637,7 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
                     def read_during_turn_change(*args):
                         self.runner.turn_id = 'successor'
                         return self.file_result(path='/workspace/x')
-                    with patch('orchestrator.codex_agent.read_file', side_effect=read_during_turn_change):
+                    with patch('orchestrator.codex_read.read_file', side_effect=read_during_turn_change):
                         result = await self.runner._request('item/tool/call', {'tool': tool,
                             'arguments': {'file_path': '/workspace/x'}})
                 else:
@@ -637,7 +661,7 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
         for tool, operation in (('glob', 'glob'), ('grep', 'grep')):
             found = {'kind': operation, 'path': '/workspace', 'text': '/workspace/notes.md', 'images': [],
                      'matches': 1, 'truncated': False, 'next_offset': None}
-            with patch('orchestrator.codex_agent.search_files', return_value=found) as search:
+            with patch('orchestrator.codex_read.search_files', return_value=found) as search:
                 result = await self.runner._request('item/tool/call', {'callId': tool, 'tool': tool,
                     'arguments': {'pattern': '*.md'}})
             self.assertTrue(result['success'], result)
@@ -646,7 +670,7 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('/workspace/notes.md', self.steer_params()['input'][0]['text'])
         listing = {'kind': 'directory', 'path': '/workspace', 'text': '目录 /workspace', 'images': [],
                    'entries': 1, 'truncated': False, 'next_offset': None}
-        with patch('orchestrator.codex_agent.read_file', return_value=listing):
+        with patch('orchestrator.codex_read.read_file', return_value=listing):
             result = await self.runner._request('item/tool/call', {'callId': 'ls', 'tool': 'read',
                 'arguments': {'file_path': '/workspace'}})
         self.assertTrue(result['success'])
@@ -888,7 +912,7 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
         self.register_file_tools({'celeste_read', 'celeste_glob', 'celeste_grep'})
         before = self.metrics.state.tool_calls
         for name in ('read', 'celeste_read'):
-            with self.subTest(name=name), patch('orchestrator.codex_agent.read_file',
+            with self.subTest(name=name), patch('orchestrator.codex_read.read_file',
                     return_value=self.file_result()) as worker:
                 result = await self.runner._request('item/tool/call', {'callId': name,
                     'tool': name, 'arguments': {'file_path': '/kb/README.md'}})
@@ -903,7 +927,7 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.planning.rounds_used, 0)
         for canonical in ('glob', 'grep'):
             for name in (canonical, 'celeste_' + canonical):
-                with self.subTest(name=name), patch('orchestrator.codex_agent.search_files', return_value={
+                with self.subTest(name=name), patch('orchestrator.codex_read.search_files', return_value={
                         'kind': canonical, 'text': 'match', 'path': '/workspace', 'images': [], 'matches': 1}) as worker:
                     result = await self.runner._request('item/tool/call', {'callId': name,
                         'tool': name, 'arguments': {'pattern': 'test'}})
@@ -1409,7 +1433,7 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_legacy_programming_entries_explain_disabled_without_execution(self):
         for name in ('celeste_bash', 'celeste_write'):
-            with self.subTest(tool=name), patch('orchestrator.codex_agent.read_file') as files:
+            with self.subTest(tool=name), patch('orchestrator.codex_read.read_file') as files:
                 result = await self.runner._request('item/tool/call', {'tool':name,
                     'arguments':{'command':'python3 old.py', 'path':'/workspace/old.py', 'content':'old'}})
                 self.assertFalse(result['success'])

@@ -1,7 +1,7 @@
 """Render tool references from the actual executor capability contract."""
 import re
 
-from .execution import workspace_capabilities
+from .execution import execution_environment, workspace_capabilities
 
 
 GAME_NAMES = ('observe', 'act', 'narrate', 'set_effort', 'stop_run', 'finish_goal', 'exit_level',
@@ -12,6 +12,8 @@ def tool_name(cfg, name):
     if getattr(cfg, 'engine', 'claude') != 'codex':
         return name
     if name in GAME_NAMES:
+        if getattr(cfg, 'external_player', None):
+            return 'mcp__celeste_host__' + name
         return 'celeste_' + name
     return {'Read': 'read', 'Glob': 'glob', 'Grep': 'grep',
             'Write': 'apply_patch', 'Edit': 'apply_patch', 'Bash': '原生 Shell'}.get(name, name)
@@ -50,8 +52,22 @@ def render_tool_references(text, cfg, *, legacy=True):
 
 def environment_instructions(cfg):
     workspace = workspace_capabilities(cfg)
+    environment = execution_environment(cfg)
     if not workspace.workspace_read:
         return '当前只有游戏工具，没有文件或程序工具；按观测与工具说明操作。'
+    if environment.local_files:
+        directory = environment.path(cfg, 'workspace')
+        kb = environment.path(cfg, 'kb')
+        simulator = (' 预置模拟器目录 ' + environment.path(cfg, 'sim') + '。') if getattr(cfg, 'sim', False) else ''
+        if getattr(cfg, 'external_player', None):
+            files = '使用本机原生文件和程序工具。'
+        elif getattr(cfg, 'engine', 'claude') == 'claude':
+            files = '使用本机原生 Read 和 Bash，按上述目录对应指南里的 /workspace、/kb 和 /sim。必读进度按 Read 的实际结果计量。'
+        else:
+            files = ('可用原生 Shell 和编辑工具。专用 read、glob、grep 也接受工作区和知识库的本机路径，'
+                     '兼容 /workspace 和 /kb 路径。必读进度按 read 的实际接收回执计量。')
+        return (f'本机工作目录 {directory}，知识库目录 {kb}。{simulator}' + files
+                + '文件访问、网络和子代理沿用当前本机应用设置。游戏操作遵守本次主控状态与权限。')
     if getattr(cfg, 'engine', 'claude') == 'codex':
         tools = ('必读计量只认专用 read，Shell 读文件不计准备进度；工作区读写和程序始终可用。'
                  '旧会话工具名以恢复通知为准。图像通过当前轮附件送达，核对帧号与标签。')
@@ -68,10 +84,11 @@ def reference_path(cfg, name):
         return None
     from .kb_access import KB_ROOT
     from . import kb_layout
+    environment = execution_environment(cfg)
     rel = kb_layout.TOOL_REFERENCES.get(name, 'shared/tools/'+name)
     if getattr(cfg, '_kb_bound_view', None) is not None:
         manifest = kb_layout.read_manifest(cfg.kb_dir)
-        return '/kb/'+rel if manifest and rel in manifest['hashes'] else None
+        return environment.path(cfg, 'kb', rel) if manifest and rel in manifest['hashes'] else None
     if kb_layout.enabled(KB_ROOT):
         old = kb_layout.SHARED_ALIASES.get(rel, ())
         aliases = (*old, *('explore/'+path for path in old))
@@ -79,10 +96,10 @@ def reference_path(cfg, name):
         if (not (KB_ROOT/rel).is_file() or deny.intersection((rel, *aliases))
                 or any(rel.startswith(path + '/') for path in deny)):
             return None
-        return '/kb/' + rel
+        return environment.path(cfg, 'kb', rel)
     rel = ('help/' if getattr(cfg, 'mode', 'speedrun') == 'explore' else 'explore/help/') + name
     if rel in (getattr(cfg, 'kb_deny', None) or []):
         return None
     if not (cfg.kb_source / rel).is_file():
         return None
-    return '/kb/' + rel
+    return environment.path(cfg, 'kb', rel)

@@ -75,8 +75,8 @@ class Bridge(SpeedrunBridge):
 
 
 @asynccontextmanager
-async def mcp(port):
-    async with httpx2.AsyncClient(trust_env=False) as http:
+async def mcp(port, *, headers=None):
+    async with httpx2.AsyncClient(trust_env=False, headers=headers) as http:
         async with streamable_http_client(f'http://127.0.0.1:{port}/mcp', http_client=http) as (read, write):
             async with ClientSession(read, write) as client:
                 await client.initialize()
@@ -131,6 +131,46 @@ class ExternalPlayerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.cfg.runtime, 'host')
         self.assertEqual(self.cfg.engine, 'codex')
         self.assertEqual(self.cfg.speedrun_target_ticks, 490_790_000)
+
+    async def test_desktop_uses_shared_exploration_goal_and_wall_budget(self):
+        start = START[:]
+        del start[start.index('--speedrun-target-seconds'):start.index('--speedrun-target-seconds') + 2]
+        start[start.index('--mode') + 1] = 'explore'
+        self.cfg, self.args = parse(*start, '--external-player', THREAD, '--goal', '验证原生会话的目标', '--no-record')
+        self.cfg.collision_image = 'off'
+        self.bridge.state = 'level'
+        async with self.controller() as (task, _, _, _):
+            async with mcp(self.cfg.mcp_port) as client:
+                names = {tool.name for tool in (await client.list_tools()).tools}
+                self.assertIn('finish_goal', names)
+                self.assertNotIn('start_speedrun_recording', names)
+                time = await client.call_tool('observe', {'detail': 'time'})
+                budget = json.loads(time.content[0].text)['real']
+                self.assertEqual(budget['budget_seconds'], self.cfg.budget_seconds)
+                self.assertGreater(budget['remaining_seconds'], self.cfg.budget_seconds - 10)
+                result = await client.call_tool('finish_goal', {'goal': '验证原生会话的目标', 'evidence': '只读观察通过'})
+                self.assertFalse(result.is_error, result.content)
+            finished = await asyncio.wait_for(task, 8)
+            self.assertEqual(finished['goal']['completion_report']['goal'], '验证原生会话的目标')
+
+    async def test_host_plan_retry_rejects_unauthenticated_mcp_before_movement(self):
+        self.cfg._host_retry_token = 'f' * 40
+        self.bridge.state = 'level'
+        async with self.controller() as (task, directory, _, _):
+            plan = self.cfg.workspace_dir / 'retry.json'
+            plan.write_text(json.dumps({'inputs': ['1,R'], 'retry': {'command': 'exit 0', 'on': ['death']}}))
+            payload = {'plan_file': str(plan), 'thought': '验证重算调用来源'}
+            frame = self.bridge.frame
+            async with mcp(self.cfg.mcp_port) as client:
+                refused = await client.call_tool('act', payload)
+                self.assertIn('验证调用来源', refused.content[0].text)
+                self.assertEqual(self.bridge.frame, frame)
+            async with mcp(self.cfg.mcp_port, headers={'X-Celeste-Host-Retry': self.cfg._host_retry_token}) as client:
+                accepted = await client.call_tool('act', payload)
+                self.assertFalse(accepted.is_error, accepted.content)
+                self.assertGreater(self.bridge.frame, frame)
+            RunControl(directory).enqueue('stop', '')
+            await asyncio.wait_for(task, 8)
 
     async def test_http_formal_play_preserves_recording_and_strict_time_across_attempts(self):
         dist = self.cfg.sim_dir
@@ -297,7 +337,7 @@ class ExternalPlayerTests(unittest.IsolatedAsyncioTestCase):
             def __init__(self, *_args):
                 self.calls = []
 
-            async def start(self, text='继续', *, attach=True, permitted=lambda: True):
+            async def start(self, text='继续', *, attach=True, attach_only=False, permitted=lambda: True):
                 index = len(self.calls)
                 self.calls.append((text, attach))
                 await started[index].wait()

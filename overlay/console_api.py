@@ -140,6 +140,7 @@ def status() -> dict:
 
 
 def options() -> dict:
+    from orchestrator.execution import environment_form_options
     from orchestrator.gamepaths import celeste_dir_info
     from orchestrator.launch_options import DEFAULTS, MAPS
     from orchestrator.play_scope import sim_available
@@ -166,7 +167,8 @@ def options() -> dict:
             "sides": [{"id": i, "side": side} for side in ("B", "C") for i in SIDE_CHAPTERS],
             "checkpoints": checkpoints,
             "saves": saves, "saves_error": saves_error, "sim_available": sim_available(REPO_ROOT),
-            "defaults": {**DEFAULTS, "hud_mod": None}, "deploy": {k: deploy.get(k) for k in ("agent", "save", "chapters")},
+            "defaults": {**DEFAULTS, "hud_mod": None}, "execution_environments": environment_form_options(),
+            "deploy": {k: deploy.get(k) for k in ("agent", "save", "chapters")},
             "maps": [{"id": k, "label": v, "enabled": True} for k, v in MAPS.items()]
                     + [{"id": "mod", "label": "MOD 地图", "enabled": False, "note": "未来版本中支持"}],
             "tunables": catalog(), "tunable_groups": list(GROUPS), "prefs": load_prefs(), "game": celeste_dir_info(),
@@ -796,7 +798,7 @@ def _button_template(name):
 
 # ---------------------------------------------------------------- 关于页
 
-CONSOLE_VERSION = "1.51.3"     # 控制台的版本（启动器 CelesteAIConsole.exe 的文件版本相同）
+CONSOLE_VERSION = "1.52.0"     # 控制台的版本（启动器 CelesteAIConsole.exe 的文件版本相同）
 GITHUB = "https://github.com/fluency753/Celeste_AI_Play"
 AUTHORS = [{"name": "Fluency", "url": "https://space.bilibili.com/490510003"},
            {"name": "Mechanic Pig", "url": "https://space.bilibili.com/384651096"}]

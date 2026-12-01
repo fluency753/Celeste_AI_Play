@@ -608,7 +608,7 @@
 
         <div class="group-title">运行方式与端口</div>
         <div class="row">
-          <label class="field">运行方式<select id="runMode"><option value="container">Docker 容器（默认）</option><option value="host">本机（只有游戏工具，没有沙箱）</option></select></label>
+          <label class="field">运行环境<select id="runMode"><option value="container">Docker 容器</option><option value="host">旧版兼容（仅游戏工具）</option></select></label>
         </div>
         <div class="row" style="margin-top:8px">
           <label class="field">自写程序最多用几个 CPU 核（探索模式）<input type="number" id="agentCpus" min="1" step="1" placeholder="默认本机的核数"></label>
@@ -1224,6 +1224,9 @@ function markdown(src, base = "") {
 
 async function loadOptions() {
   const o = ui.options = await getJSON("/api/console/options");
+  if (o.execution_environments) {
+    $("runMode").replaceChildren(...o.execution_environments.map(env => new Option(env.label, env.id)));
+  }
   ui.profiles = o.profiles || null;
   const form = ui.profiles?.current?.form || null;
   ui.pins = new Set(pinsOf(form));

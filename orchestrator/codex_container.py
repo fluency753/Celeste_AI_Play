@@ -31,8 +31,10 @@ class CodexLoginBusy(RuntimeError):
 class CodexLoginRequired(RuntimeError):
     def __init__(self, container):
         self.container = container
-        super().__init__(f'Codex 容器 {container} 需要登录或重新授权。请运行 '
-                         f'.\\.venv\\Scripts\\python.exe -m orchestrator.codex_container --container {container} login')
+        message = (f'Codex 容器 {container} 需要登录或重新授权。请运行 '
+                   f'.\\.venv\\Scripts\\python.exe -m orchestrator.codex_container --container {container} login'
+                   if container else '本机 Codex 需要登录或重新授权。请在 Codex 桌面或用 codex login 登录。')
+        super().__init__(message)
 
 
 def ensure_account_container(*, image=None, log=print) -> str:
