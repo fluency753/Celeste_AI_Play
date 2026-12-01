@@ -223,7 +223,7 @@ def read_history(directory, metrics, limit=12):
             known = {item['id'] for item in items}
             for item in earlier:
                 ident = item['id']
-                if ident.startswith('public:'):
+                if ident.startswith(('public:', 'system:compaction:')):
                     if ident not in known:
                         items.append(item)
                 else:

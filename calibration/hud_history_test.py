@@ -66,11 +66,15 @@ class HistoryTests(unittest.TestCase):
         publish(old, "public:old", "前一段", wall=2)
         publish(old, "public:attached", "接管同一轮", wall=3)
         publish(old, "act:1:0", "上一段动作", wall=3.5, kind="尝试")
+        publish(old, "system:compaction:compact", "正在压缩上下文", wall=3.8, role="system", kind="系统")
         publish(current, "public:attached", "接管同一轮", wall=3)
         publish(current, "public:new", "新一轮", wall=4)
+        publish(current, "system:compaction:compact", "上下文压缩完成。", wall=4.5, role="system", kind="系统")
         publish(current, "act:1:0", "当前动作", wall=5, kind="尝试")
-        self.assertEqual([item["id"] for item in read_history(current, {})],
-                         ["public:old", "public:attached", "old:act:1:0", "public:new", "act:1:0"])
+        items = read_history(current, {})
+        self.assertEqual([item["id"] for item in items], [
+            "public:old", "public:attached", "old:act:1:0", "public:new", "system:compaction:compact", "act:1:0"])
+        self.assertEqual(items[-2]["text"], "上下文压缩完成。")
 
     def test_initial_history_read_skips_old_bytes_and_waits_for_complete_tail(self):
         path = self.root / "tail.jsonl"

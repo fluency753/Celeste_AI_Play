@@ -31,7 +31,7 @@ class TurnLog:
         self.active = None
         self.terminals = OrderedDict()
         self.inputs = OrderedDict()
-        self.messages = deque(maxlen=240)
+        self.public_items = deque(maxlen=240)
         self.pending = b''
         self.identity = None
         self.lock = threading.Lock()
@@ -43,7 +43,7 @@ class TurnLog:
     def status(self, turn):
         with self.lock:
             active = self._read()
-            return active, self.terminals.get(turn), [row[1:] for row in self.messages if row[0] == turn]
+            return active, self.terminals.get(turn), [row[1:] for row in self.public_items if row[0] == turn]
 
     def queued_turn(self, client_id):
         with self.lock:
@@ -72,7 +72,7 @@ class TurnLog:
                 *records, self.pending = (self.pending + chunk).split(b'\n')
                 for raw in records:
                     if not any(marker in raw for marker in (b'"task_started"', b'"task_complete"', b'"turn_aborted"',
-                                                            b'"AgentMessage"', b'"UserMessage"', b'"error"')):
+                                                            b'"AgentMessage"', b'"UserMessage"', b'"ContextCompaction"', b'"error"')):
                         continue
                     try:
                         row = json.loads(raw)
@@ -91,18 +91,24 @@ class TurnLog:
                     elif kind == 'error' and self.active and turn in (None, self.active) and not event.get('will_retry'):
                         self._remember(self.terminals, self.active, 'error')
                         self.active = False
-                    elif kind == 'item_completed' and turn and (item := event.get('item')):
-                        if item.get('type') == 'UserMessage' and item.get('client_id'):
-                            self._remember(self.inputs, item['client_id'], turn)
-                        elif (item.get('type') == 'AgentMessage' and item.get('id')
-                              and item.get('phase') in {'commentary', 'final_answer'}):
-                            text = ''.join(part['text'] for part in item.get('content', [])
-                                           if part.get('type') == 'Text' and isinstance(part.get('text'), str))
-                            if text.strip():
-                                when = event.get('completed_at_ms')
-                                self.messages.append((turn, item['id'], text,
-                                                      when / 1000 if isinstance(when, (int, float)) else None))
+                    elif kind in {'item_started', 'item_completed'} and turn and (item := event.get('item')):
+                        self._read_item(turn, kind == 'item_completed', item, event)
         return self.active
+
+    def _read_item(self, turn, completed, item, event):
+        kind, ident = item.get('type'), item.get('id')
+        stamp = event.get('completed_at_ms' if completed else 'started_at_ms')
+        wall = stamp / 1000 if isinstance(stamp, (int, float)) else None
+        if kind == 'ContextCompaction' and ident:
+            phase = 'compaction_completed' if completed else 'compaction_started'
+            self.public_items.append((turn, phase, ident, None, wall))
+        elif completed and kind == 'UserMessage' and item.get('client_id'):
+            self._remember(self.inputs, item['client_id'], turn)
+        elif completed and kind == 'AgentMessage' and ident and item.get('phase') in {'commentary', 'final_answer'}:
+            text = ''.join(part['text'] for part in item.get('content', [])
+                           if part.get('type') == 'Text' and isinstance(part.get('text'), str))
+            if text.strip():
+                self.public_items.append((turn, 'message', ident, text, wall))
 
 
 class DesktopWake:

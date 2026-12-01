@@ -291,6 +291,7 @@ class ExternalPlayerTests(unittest.IsolatedAsyncioTestCase):
         cleanup = asyncio.Event()
         active = None
         terminal = {}
+        public = [('message', 'one', '公开消息', 1.0)]
 
         class Desktop:
             def __init__(self, *_args):
@@ -306,7 +307,7 @@ class ExternalPlayerTests(unittest.IsolatedAsyncioTestCase):
                 return self.confirmed_turn
 
             async def status(self, turn):
-                return active, terminal.get(turn), [('one', '公开消息', 1.0)] if turn == 'current-turn' else []
+                return active, terminal.get(turn), list(public) if turn == 'current-turn' else []
 
         self.cfg.external_player_wake = True
         desktop = Desktop()
@@ -327,6 +328,14 @@ class ExternalPlayerTests(unittest.IsolatedAsyncioTestCase):
                     response = await client.call_tool('observe', {'detail': 'time'})
                     self.assertIn('remaining_seconds', json.loads(response.content[0].text)['real'])
                 self.assertEqual([item['text'] for item in read_history(directory, {})], ['公开消息'])
+                public.append(('compaction_started', 'compact', None, 2.0))
+                await self.wait_for(lambda: len(read_history(directory, {})) == 2)
+                self.assertIn('正在压缩', read_history(directory, {})[-1]['text'])
+                public.append(('compaction_completed', 'compact', None, 3.0))
+                await self.wait_for(lambda: read_history(directory, {})[-1]['text'] == '上下文压缩完成。')
+                self.assertEqual([item['id'] for item in read_history(directory, {})], ['public:one', 'system:compaction:compact'])
+                public.append(('compaction_started', 'unfinished', None, 4.0))
+                await self.wait_for(lambda: load_json(directory / 'metrics.json')['status'] == 'compacting')
                 terminal['current-turn'] = 'task_complete'
                 active = False
                 async with mcp(self.cfg.mcp_port) as client:
@@ -337,6 +346,7 @@ class ExternalPlayerTests(unittest.IsolatedAsyncioTestCase):
                         while not await game_gate_closed():
                             await asyncio.sleep(.05)
                 self.assertEqual(len(desktop.calls), 1)
+                self.assertNotEqual(load_json(directory / 'metrics.json')['status'], 'compacting')
                 cleanup.set()
                 await self.wait_for(lambda: len(desktop.calls) == 2)
                 self.assertIn('主控系统消息｜自动续轮', desktop.calls[1][0])

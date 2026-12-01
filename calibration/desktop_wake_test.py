@@ -107,7 +107,18 @@ class DesktopWakeTests(unittest.IsolatedAsyncioTestCase):
             stream.write(event('item_completed', 'other',
                                item={'type': 'AgentMessage', 'phase': 'final_answer', 'id': 'other',
                                      'content': [{'type': 'Text', 'text': '场外'}]}))
-        self.assertEqual(TurnLog(self.log).status('round'), ('round', None, [('public', '状态', 1.0)]))
+        self.assertEqual(TurnLog(self.log).status('round'), ('round', None, [('message', 'public', '状态', 1.0)]))
+
+    def test_compaction_lifecycle_uses_only_structured_public_items(self):
+        item = {'type': 'ContextCompaction', 'id': 'compact'}
+        with self.log.open('ab') as stream:
+            stream.write(event('task_started'))
+            stream.write(event('item_started', started_at_ms=1000, item=item))
+            stream.write(b'{"type":"compacted","payload":{"message":"private history"}}\n')
+            stream.write(event('item_completed', completed_at_ms=3000, item=item))
+            stream.write(event('item_completed', 'unrelated', item={'type': 'ContextCompaction', 'id': 'other'}))
+        self.assertEqual(TurnLog(self.log).status('round'), ('round', None, [
+            ('compaction_started', 'compact', None, 1.0), ('compaction_completed', 'compact', None, 3.0)]))
 
     async def test_cancellation_during_queue_cleanup_completes_owned_delete(self):
         deleting, release = asyncio.Event(), asyncio.Event()

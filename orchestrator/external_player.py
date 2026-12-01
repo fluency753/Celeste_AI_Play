@@ -119,6 +119,7 @@ class ExternalPlayer(SessionControls):
                 self.wake_action = None
             if self.wake_task is not None:
                 await self._interrupt_user()
+            self.metrics.set_compacting(False)
             if not self.paused:
                 self._agent_pause('无法核对桌面会话轮次，试玩已暂停。', kind='error',
                                   category='external_dependency', error=exc)
@@ -131,10 +132,17 @@ class ExternalPlayer(SessionControls):
             if self.wake_action is not None:
                 self.control.mark(self.wake_action, 'submitted', '已确认原桌面会话开始，恢复计时')
                 self.wake_action = None
-        for ident, text, wall in messages:
-            if ident not in self.public_ids:
+        for kind, ident, text, wall in messages:
+            key = kind, ident
+            if key in self.public_ids:
+                continue
+            if kind == 'message':
                 self._public_message(ident, text, wall=wall)
-                self.public_ids.add(ident)
+            else:
+                self._public_compaction(ident, completed=kind == 'compaction_completed', wall=wall)
+            self.public_ids.add(key)
+        if self.desktop_turn is not None and active != self.desktop_turn:
+            self.metrics.set_compacting(False)
         if self.wake_task is not None and self.wake_task.done():
             if (not self.wake_observed and not self.wake_cancelled and self.desktop.confirmed_turn
                     and self._play_can_continue() and (self.wake_action is not None or not self.paused)):
@@ -239,6 +247,7 @@ class ExternalPlayer(SessionControls):
                 await asyncio.gather(self.wake_task, return_exceptions=True)
             async with self.action_lock:
                 await asyncio.to_thread(self._wait_for_bridge_boundary)
+            self.metrics.set_compacting(False)
             self.metrics.pause()
             self.metrics.finish_wall_budget()
             self.control.heartbeat(stopped=True, phase='stopped')
