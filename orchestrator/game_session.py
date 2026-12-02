@@ -333,6 +333,20 @@ class ActOutcome:
     attempts: list[dict] = field(default_factory=list)   # 每次执行与每次重算的摘要（有自动重试时多于一项）
 
 
+def check_analog_token(token: str) -> None:
+    """A:角度（推满的摇杆）或 A:x:y（摇杆原值，各在 -1～1 之间），写法与桥接、预置模拟器一致。"""
+    import math
+    parts = token[2:].split(':')
+    try:
+        values = [float(part) for part in parts]
+    except ValueError as exc:
+        raise ActError(f"摇杆写法错误：{token}（A:角度 或 A:x:y）") from exc
+    if len(values) not in (1, 2) or not all(math.isfinite(v) for v in values):
+        raise ActError(f"摇杆写法错误：{token}（A:角度 或 A:x:y）")
+    if len(values) == 2 and not all(-1.0 <= v <= 1.0 for v in values):
+        raise ActError(f"摇杆原值须在 -1～1 之间：{token}")
+
+
 def expand_inputs(inputs: list[str], max_frames: int, allowed: set[str] = AGENT_LETTERS) -> list[str]:
     """把 ["6,R,J", "10,R"] 展开成逐帧按键文本，并做与桥接一致的校验。"""
     if not isinstance(inputs, list) or not inputs:
@@ -351,12 +365,9 @@ def expand_inputs(inputs: list[str], max_frames: int, allowed: set[str] = AGENT_
         tokens = [t.strip().upper() for t in keys.replace("+", ",").split(",") if t.strip()]
         for t in tokens:
             if t.startswith("A:"):
-                try:
-                    float(t[2:])
-                except ValueError as exc:
-                    raise ActError(f"角度写法错误：{t}") from exc
+                check_analog_token(t)
             elif not set(t) <= allowed:
-                raise ActError(f"未知按键 {t!r}；可用：{' '.join(sorted(allowed))}，以及 A:角度")
+                raise ActError(f"未知按键 {t!r}；可用：{' '.join(sorted(allowed))}，以及 A:角度、A:x:y")
         frames.extend([",".join(tokens)] * n)
         if len(frames) > max_frames:
             raise ActError(f"一次最多推进 {max_frames} 帧，请拆成多次 act")
@@ -455,6 +466,7 @@ class GameSession:
         self._last_positions: dict = {}
         self._last_room = None
         self._input_formats = None
+        self._raw_stick = None                   # 桥接是否认 A:x:y（hello 的 raw_stick，1.26.0 起）
         self._held_input = ("", "celeste_ai")   # 最近一次真正喂给游戏的那一帧按键与格式（思考僵直时保持它）
         self.token_menu = TokenMenu(self) if getattr(cfg, 'token_drift', False) else None
         self.token_ack_frames, self.token_ack_s = 0, 0.0
@@ -685,6 +697,7 @@ class GameSession:
                                      self.last_obs.get('frame'), level.get('deaths'))
         self._persist_transition_wait({'wait': None}, required=True)
         self._input_formats = None
+        self._raw_stick = None
         self._last_positions, self._last_room = {}, None
         self._collision_png = None
         self._held_input = held
@@ -1897,6 +1910,10 @@ class GameSession:
         else:
             allowed = self._allowed_letters()
             frames = expand_inputs(plan.inputs, act_frame_cap(self.cfg), allowed)
+            if any(token.startswith('A:') and token.count(':') == 2 for frame in frames for token in frame.split(',')):
+                with self.lock:
+                    if self._raw_stick is None:self._raw_stick = bool(self.client.call('hello').get('raw_stick'))
+                if not self._raw_stick:raise ActError('摇杆原值 A:x:y 需要桥接 1.26.0 或更新版本')
         least = self._least_frames(plan, len(frames))
         if len(frames) < least:
             raise ActError(f"一次至少推进 {least} 帧（这次只有 {len(frames)} 帧）：请在末尾补上空帧或继续保持按键；"
@@ -1959,7 +1976,7 @@ class GameSession:
             if stiff.get("info"):
                 result["stiffness"] = stiff["info"]
             result['input_format'] = stiff["info"]["input_format"] if skipped else plan.input_format
-            if plan.input_format == 'celeste_tas':
+            if plan.input_format == 'celeste_tas' or plan.input_source is not None:   # TAS 文件转成 celeste_ai 的窗口同样给游标
                 used = result['consumed']
                 source = plan.input_source or {}
                 offset = source.get('offset', 0)
@@ -1970,7 +1987,7 @@ class GameSession:
                 if used < len(locations):result['input_cursor']['next_location'] = locations[used]
                 elif source.get('following_location'):result['input_cursor']['next_location'] = source['following_location']
                 result['remaining_inputs'] = tas.compress(frames[used:])
-            if (result.get('stop') in {'recording_boundary', 'native_transition', 'map_task_boundary'} or result.get('token_boundary_limited')) and plan.input_format != 'celeste_tas':
+            if (result.get('stop') in {'recording_boundary', 'native_transition', 'map_task_boundary'} or result.get('token_boundary_limited')) and 'input_cursor' not in result:
                 result['remaining_inputs']=tas.compress(frames[result.get('consumed',0):])
             if self.sim_energy and not skipped:
                 from .sim_assist import moving_frames

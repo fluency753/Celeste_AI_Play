@@ -47,8 +47,9 @@ class TokenMenu:
             raise ValueError('暂停上下文导航凭据无效')
         if fmt == 'celeste_ai':
             expand_inputs(['1,' + keys if keys else '1'], 1, PLAY_LETTERS)
-            if any(token.upper().startswith('A:') and not math.isfinite(float(token[2:])) for token in keys.split(',')):
-                raise ValueError('暂停前模拟方向不是有限角度')
+            if any(token.upper().startswith('A:') and not all(math.isfinite(float(v)) for v in token[2:].split(':'))
+                   for token in keys.split(',')):
+                raise ValueError('暂停前模拟方向不是有限值')
         else:
             if any(not token or not set(token) <= TAS_HELD_LETTERS for token in keys.split(',') if keys):
                 raise ValueError('暂停前快照包含菜单按键')

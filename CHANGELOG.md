@@ -4,6 +4,9 @@
 
 ## 2026-12-02
 
+- **项目 1.56.0 / Bridge 1.26.0 / Runtime 1.2.0：摇杆原值 `A:x:y`，人类 TAS 的 `F` 摇杆行按 AnalogMode 逐位换算。**真手柄每个轴只能报告 16 位整数，CelesteTAS 的 AnalogMode（Circle、Square、Precise）把角度换成这种量化值再按死区换算后写进手柄状态，`A:角度`（推满、按角度求 cos/sin）复现不了。新写法 `A:x:y` 把左摇杆值按单精度原样写入（x 向右、y 向上为正，各在 -1～1，长度不必是 1），act、模拟器与 `/sim` 都接受，出现时同样取代 `L R U D`；解析与写入在常驻核心里，所以 Bridge 1.26.0 依赖 Runtime 1.2.0（要一起部署，常驻核心变了需要重启游戏），桥接在 `hello` 里报告 `raw_stick`，主控对旧桥接在执行前明确拒绝。工作区 `game/tas.py`：读选区时照算 `AnalogMode`／`AnalogueMode` 行（选区之前的模式用 `analog_mode` 指定，默认 Ignore），`F,角度,幅度` 按 CelesteTAS AnalogHelper 同样的算法换成摇杆原值；含 `F` 的窗口要用 `window(..., input_format='celeste_ai')`，按键照模拟器换算，带来源游标，`remaining_inputs` 也是 celeste_ai 格式（act 对带来源的 celeste_ai 计划同样返回 `input_cursor`）。`F` 与 `L R U D` 同一行（CelesteTAS 里还会按住同名按钮）、A/M 独立方向和自定义键仍明确拒绝。另修复原生检查 `calibration/tas_input` 自 Bridge 1.3.1 起编译不过（缺 MonoMod 引用与 `Log.Error`）。
+  验证：Python 换算与 CelesteTAS 的 C# 算法在 5560 组角度、幅度与四种模式上逐位相同（含 -0、死区内的 9.6E-06、Precise 放弃一个轴、Square 幅度为 0），其中 11 组写进回归；新回归覆盖换算、AnalogMode 行、窗口与游标、旧桥接拒绝、act 校验，均在修改前失败；全量回归 2467 项与静态检查通过。原生检查 `tas_input` 新增摇杆原值逐位写入、方向键被取代、往返与非法值。AI 副本的 test 存档实机录制：6A 羽毛飞行里依次输入 16 种量化值（每种 6 帧与 12 帧两组，119 与 131 帧）、1A 地面小幅度推杆与斜向冲刺（140 帧）、方向键与原值交替（69 帧），游戏与模拟器逐帧位置、速度、状态全部一致。启动器文件版本为 1.56.0。
+
 - **项目 1.55.0：为优化人类 TAS 的新一代速通准备主控能力（转场按键、本机内存、参考工作区、聊天中继、服务端树搜索、离线房间库）。**Bridge 与 Runtime 无变更。
   - `act` 新增 `transition_input`（只用于默认的 `celeste_ai` 格式）：默认 `hold` 与原来相同，主控按住出房那一帧的键代为走完转场；`plan` 时计划里换房之后的帧原样逐帧执行，Madeline 可操作时也不在出房那一帧强制停下，按键用完而转场还没走完时主控不代按、带说明交回，由智能体接着给转场剩余帧的按键（复现依赖转场里松键或缓冲的人类 TAS）。工具说明与使用说明同步。
   - 新增 `--host-memory-limit-gb`：主控约每 5 秒在本机读取物理内存（Windows 用 GlobalMemoryStatusEx），写到工作区 `game/host_memory.json`（容器与沙箱里的 `/proc/meminfo` 只反映 Docker 虚拟机）；提示词写明上限与文件。本机总用量从上限以下升到上限以上时随下一次工具结果提醒一次（回落到上限 1 GB 以下后再超过会再提醒），不暂停试玩、不结束程序，不改虚拟机的内存上限。设了它时主控代跑模拟的容器不再另设 3 GB 内存上限。续跑与聊天沿用。

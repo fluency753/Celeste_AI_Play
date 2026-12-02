@@ -7,6 +7,12 @@
   <ItemGroup>
     <Reference Include="$(CelestePrefix)/Celeste.dll" Publicize="true" />
     <Reference Include="$(CelestePrefix)/FNA.dll" Publicize="true" />
+    <!-- InputInjector 的绑定重套用到 Hook（桥接 1.3.1 起）；检查程序不挂钩，只需能编译、能加载 -->
+    <Reference Include="$(CelestePrefix)/MonoMod.RuntimeDetour.dll" />
+    <Reference Include="$(CelestePrefix)/MonoMod.Utils.dll" />
+    <Reference Include="$(CelestePrefix)/MonoMod.Core.dll" />
+    <Reference Include="$(CelestePrefix)/MonoMod.Backports.dll" />
+    <Reference Include="$(CelestePrefix)/MonoMod.ILHelpers.dll" />
     <PackageReference Include="BepInEx.AssemblyPublicizer.MSBuild" Version="0.4.1" PrivateAssets="all" ExcludeAssets="runtime" />
     <Compile Include="../../game-bridge/Source/InputFrame.cs" Link="InputFrame.cs" />
     <Compile Include="../../game-bridge/Source/MapEntryGuard.cs" Link="MapEntryGuard.cs" />

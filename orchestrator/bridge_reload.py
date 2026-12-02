@@ -761,6 +761,7 @@ def reload_bridge(session, run_dir, request, *, cancel=None, owner_was_paused=No
                                         + '；保持暂停，可用 --retry 补齐，不会再次重载或执行动作') from exc
         else:
             session._input_formats = None
+            session._raw_stick = None
             session._held_input = ('', 'celeste_ai')
             session._last_positions, session._last_room = {}, None
             from .observation import enrich_obs

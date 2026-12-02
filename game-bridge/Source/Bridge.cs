@@ -21,7 +21,7 @@ namespace CelesteAI.Bridge;
 /// 任务完成后回报并恢复对应场景的空闲策略。加载场景自动走完。
 /// </summary>
 internal static class Bridge {
-    public const string Version = "1.25.0";
+    public const string Version = "1.26.0";
     private sealed record ChapterCapture(object? Capture);
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Session, ChapterCapture> chapterCaptures = new();
     private static object captureEpoch = new();
@@ -768,6 +768,7 @@ internal static class Bridge {
                     w.WriteEndArray();
                     w.WriteString("tas_keys", "LRUDJKXCZVGHSQNO");
                     w.WriteBoolean("tas_analog", false);
+                    w.WriteBoolean("raw_stick", true);   // A:x:y 摇杆原值（1.26.0）
                     w.WriteBoolean("tas_script_commands", false);
                     w.WriteString("everest", Everest.VersionString);
                     w.WriteBoolean("active", Active);

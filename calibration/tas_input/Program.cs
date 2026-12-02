@@ -61,6 +61,24 @@ foreach (var unsupported in new[]{"F,90","A,R","M,L","P,A","Y","B"}) {
     try { InputFrame.ParseTas(unsupported);throw new Exception("Unsupported input accepted: "+unsupported); }
     catch (FormatException) { }
 }
+// A:x:y：摇杆原值原样写进手柄状态，方向键不起作用；文本往返不丢精度
+float qx = BitConverter.Int32BitsToSingle(0x3F31A7A4), qy = BitConverter.Int32BitsToSingle(unchecked((int)0xBE7A6C10));
+var raw = InputFrame.Parse($"R,A:{qx.ToString("R", System.Globalization.CultureInfo.InvariantCulture)}:{qy.ToString("R", System.Globalization.CultureInfo.InvariantCulture)},J");
+Check(raw.Analog && raw.StickX == qx && raw.StickY == qy && raw.AngleDeg == null, "Raw stick values were not parsed bit-exactly");
+InputInjector.Feed(raw);
+var left = MInput.GamePads[0].CurrentState.ThumbSticks.Left;
+Check(left.X == qx && left.Y == qy, $"Raw stick was not written as given: {left}");
+Check(MInput.GamePads[0].CurrentState.DPad.Right == Microsoft.Xna.Framework.Input.ButtonState.Released, "Direction key leaked through a raw stick frame");
+Check(InputFrame.Parse(raw.ToString()).Equals(raw) && raw.ToString().Contains(":"), "Raw stick text did not round-trip: " + raw);
+Check(InputFrame.Parse(raw.ToSimulatorString()).Equals(raw), "Simulator export lost the raw stick");
+Check(!raw.Equals(InputFrame.Parse("R,J")) && !InputFrame.Parse("A:0.5:0.5").Equals(InputFrame.Parse("A:45")), "Raw stick identity was lost");
+Native("");
+Check(MInput.GamePads[0].CurrentState.ThumbSticks.Left == Microsoft.Xna.Framework.Vector2.Zero, "Stick did not return to neutral");
+foreach (var bad in new[]{"A:1.5:0","A:0:-1.01","A:0:0:0","A:x:0","A:NaN:0","A:Infinity"}) {
+    try { InputFrame.Parse(bad);throw new Exception("Bad stick accepted: "+bad); }
+    catch (FormatException) { }
+}
+Console.WriteLine("PASS: raw stick values A:x:y written bit-exactly, direction keys suppressed, round-trip and invalid values rejected");
 Console.WriteLine("PASS: actual virtual-button edges, shared bindings, holds/releases, simultaneous/alternate keys, native isolation, simulator held keys and unsupported inputs");
 
 namespace CelesteAI.Bridge {
@@ -68,5 +86,6 @@ namespace CelesteAI.Bridge {
     internal static class Log {
         public static void Info(string message) { }
         public static void Warn(string message) { }
+        public static void Error(string message) { }
     }
 }

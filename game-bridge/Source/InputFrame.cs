@@ -34,25 +34,42 @@ public enum Act : uint {
 /// 一帧的输入。文本写法沿用 TAS 习惯，用逗号或加号分隔：
 /// L R U D 方向，J 跳，X 冲刺，Z 蹲冲（下冲刺），G 抓，T 交互，C 确认，B 返回，P 暂停，N 日志；
 /// K、Y、V 分别是第二个跳、冲刺、蹲冲键（同一动作绑两个键，可以在相邻两帧各"按下"一次）；
-/// A:角度 表示左摇杆的模拟方向（0 为右，90 为上），用于羽毛等需要角度的场合。
+/// A:角度 表示左摇杆的模拟方向（0 为右，90 为上），用于羽毛等需要角度的场合；
+/// A:x:y 直接给出左摇杆的值（x 向右、y 向上为正，各在 -1～1 之间，单精度原值写入手柄状态），
+/// 用于复现 CelesteTAS 各 AnalogMode 量化后的摇杆向量（长度不一定是 1）。两种写法都让方向键不起作用。
 /// </summary>
 public readonly struct InputFrame : IEquatable<InputFrame> {
     public static readonly InputFrame Neutral = new(Act.None, null);
 
     public readonly Act Actions;
     public readonly float? AngleDeg;
+    public readonly float? StickX;
+    public readonly float? StickY;
     public readonly bool Tas;
 
     public InputFrame(Act actions, float? angleDeg, bool tas = false) {
         Actions = actions;
         AngleDeg = angleDeg;
+        StickX = StickY = null;
         Tas = tas;
     }
+
+    /// <summary>直接给出左摇杆值的一帧（A:x:y）。</summary>
+    public InputFrame(Act actions, float stickX, float stickY, bool tas = false) {
+        Actions = actions;
+        AngleDeg = null;
+        StickX = stickX;
+        StickY = stickY;
+        Tas = tas;
+    }
+
+    /// <summary>这一帧用左摇杆（角度或原值）代替方向键。</summary>
+    public bool Analog => AngleDeg != null || StickX != null;
 
     public bool Has(Act a) => (Actions & a) != 0;
 
     public static void ValidateTransition(InputFrame previous, bool tas) {
-        if (previous.Tas != tas && (previous.Actions != Act.None || previous.AngleDeg != null))
+        if (previous.Tas != tas && (previous.Actions != Act.None || previous.Analog))
             throw new InvalidOperationException("input_format change requires an explicit neutral frame in the previous format");
     }
 
@@ -70,13 +87,26 @@ public readonly struct InputFrame : IEquatable<InputFrame> {
 
         Act acts = Act.None;
         float? angle = null;
+        float? stickX = null, stickY = null;
         foreach (string raw in text.Split(new[] { ',', '+', ' ' }, StringSplitOptions.RemoveEmptyEntries)) {
             string token = raw.Trim().ToUpperInvariant();
             if (token.StartsWith("A:")) {
-                if (!float.TryParse(token.AsSpan(2), NumberStyles.Float, CultureInfo.InvariantCulture, out float deg)) {
+                string[] parts = token.Substring(2).Split(':');
+                if (parts.Length == 2) {
+                    if (!TryStick(parts[0], out float x) || !TryStick(parts[1], out float y)) {
+                        throw new FormatException($"bad stick token '{raw}'; write A:x:y with each value in -1..1");
+                    }
+                    stickX = x;
+                    stickY = y;
+                    angle = null;
+                    continue;
+                }
+                if (parts.Length != 1 || !float.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out float deg)
+                    || !float.IsFinite(deg)) {
                     throw new FormatException($"bad angle token '{raw}'");
                 }
                 angle = deg;
+                stickX = stickY = null;
                 continue;
             }
             foreach (char c in token) {
@@ -86,8 +116,12 @@ public readonly struct InputFrame : IEquatable<InputFrame> {
                 acts |= a;
             }
         }
-        return new InputFrame(acts, angle);
+        return stickX is { } sx && stickY is { } sy ? new InputFrame(acts, sx, sy) : new InputFrame(acts, angle);
     }
+
+    private static bool TryStick(string text, out float value) =>
+        float.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value) && float.IsFinite(value)
+        && value >= -1f && value <= 1f;
 
     // Digital CelesteTAS inputs. Their shared menu bindings are installed on
     // separate physical channels, so native inputs retain their old meaning.
@@ -111,7 +145,8 @@ public readonly struct InputFrame : IEquatable<InputFrame> {
         // The simulator consumes native gameplay letters, not TAS letters.
         if (Tas && (Actions & (Act.Confirm | Act.Back | Act.Pause | Act.Journal | Act.Restart | Act.Grab2)) != 0)
             throw new NotSupportedException("Simulator cannot export a TAS modal/secondary-grab input state; advance explicitly to a gameplay state first");
-        return new InputFrame(Actions | (Tas && Has(Act.Dash) ? Act.Talk : Act.None), AngleDeg).ToString();
+        Act acts = Actions | (Tas && Has(Act.Dash) ? Act.Talk : Act.None);
+        return (StickX is { } sx && StickY is { } sy ? new InputFrame(acts, sx, sy) : new InputFrame(acts, AngleDeg)).ToString();
     }
 
     public override string ToString() {
@@ -125,11 +160,15 @@ public readonly struct InputFrame : IEquatable<InputFrame> {
         if (AngleDeg is { } a) {
             if (sb.Length > 0) sb.Append(',');
             sb.Append("A:").Append(a.ToString(CultureInfo.InvariantCulture));
+        } else if (StickX is { } x && StickY is { } y) {
+            if (sb.Length > 0) sb.Append(',');
+            sb.Append("A:").Append(x.ToString("R", CultureInfo.InvariantCulture)).Append(':').Append(y.ToString("R", CultureInfo.InvariantCulture));
         }
         return sb.ToString();
     }
 
-    public bool Equals(InputFrame other) => Actions == other.Actions && Nullable.Equals(AngleDeg, other.AngleDeg) && Tas == other.Tas;
+    public bool Equals(InputFrame other) => Actions == other.Actions && Nullable.Equals(AngleDeg, other.AngleDeg)
+        && Nullable.Equals(StickX, other.StickX) && Nullable.Equals(StickY, other.StickY) && Tas == other.Tas;
     public override bool Equals(object? obj) => obj is InputFrame f && Equals(f);
-    public override int GetHashCode() => HashCode.Combine(Actions, AngleDeg, Tas);
+    public override int GetHashCode() => HashCode.Combine(Actions, AngleDeg, StickX, StickY, Tas);
 }

@@ -229,7 +229,7 @@
 ### 3.1 按键段
 
 JSON计划或{tool:act}可显式声明 `input_format="celeste_tas"`（agent剧情模式、桥接1.0.20起）。此时字母按TAS按键解释：J/K双跳、X/C双冲刺、Z/V双蹲冲、G/H双抓、S暂停、Q重试、N日志、O确认，并保留跳跃兼确认、冲刺兼取消/交互等绑定。省略仍用下列本项目格式，不按文件扩展名猜测。
-工作区 `/workspace/game/tas.py` 可读取明确选定的纯输入行并按帧窗口写JSON计划，保留来源行与游标；拒绝console/Set/Read等命令。执行后读取input_cursor与remaining_inputs，按实际consumed续接；TAS模式不自动补剧情/转场帧。详见 `/kb/shared/tools/act.md` 与 `{tool:act}` 的工具说明。F摇杆、A/M独立方向、自定义键暂不支持。
+工作区 `/workspace/game/tas.py` 可读取明确选定的纯输入行并按帧窗口写JSON计划，保留来源行与游标；拒绝console/Set/Read等命令。执行后读取input_cursor与remaining_inputs，按实际consumed续接；TAS模式不自动补剧情/转场帧。详见 `/kb/shared/tools/act.md` 与 `{tool:act}` 的工具说明。F摇杆行要用 window(..., input_format="celeste_ai") 转成 `A:x:y`（按 AnalogMode 量化）；A/M独立方向、自定义键暂不支持。
 
 写法与 `{tool:act}` 的 `inputs` 完全一样：
 

@@ -271,6 +271,10 @@ public static class InputInjector {
             StickTrig.FromDegrees(deg, out float cos, out float sin);
             stick = new Vector2(cos, sin); // 手柄 Y 轴向上为正
             dpad = new GamePadDPad(ButtonState.Released, ButtonState.Released, ButtonState.Released, ButtonState.Released);
+        } else if (input.StickX is { } sx && input.StickY is { } sy) {
+            // A:x:y：摇杆原值原样写入（CelesteTAS 量化后的向量同样直接写进手柄状态）
+            stick = new Vector2(sx, sy);
+            dpad = new GamePadDPad(ButtonState.Released, ButtonState.Released, ButtonState.Released, ButtonState.Released);
         } else {
             dpad = new GamePadDPad(
                 input.Has(Act.Up) ? ButtonState.Pressed : ButtonState.Released,
@@ -288,7 +292,7 @@ public static class InputInjector {
         if (!input.Tas && input.Has(Act.Jump2)) buttons |= Jump2Button;
         if (!input.Tas && input.Has(Act.Dash2)) buttons |= Dash2Button;
         if (input.Has(Act.CrouchDash2)) buttons |= CrouchDash2Button;
-        if (input.AngleDeg == null) {
+        if (!input.Analog) {
             if (input.Has(Act.Up)) buttons |= Buttons.DPadUp;
             if (input.Has(Act.Down)) buttons |= Buttons.DPadDown;
             if (input.Has(Act.Left)) buttons |= Buttons.DPadLeft;

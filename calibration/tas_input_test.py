@@ -44,6 +44,68 @@ class TasParsingTests(unittest.TestCase):
             with self.assertRaises(ValueError):tas.window(document,offset=5)
 
 
+class TasAnalogTests(unittest.TestCase):
+    """F lines follow CelesteTAS AnalogHelper; values here were cross-checked against its C# code."""
+    def test_cardinals_and_ignore_mode_keep_exact_unit_vectors(self):
+        self.assertEqual(tas.feather_vector(0),(0.0,1.0))
+        self.assertEqual(tas.feather_vector(90),(1.0,0.0))
+        self.assertEqual(tas.feather_vector(180),(0.0,-1.0))
+        self.assertEqual(tas.feather_vector(270,0.5),(-0.5,0.0))
+        self.assertEqual(tas.feather_vector(400),(0.0,1.0))           # clamped to 360
+        self.assertEqual(tas.stick_token(0,0.69),'A:0:0.69')
+
+    def test_matches_celestetas_bit_for_bit(self):
+        import struct
+        cases=(('Ignore','281','0.8',-1085732471,1042042764),('Ignore','110.946','0.5',1055855932,-1103689561),
+               ('Circle','341.34','0.19',-1116138936,1043878262),('Circle','141.26203','0.9585',1058638489,-1086364083),
+               ('Square','224.74','0.3',-1082281922,-1082130432),('Square','-5','0.6',924927158,1065353216),
+               ('Precise','338.19289','1',-1103112537,1055898277),('Precise','200.125','0.8977',-1099008158,-1087530222),
+               ('Precise','224.9','1.2',-1083119496,-1083064286),('Precise','65.53949','0.53',1053004474,0),
+               ('Square','45','0',0,0))
+        for mode,angle,magnitude,x,y in cases:
+            got=tas.feather_vector(float(angle),float(magnitude),mode)
+            self.assertEqual(tuple(struct.unpack('<i',struct.pack('<f',v))[0] for v in got),(x,y),(mode,angle,magnitude))
+
+    def test_quantized_modes_land_on_sixteen_bit_stick_values(self):
+        for mode in ('Circle','Square','Precise'):
+            for angle,magnitude in ((7.87543,1),(45,1),(200.125,0.5),(341.34,0.69)):
+                for value in tas.feather_vector(angle,magnitude,mode):
+                    if value == 0:continue               # below the dead zone (Precise can give up an axis)
+                    raw=(abs(value)*(1-0.239532471)+0.239532471)*32767
+                    self.assertAlmostEqual(raw,round(raw),delta=0.01,msg=(mode,angle,magnitude,value))
+        self.assertNotEqual(tas.feather_vector(7.87543,1,'Circle'),tas.feather_vector(7.87543,1,'Ignore'))
+        self.assertEqual(tas.feather_vector(45,1,'Square'),(1.0,1.0))
+        self.assertEqual(tas.stick_token(270,0.5,'Precise'),'A:-0.3425298:0')
+
+    def test_file_analog_mode_lines_and_feather_windows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'feather.tas'
+            path.write_text('2,R,J\nAnalogMode, Precise\n1,F,7.87543,X\n analogmode,ignore\n2,F,90\n1,F\n',encoding='utf-8')
+            document=tas.load(path)
+            precise=tas.stick_token(7.87543,1,'Precise')[2:]
+            self.assertEqual(document['frames'],['R,J','R,J','X,F:'+precise,'F:1:0','F:1:0','F:0:1'])
+            self.assertEqual(document['analog_mode'],'Ignore')
+            self.assertEqual([item.get('analog_mode') for item in document['metadata']],['Precise','Ignore'])
+            with self.assertRaisesRegex(ValueError,'celeste_ai'):tas.window(document)
+            plan=tas.window(document,input_format='celeste_ai')
+            self.assertEqual(plan['inputs'],['2,R,J','1,X,T,A:'+precise,'2,A:1:0','1,A:0:1'])
+            self.assertEqual(plan['input_source']['locations'][2],[3,0])
+            self.assertEqual(parse_plan(json.loads(json.dumps(plan))).input_format,'celeste_ai')
+            self.assertEqual(tas.window(document,count=2)['inputs'],['2,R,J'])
+            later=tas.load(path,start_line=3,analog_mode='Square')
+            self.assertEqual(later['frames'][0],'X,F:'+tas.stick_token(7.87543,1,'Square')[2:])
+            path.write_text('1,F,45,L\n',encoding='utf-8')
+            with self.assertRaisesRegex(ValueError,'L/R/U/D'):tas.load(path)
+            path.write_text('AnalogMode, Diagonal\n',encoding='utf-8')
+            with self.assertRaisesRegex(ValueError,'AnalogMode'):tas.load(path)
+
+    def test_act_validation_accepts_raw_stick_tokens(self):
+        from orchestrator.game_session import check_analog_token
+        check_analog_token('A:0.083201684:0.60149676');check_analog_token('A:-1:0');check_analog_token('A:45')
+        for token in ('A:1.5:0','A:0:-1.01','A:0:0:0','A:x:0','A:nan:0','A:inf'):
+            with self.assertRaises(ActError):check_analog_token(token)
+
+
 class TasSessionTests(unittest.TestCase):
     setUp=cutscene_test.CutsceneTests.setUp
     tearDown=cutscene_test.CutsceneTests.tearDown
@@ -74,6 +136,36 @@ class TasSessionTests(unittest.TestCase):
         self.assertIn('TAS输入游标',describe_step(result.result))
         saved=json.loads((self.path/'game/last_act.json').read_text(encoding='utf-8'))
         self.assertEqual(saved['result']['input_cursor']['next'],12)
+
+    def test_converted_feather_window_keeps_source_cursor(self):
+        self.s.cfg.thought_lead_s=0;self.s.cfg.min_frames_per_act=1
+        self.s.workspace=self.path
+        (self.path/'game').mkdir()
+        self.s.last_obs={'scene':'Level','controllable':True,'level':{}}
+        obs={'scene':'Level','controllable':True,'level':{}}
+        sent=[]
+        def call(command,**args):
+            if command=='deactivate':return {}
+            if command=='hello':return {'bridge':'1.26.0','raw_stick':True}
+            self.assertEqual(command,'step');sent.append(args)
+            return {'obs':copy.deepcopy(obs),'result':{'stop':'room','consumed':3,'planned':5,'events':[]}}
+        self.s.client=Mock(call=call)
+        source={'offset':0,'total':9,'locations':[[3,0],[3,1],[5,0],[5,1],[5,2]],'path':'feather.tas','sha256':'abc'}
+        plan=parse_plan({'inputs':['2,X,T,A:0.083201684:0.60149676','3,A:1:0'],'input_source':source})
+        with patch.object(self.s,'resolve_plan_file',return_value=plan):
+            result=self.s.act(None,'按人类 TAS 的羽毛段推进',None,plan_file='feather.json')
+        self.assertEqual(sent[0]['input_format'] if 'input_format' in sent[0] else 'celeste_ai','celeste_ai')
+        self.assertEqual(result.result['input_cursor']['next'],3)
+        self.assertEqual(result.result['input_cursor']['next_location'],[5,1])
+        self.assertEqual(result.result['remaining_inputs'],['2,A:1:0'])
+
+    def test_older_bridge_rejects_raw_stick_before_any_step(self):
+        self.s.client=Mock(call=Mock(return_value={'bridge':'1.25.0'}))
+        self.s.last_obs={'scene':'Level','controllable':True,'level':{}}
+        with self.assertRaisesRegex(ActError,'1.26.0'):
+            self.s.act(['3,A:1:0'],'按摇杆原值推进',None)
+        self.assertEqual(self.s.client.call.call_args_list[0].args[0],'hello')
+        self.assertFalse(any(call.args[0]=='step' for call in self.s.client.call.call_args_list))
 
     def test_older_bridge_rejects_tas_before_any_step(self):
         self.s.client=Mock(call=Mock(return_value={}))
