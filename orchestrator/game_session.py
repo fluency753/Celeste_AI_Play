@@ -45,6 +45,7 @@ LETTERS = set("LRUDJXZGTKYVCBPN")    # 桥接认识的全部按键
 PLAY_LETTERS = set("LRUDJXZGTKYV")   # 游玩按键（思考僵直时只保持这些）
 AGENT_LETTERS = PLAY_LETTERS | {"C"}  # 主控托管模式可用的按键：游玩按键加 C 确认；agent 模式开放桥接的全部按键
 DEFAULT_STOP_ON = ["death", "room", "complete"]
+CONSOLE_COMMANDS = ("cheat", "hearts")  # console_command 只放行的游戏控制台命令：解锁全部章节与面、设定水晶之心数量
 VALID_STOP_ON = {"death", "room", "uncontrollable", "controllable", "land", "refill", "complete", "story_input", "story_decision"}
 END_SCENES = {"LevelExit", "AreaComplete", "Overworld", "OverworldLoader"}
 ENDING_STUCK_STEPS = 40              # 最终章片尾连续 40 次（每次 30 帧，约 20 秒）画面状态不变就不再空等
@@ -571,6 +572,7 @@ class GameSession:
         self.speedrun_practice_supported = hello.get('speedrun_practice_room') is True
         self.speedrun_spawn_selection = hello.get('speedrun_goto_room') is True
         self.practice_savestate_supported = hello.get('practice_savestate') is True
+        self.console_commands_supported = list(hello.get('console_commands') or [])
         if self.cfg.play_scope == 'visited' and not self.map_entry_set_supported:
             raise RuntimeError('自由探索需要支持 map_entry_set 的桥接 1.10.0；未发送游戏输入')
         if detour_enabled(self.cfg) and not self.map_entry_set_supported:
@@ -3208,6 +3210,98 @@ class GameSession:
                     'previous_chapter_time_valid': level.get('chapterTimeValid'),
                     'chapter_time_valid': current['chapterTimeValid'], 'frame': obs.get('frame')}
 
+    def switch_target(self, chapter, side: str = 'A') -> dict:
+        """（--free-target）智能体自己切换本次速通的目标章节与面。新目标排进导航队列，等智能体自己从选章界面进入后确认，
+        与换到计划里的下一截同一套机制：入场门禁、goto_room、练习存读档与有效通关随之按新目标；主控不代按、不传送。"""
+        from .config import SIDES, SIDE_CHAPTERS
+        from .travel import chapter_id
+        if not getattr(self.cfg, 'free_target', False):
+            raise ActError('本次运行没有开放切换目标（--free-target），未切换。')
+        try:
+            number = chapter_id(chapter)
+        except (TypeError, ValueError) as exc:
+            raise ActError(f'章节无效：{exc}') from exc
+        side = str(side or 'A').strip().upper()
+        if number not in CHAPTER_SIDS or number == 8:
+            raise ActError('章节须为官方章节编号 0～7、9、10（终章只有剧情，不能作为速通目标），未切换。')
+        if side not in SIDES or (side != 'A' and number not in SIDE_CHAPTERS):
+            raise ActError(f'{chapter_name_by_id(number)}没有 {side} 面，未切换。')
+        target = Piece(number, side=side)
+        with self.lock:
+            if self.done or self.goals.stop_motion.is_set():
+                raise ActError('任务已停止，未切换目标。')
+            if self._pending_complete or self._ending_pending or self._ending_agent:
+                raise ActError('正在确认通关或走片尾，未切换目标；结算完成后再切换。')
+            navigation = self.navigation
+            previous = navigation.target
+            if navigation.switching and navigation.current == target:
+                navigation.queue, navigation.switching = [], False       # 还没进入新目标就切回原目标：撤销切换
+                cancelled = True
+            elif not navigation.switching and navigation.current == target:
+                raise ActError(f'{self._piece_place(target)}已经是当前目标，未切换。')
+            else:
+                navigation.queue, navigation.switching, navigation.left_previous = [target], True, False
+                cancelled = False
+            self._target_switch_pending = navigation.switching
+            self._save_chapter_plan()
+        label = self._piece_place(target)
+        record = {'wall': time.time(), 'from': None if previous is None else previous.row(), 'to': target.row(),
+                  'cancelled': cancelled}
+        try:
+            with (self.run_dir / 'target_switch.jsonl').open('a', encoding='utf-8') as stream:
+                stream.write(json.dumps(record, ensure_ascii=False) + '\n')
+        except OSError as exc:
+            log_exception('target_switch', exc, stack=False)
+        print(f"[run] 智能体切换目标：{label}{'（撤销未完成的切换）' if cancelled else ''}", flush=True)
+        note = (f'已撤销切换，目标仍是{label}。' if cancelled else
+                f'目标已改为{label}：入场门禁、goto_room、练习存读档与有效通关从现在起都按它算，原目标这一趟不再计入。'
+                f'主控不代为换图：请自己用暂停菜单返回地图、在选章界面进入{label}（存档里要已解锁）；进入后主控确认并开始按新目标计时。')
+        return {'target': {'chapter': number, 'side': side, 'label': label}, 'pending_entry': not cancelled, 'note': note}
+
+    def console_command(self, command: str) -> dict:
+        """（--console-unlock）执行游戏自己的控制台命令，只放行解锁关卡的 cheat 与心数的 hearts [数量]。
+        在从章首开始、计时有效的关卡里拒绝；不推进游戏。"""
+        from tools.cutscene import QUIET
+        if not getattr(self.cfg, 'console_unlock', False):
+            raise ActError('本次运行没有开放控制台命令（--console-unlock），未执行。')
+        if not isinstance(command, str) or not command.strip() or len(command) > 40:
+            raise ActError('命令须为 1～40 字，例如 "cheat" 或 "hearts 24"，未执行。')
+        name, *args = command.split()
+        name = name.lower()
+        if name not in CONSOLE_COMMANDS:
+            raise ActError('只放行 cheat（解锁全部章节与面）与 hearts [数量]（设定水晶之心数量），未执行。')
+        if name == 'cheat' and args:
+            raise ActError('cheat 不带参数，未执行。')
+        if name == 'hearts' and (len(args) > 1 or (args and not (args[0].isascii() and args[0].isdigit()
+                                                                     and int(args[0]) <= 999))):
+            raise ActError('hearts 只接受一个 0～999 的数量（不写即全部），未执行。')
+        with self.lock:
+            if self.done or self.goals.stop_motion.is_set():
+                raise ActError('任务已停止，未执行。')
+            if name not in getattr(self, 'console_commands_supported', []):
+                raise ActError('控制台命令需要桥接 1.29.0 或更新版本，未执行。')
+            obs = self.client.call('observe', **QUIET)['obs']
+            level = obs.get('level') or {}
+            if obs.get('scene') == 'Level' and level.get('chapterTimeValid') and not level.get('completed'):
+                raise ActError('当前是从章首开始、计时有效的关卡，不能用控制台命令；先返回地图，'
+                               '或进入练习（goto_room 等让计时变灰）后再用。未执行。')
+            reply = self.client.call('console_command', name=name, args=args)
+        record = {'wall': time.time(), 'command': name, 'args': args, 'scene': obs.get('scene'),
+                  'map': level.get('sid'), 'side': level.get('side'), 'room': level.get('room'),
+                  'result': {key: reply.get(key) for key in ('cheat_mode', 'hearts', 'unlocked_areas', 'unlocked_modes', 'slot')}}
+        try:
+            with (self.run_dir / 'console_commands.jsonl').open('a', encoding='utf-8') as stream:
+                stream.write(json.dumps(record, ensure_ascii=False) + '\n')
+        except OSError as exc:
+            log_exception('console_command', exc, stack=False)
+        print(f"[run] 控制台命令：{command.strip()} → 作弊模式 {reply.get('cheat_mode')}，水晶之心 {reply.get('hearts')}", flush=True)
+        result = {key: reply.get(key) for key in ('command', 'slot', 'level_set', 'cheat_mode_before', 'cheat_mode',
+                                                  'hearts_before', 'hearts', 'unlocked_areas', 'unlocked_modes')}
+        result['note'] = ('改动先留在游戏内存里，游戏下一次保存时写进存档。'
+                          + ('作弊模式打开时已解锁全部章节与 B／C 面；作弊模式下各章章首会出现金草莓，'
+                             '带着它死亡会回到章首。' if name == 'cheat' else '核心的心门按心数开。'))
+        return result
+
     def exit_level(self, reason: str, finish_run: bool = False) -> dict:
         if not isinstance(reason, str) or not reason.strip() or len(reason) > 120:
             raise ActError('退出原因须为1～120字')
@@ -4278,6 +4372,8 @@ class GameSession:
                 return obs, image, ['山顶已完成，游戏正在原生载入计划中的尾声。请用 observe 核对。']
             if getattr(self, 'travel_tool', False):
                 return obs, image, [f'上一段已完成。接下来请用 travel 进入{self._piece_place(piece)}，由主控代为换图。']
+            if getattr(self, '_target_switch_pending', False):
+                return obs, image, [f'目标已切换为{self._piece_place(piece)}：请自行通过菜单进入；主控不会代按或传送。']
             return obs, image, [f'上一段已完成。接下来请自行通过菜单进入{self._piece_place(piece)}；主控不会代按、跳过结算或传送。']
         return obs, image, [f'已确认你进入{self._piece_place(piece)}。{self._piece_goal(piece)}']
 
@@ -4291,6 +4387,7 @@ class GameSession:
         piece = self.navigation.confirm_entry(obs, self._table, require_departure=require_departure)
         if piece is None:
             return False
+        self._target_switch_pending = False
         if getattr(self.cfg, 'speedrun_summit_epilogue', False) and piece == Piece(8):
             self.speedrun_target_ticks = None
         level = obs['level']

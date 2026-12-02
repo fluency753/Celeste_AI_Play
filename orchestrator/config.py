@@ -277,6 +277,8 @@ class RunConfig:
     max_usage: float | None = None   # 可选：5 小时或 7 天窗口的用量到这个比例就提前暂停；None = 用到额度真正用完
     quota_wait: bool = True          # 额度用完（或到 max_usage）时等重置后接着同一个会话；False 则直接停止
     ref_workspaces: list = field(default_factory=list)  # 只读挂到容器 /ref/<标签> 的其他智能体工作区（workspaces/<标签>）
+    free_target: bool = False        # 速通整章、通关后继续时，智能体可用 switch_target 自己切换目标章节与面
+    console_unlock: bool = False     # 智能体可用 console_command 执行只放行解锁（cheat）与心数（hearts）的控制台命令
     host_memory_limit_gb: float | None = None  # 可选：本机物理内存总用量上限（含其他进程）；设了就把本机内存写进工作区、超过时提醒智能体，不暂停
     quota_wait_max_h: float = 24.0   # 重置还要等更久时直接停止
     quota_wait_cap_s: float | None = None  # 只用于测试：等待额度的最长秒数

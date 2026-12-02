@@ -83,6 +83,10 @@ def game_tools(cfg) -> list[str]:
     if (not is_explore(cfg) and getattr(cfg, 'play_scope', 'chapter') not in ('visited', 'map_task')
             and permissions_for(cfg).restart_chapter):
         tools.append('goto_room')
+    if getattr(cfg, 'free_target', False):
+        tools.append('switch_target')       # 速通整章、通关后继续：自己切换目标章节与面
+    if getattr(cfg, 'console_unlock', False):
+        tools.append('console_command')     # 只放行解锁与心数的游戏控制台命令
     if has_cutscene_tool(cfg):
         tools.append("cutscene")
     from .sim_mode import controller_sim

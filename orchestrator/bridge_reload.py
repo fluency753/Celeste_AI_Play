@@ -751,6 +751,7 @@ def reload_bridge(session, run_dir, request, *, cancel=None, owner_was_paused=No
         session.chapter_reset_guard_supported = hello.get('chapter_reset_guard') is True
         session.action_policy_supported = hello.get('action_policy')
         session.map_entry_set_supported = hello.get('map_entry_set') is True
+        session.console_commands_supported = list(hello.get('console_commands') or [])
         session.bridge_reload_supported = True
         refresh = getattr(session, 'after_bridge_reload', None)
         if refresh:

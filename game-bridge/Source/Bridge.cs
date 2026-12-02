@@ -21,7 +21,7 @@ namespace CelesteAI.Bridge;
 /// 任务完成后回报并恢复对应场景的空闲策略。加载场景自动走完。
 /// </summary>
 internal static class Bridge {
-    public const string Version = "1.28.0";
+    public const string Version = "1.29.0";
     private sealed record ChapterCapture(object? Capture);
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Session, ChapterCapture> chapterCaptures = new();
     private static object captureEpoch = new();
@@ -781,6 +781,9 @@ internal static class Bridge {
                     w.WriteBoolean("raw_stick", true);   // A:x:y 摇杆原值（1.26.0）
                     w.WriteBoolean("save_quit_reentry", true);   // 保存并退出再继续同一章：观测的 saveQuitPending、录像不断（1.28.0）
                     w.WriteBoolean("tas_script_commands", false);
+                    w.WriteStartArray("console_commands");   // 只放行的游戏控制台命令：解锁与心数（1.29.0）
+                    foreach (string command in ConsoleCommands.Allowed) w.WriteStringValue(command);
+                    w.WriteEndArray();
                     w.WriteString("everest", Everest.VersionString);
                     w.WriteBoolean("active", Active);
                     w.WriteBoolean("frozen", Frozen);
@@ -1033,6 +1036,11 @@ internal static class Bridge {
 
             case "practice_savestate":
                 PracticeSavestate(req.Id, a);
+                break;
+
+            case "console_command":
+                // 游戏自己的控制台命令，只放行解锁关卡与心数（见 ConsoleCommands）；是否允许由主控按本次运行的许可决定
+                ConsoleCommands.Run(req.Id, a);
                 break;
 
             case "areas":

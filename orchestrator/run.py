@@ -142,6 +142,12 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
     ap.add_argument("--host-memory-limit-gb", type=float, default=None,
                     help="可选：本机物理内存总用量上限（GB，含本机其他进程）。设了就约每 5 秒把本机实际内存写到工作区 game/host_memory.json，"
                          "超过时随下一次工具结果提醒智能体一次（回落后再超过会再提醒），不暂停试玩；续跑沿用原运行的值")
+    ap.add_argument('--free-target', action=argparse.BooleanOptionalAction, default=None,
+                    help='速通整章、通关后继续时，智能体可用 switch_target 自己切换目标章节与面（入场门禁、goto_room、练习存读档'
+                         '与有效通关随之改变）。默认关，续跑沿用')
+    ap.add_argument('--console-unlock', action=argparse.BooleanOptionalAction, default=None,
+                    help='智能体可用 console_command 执行游戏控制台命令，只放行解锁关卡（cheat）与心数（hearts）；'
+                         '在从章首开始、计时有效的关卡里不能用。默认关，续跑沿用')
     ap.add_argument("--hud-port", type=int, default=47790, help="HUD 页面与数据的端口（OBS 浏览器源与置顶窗口都连它）")
     ap.add_argument("--limit-planning", action="store_true",
                     help="模拟规划硬限额：按章节记录，每进入一个没来过的房间按房间大小存入轮次，死亡补 1 轮，"
@@ -812,6 +818,18 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
         from .segments import plan_is_partial
         if plan_is_partial(cfg.plan):
             raise SystemExit('通关后继续目前适用于整章范围；按段计划请使用 stop 完成策略')
+    cfg.free_target = bool(args.free_target if args.free_target is not None
+                           else (previous['state'].get('free_target', False) if previous else False))
+    if cfg.free_target:
+        from .segments import Piece
+        target = cfg.plan or [Piece(ch) for ch in (cfg.chapters or ([cfg.chapter] if cfg.chapter is not None else []))]
+        if (cfg.mode != 'speedrun' or cfg.play_scope != 'chapter' or cfg.completion_policy != 'continue'
+                or cfg.speedrun_target_ticks is not None or getattr(cfg, 'map_task', None)
+                or getattr(cfg, 'allow_detour', False) or len(target) != 1 or not Piece.of(target[0]).whole()):
+            ap.error('--free-target 需要速通模式、单张地图的整章范围与通关后继续（--completion-policy continue），'
+                     '不能与时间目标、计划外地图或地图任务合用')
+    cfg.console_unlock = bool(args.console_unlock if args.console_unlock is not None
+                              else (previous['state'].get('console_unlock', False) if previous else False))
     if cfg.pause_limit and not cfg.sim:
         raise SystemExit("--limit-planning 只用于开模拟器的版本（关模拟器的版本不限制思考与调用）")
     if cfg.sim and not cfg.pause_limit and not (capabilities.programs or cfg.external_player):
@@ -923,6 +941,10 @@ def write_run_state(run_dir: Path, cfg: RunConfig, session_id: str | None, previ
         state['codex_player_login'] = True
     if cfg.host_memory_limit_gb is not None:
         state['host_memory_limit_gb'] = cfg.host_memory_limit_gb
+    if getattr(cfg, 'free_target', False):
+        state['free_target'] = True
+    if getattr(cfg, 'console_unlock', False):
+        state['console_unlock'] = True
     if getattr(cfg, 'ref_workspaces', None):
         state['ref_workspaces'] = list(cfg.ref_workspaces)
     if getattr(cfg, "profile", "local") != "local":

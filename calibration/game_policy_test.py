@@ -115,8 +115,11 @@ class GamePolicyTests(unittest.TestCase):
         configure(speedrun, ActionPermissions(restart_chapter=True))
         self.assertIsNotNone(denial(self.controller, 'start_speedrun_recording'))
         speedrun.speedrun_record_on_demand = True
+        # 切换目标与控制台命令只在开了对应开关的运行里注册
+        tasopt = RunConfig(agent='test', save='test', model='test', mode='speedrun', free_target=True, console_unlock=True)
         for name in GAME_ACTIONS:
-            cfg = speedrun if name in {'goto_room', 'start_speedrun_recording', 'practice_savestate'} else self.controller.cfg
+            cfg = (speedrun if name in {'goto_room', 'start_speedrun_recording', 'practice_savestate'}
+                   else tasopt if name in {'switch_target', 'console_command'} else self.controller.cfg)
             with patch.object(self.controller, 'cfg', cfg):
                 self.assertIsNone(denial(self.controller, name))
                 for flag in ('prepare_only', 'chat_only', 'goal_finishing', 'stop_requested',

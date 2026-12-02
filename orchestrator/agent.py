@@ -55,7 +55,7 @@ from .telemetry import publish
 
 GAME_TOOLS = ['mcp__celeste__' + name for name in
               ('observe', 'act', 'set_effort', 'cutscene', 'exit_level', 'simulate', 'stop_run', 'finish_goal', 'travel',
-               'goto_room', 'start_speedrun_recording', 'practice_savestate')]
+               'goto_room', 'start_speedrun_recording', 'practice_savestate', 'switch_target', 'console_command')]
 NARRATE_TOOL = "mcp__celeste__narrate"   # 所有模式都有：更新 HUD 上的解说（算思考时间，不算工具）
 # /effort 命令成功时 Claude Code 的回复，例如 "Set effort level to low (this session only): ..."
 EFFORT_OK = re.compile(r"^Set effort level to ([A-Za-z0-9][A-Za-z0-9_.-]*)(?=\s|$)")

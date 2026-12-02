@@ -699,6 +699,39 @@ def build_server(session: GameSession, study: KbStudy | None = None, *, catalog:
             finally:
                 finish()
 
+    @optional_tool(catalog or 'switch_target' in tools, name='switch_target',
+                   description='切换本次速通的目标章节与面：chapter 填章节编号或名称，side 填 A／B／C（默认 A）。之后入场门禁、goto_room、练习存读档与有效通关都按新目标，原目标这一趟不再计入；主控不代为换图，请自己用暂停菜单返回地图、在选章界面进入新目标，进入后主控确认。还没进入时再切换会覆盖上一次，切回原目标即撤销。不推进游戏。',
+                   structured_output=False)
+    async def switch_target(chapter: int | str, side: str = 'A') -> list:
+        async with journal.execution(call_lock):
+            if (note := gated('switch_target')) is not None:
+                return [note]
+            try:
+                result = await asyncio.to_thread(session.switch_target, chapter, side)
+            except ActError as err:
+                journal.not_executed()
+                raise ToolError(str(err)) from err
+            journal.detail(result)
+            return [json.dumps(result, ensure_ascii=False)]
+
+    @optional_tool(catalog or 'console_command' in tools, name='console_command',
+                   description='执行游戏自己的控制台命令，只放行两条：cheat（切换本存档的作弊模式；打开时立即解锁全部章节与 B／C 面，各章章首会出现金草莓）与 hearts [数量]（把本存档的水晶之心设为该数量，不写即全部；核心的心门按心数开）。在从章首开始、计时有效的关卡里不能用。改动在游戏下一次保存时写进存档。不推进游戏。',
+                   structured_output=False)
+    async def console_command(command: str) -> list:
+        async with journal.execution(call_lock):
+            if (note := gated('console_command')) is not None:
+                return [note]
+            try:
+                result = await asyncio.to_thread(session.console_command, command)
+            except ActError as err:
+                journal.not_executed()
+                raise ToolError(str(err)) from err
+            except (RuntimeError, OSError) as err:
+                journal.log_failure(err, phase='console_command')
+                raise ToolError(f'控制台命令未确认：{err}。请先 observe 核对存档状态，勿直接重试。') from err
+            journal.detail(result)
+            return [json.dumps(result, ensure_ascii=False)]
+
     @optional_tool(tool_exit_level, name='exit_level', description='按用户要求离开当前关卡。默认 finish_run=false：需返回地图权限，仅返回地图继续原任务，不算通关，不停止录像、不清除后续章节；返回后先 observe，只进入当前计划或许可允许的地图，' + map_rule(session.cfg) + '。只有用户明确要求结束整次试玩时才设 finish_run=true：按允许的返回地图或保存退出操作收尾整次任务。不得从“返回地图换章”推断为结束任务；权限不足时说明原因，不以保存退出绕过。', structured_output=False)
     async def exit_level(reason: str, finish_run: bool = False) -> list:
         ticket = reload_ticket()

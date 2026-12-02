@@ -67,6 +67,7 @@ def request_summary(name, args):
              'cutscene': '剧情操作', 'narrate': '公开解说', 'set_effort': '调整推理强度',
              'stop_run': '报告阻塞', 'finish_goal': '报告目标达成', 'exit_level': '退出关卡',
              'goto_room': '查询或跳转房间', 'start_speedrun_recording': '开启正式速通录像',
+             'switch_target': '切换目标章节', 'console_command': '控制台命令',
              'practice_savestate': '练习存读档'}.get(name, name)
     if name.lower() in {'read', 'write'}:
         label += ' · ' + safe_text(args.get('path') or args.get('file_path') or '路径未知', 150)
