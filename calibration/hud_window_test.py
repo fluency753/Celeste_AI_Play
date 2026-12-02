@@ -205,7 +205,7 @@ class PrivateWindowTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(CancelledError):
                 await create_task(window.watch())
             self.assertIs(window.process, replacement)
-            window.close()
+            await window.close()
         restore.assert_called_once_with(PRIVATE_HUD_WINDOW)
         start.assert_called_once_with(12345, run_dir, private=True)
         self.assertEqual([call.args[0] for call in stop.call_args_list], [first, replacement])
@@ -281,16 +281,49 @@ class PrivateWindowTests(unittest.IsolatedAsyncioTestCase):
         process.control_ready.is_set.return_value = False
         window = PrivateHudWindow(12345, Path('fixture-run'), launcher)
         with patch('orchestrator.run.start_hud_window', return_value=process), \
-             patch('orchestrator.run.stop_hud_window') as stop, patch('orchestrator.run.asyncio.to_thread') as worker:
+             patch('orchestrator.run.stop_hud_window') as stop:
             waiting = asyncio.create_task(window.open())
             await asyncio.sleep(0)
             self.assertIs(window.process, process)
             waiting.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await waiting
-            window.close()
-        worker.assert_not_called()
+            await window.close()
         stop.assert_called_once_with(process)
+
+    async def test_exited_window_cleanup_does_not_block_the_loop_and_is_joined_on_cancel(self):
+        import asyncio
+        from orchestrator.run import PrivateHudWindow
+        from threading import Event
+        entered, released, completed = Event(), Event(), Event()
+        process = MagicMock()
+        window = PrivateHudWindow(12345, Path('fixture-run'), MagicMock())
+        window.process = process
+
+        def stop(child):
+            self.assertIs(child, process)
+            entered.set()
+            if released.wait(timeout=2):
+                completed.set()
+
+        with patch('orchestrator.run.stop_hud_window', side_effect=stop):
+            cleanup = asyncio.create_task(window.close())
+            try:
+                async with asyncio.timeout(1):
+                    while not entered.is_set():
+                        await asyncio.sleep(.01)
+                self.assertFalse(cleanup.done())
+                cleanup.cancel()
+                await asyncio.sleep(0)
+                self.assertFalse(cleanup.done())
+                cleanup.cancel()
+                await asyncio.sleep(0)
+                self.assertFalse(cleanup.done())
+            finally:
+                released.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await cleanup
+        self.assertTrue(completed.is_set())
 
 
 if __name__=='__main__':unittest.main()

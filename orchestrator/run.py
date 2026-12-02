@@ -1376,6 +1376,19 @@ def stop_hud_window(proc: subprocess.Popen | None) -> None:
         proc.stdout.close()
 
 
+async def _finish_hud_cleanup(cleanup):
+    task = asyncio.create_task(cleanup)
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+    task.result()
+    if cancelled:
+        raise asyncio.CancelledError
+
+
 class PrivateHudWindow:
     """Keep the private service and launcher address across window exits."""
 
@@ -1395,9 +1408,17 @@ class PrivateHudWindow:
             await asyncio.sleep(.05)
         raise RuntimeError('专用 HUD 未就绪，详见 hud_window.log。')
 
-    def close(self):
+    async def close(self):
         process, self.process = self.process, None
-        stop_hud_window(process)
+        if process is None:
+            return
+        await _finish_hud_cleanup(asyncio.to_thread(stop_hud_window, process))
+
+    async def stop(self, watcher):
+        if watcher is not None:
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
+        await self.close()
 
     async def watch(self):
         from overlay.hud_startup import PRIVATE_HUD_WINDOW, request_existing_hud
@@ -1408,7 +1429,7 @@ class PrivateHudWindow:
                 process = self.process
                 if process is not None:
                     if process.poll() is not None:
-                        self.close()
+                        await self.close()
                     # A final acknowledgement can arrive while the reader is being joined.
                     if process.control_restored.is_set():
                         pending = False
@@ -1425,7 +1446,7 @@ class PrivateHudWindow:
                     try:
                         await self.open()
                     except (OSError, RuntimeError):
-                        self.close()
+                        await self.close()
                         raise
             except (OSError, RuntimeError) as error:
                 print(f'[run] 专用 HUD 启动或恢复失败：{error}', flush=True)
@@ -1496,11 +1517,8 @@ async def run_async(cfg: RunConfig, args: argparse.Namespace, run_dir: Path, tok
                                   **({'open_game': open_game} if open_game is not None else {}))
     finally:
         try:
-            if private_watch is not None:
-                private_watch.cancel()
-                await asyncio.gather(private_watch, return_exceptions=True)
             if private_window is not None:
-                private_window.close()
+                await _finish_hud_cleanup(private_window.stop(private_watch))
             else:
                 stop_hud_window(hud_window)
         finally:
