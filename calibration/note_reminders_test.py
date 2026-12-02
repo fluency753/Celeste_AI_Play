@@ -284,7 +284,8 @@ class NoteReminderRunnerTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn('上下文刚完成压缩', messages[0])
                     self.assertTrue(runner.paused)
                     self.assertEqual(runner.turns, 1)
-                    runner._event('turn/completed', {'turn': {'status': 'completed'}})
+                    runner._event('turn/completed', {'threadId': runner.session_id,
+                                                     'turn': {'id': runner.turn_id, 'status': 'completed'}})
                     async with asyncio.timeout(3):
                         while runner.metrics.state.status != 'chat_idle':
                             await asyncio.sleep(.01)

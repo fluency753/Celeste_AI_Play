@@ -63,16 +63,19 @@ class CodexContinuationTests(unittest.IsolatedAsyncioTestCase):
                             'activePermissionProfile': {'id': params['permissions']}}
                 if method == 'turn/start':
                     sent.append(params['input'][0]['text'])
+                    turn_id = str(len(sent))
+                    runner._event('turn/started', {'threadId': runner.session_id, 'turn': {'id': turn_id}})
                     if len(sent) == 2:
                         session.done = True
                     def complete():
-                        runner._event('turn/completed', {'turn': {'status': 'completed'}})
+                        runner._event('turn/completed', {'threadId': runner.session_id,
+                                                         'turn': {'id': turn_id, 'status': 'completed'}})
                         if len(sent) == 1 and user_message:
                             runner.pending_messages.append({'id': -1, 'text': user_message})
                         if len(sent) == 1 and later_notice:
                             runner.resume_notice = notification('resume')
                     asyncio.get_running_loop().call_soon(complete)
-                    return {'turn': {'id': str(len(sent))}}
+                    return {'turn': {'id': turn_id}}
                 return {}
 
             runner.rpc.start, runner.rpc.close = AsyncMock(), AsyncMock()

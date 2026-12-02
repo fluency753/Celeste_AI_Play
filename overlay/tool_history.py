@@ -11,7 +11,7 @@ import time
 from collections import deque
 import math
 
-from orchestrator.tool_facts import native_shell_args, safe_text, request_summary, result_summary
+from orchestrator.tool_facts import CODEX_NATIVE_ITEMS, native_shell_args, safe_text, request_summary, result_summary, timing_tool_id
 from orchestrator.session_store import load_json
 from orchestrator.control import control_database
 
@@ -157,7 +157,7 @@ class ToolHistory:
             return
         kind, ident = item.get('type'), item.get('id')
         if (method not in ('item/started', 'item/completed') or not isinstance(ident, str) or not ident
-                or not isinstance(kind, str) or kind not in ('dynamicToolCall', 'commandExecution', 'fileChange', 'mcpToolCall', 'imageView')):
+                or not isinstance(kind, str) or (kind != 'dynamicToolCall' and kind not in CODEX_NATIVE_ITEMS)):
             return
         # Old dynamic projections lack thread identity; only accept IDs owned by this run's timing.
         if kind == 'dynamicToolCall' and not params.get('threadId') and ident not in self.owned:
@@ -165,8 +165,7 @@ class ToolHistory:
         self.app_facts = True
         wall = params.get('startedAtMs') if method == 'item/started' else params.get('completedAtMs')
         wall = wall / 1000 if isinstance(wall, (int, float)) else event.get('wall', 0)
-        names = {'commandExecution': 'Bash', 'fileChange': 'apply_patch', 'imageView': 'view_image'}
-        name = item.get('tool') or names.get(kind) or 'MCP'
+        name = item.get('tool') or ('Bash' if kind == 'commandExecution' else CODEX_NATIVE_ITEMS.get(kind, 'MCP'))
         row = self._row(ident, str(name), wall)
         if method == 'item/started' and wall:
             row['wall'] = wall
@@ -491,7 +490,7 @@ class ToolHistory:
     def snapshot(self, limit=50):
         with self.lock:
             for event in self.timing.read():
-                ident = event.get('tool_id')
+                ident = timing_tool_id(event.get('tool_id'))
                 if event.get('event') == 'tool_requested' and isinstance(ident, str) and ident:
                     if ident not in self.owned:
                         if len(self.owned_order) >= 4096:
@@ -508,7 +507,8 @@ class ToolHistory:
                     row['duration_s'] = event.get('tool_active_s')
                 elif event.get('event') == 'turn_ended':
                     pending = event.get('pending_tools')
-                    for ident in pending if isinstance(pending, list) else []:
+                    for original in pending if isinstance(pending, list) else []:
+                        ident = timing_tool_id(original)
                         if isinstance(ident, str) and ident in self.rows and self.rows[ident]['status'] == 'running':
                             self.rows[ident]['status'] = 'interrupted'
             try:

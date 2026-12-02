@@ -11,7 +11,7 @@ import sqlite3
 from .session_export import SessionSourceRows, timestamp, TIME_FIELDS
 from .session_export_spool import ExportSpool, SpilledDict, SpoolRows
 from .session_export_projection import bounded_tree, canonical_tool, clean_text, finite, iso_epoch, project_tool
-from .tool_facts import native_shell_args
+from .tool_facts import CODEX_NATIVE_ITEMS, native_shell_args, timing_tool_id
 from .control import control_database
 
 
@@ -183,7 +183,7 @@ class Analysis:
             turn = self.turns.setdefault(turn_id, {**context, 'turn_id': turn_id, 'controller_turn': number,
                                                    'native_turn_id': None, 'requested_wall': None, 'ended_wall': None,
                                                    'active_s': None, 'thinking_before_tools_s': 0.0}) if turn_id else {}
-            ident = event.get('tool_id')
+            ident = timing_tool_id(event.get('tool_id'))
             tool = self.tool(directory, ident, str(event.get('tool', '')).split(' · ')[0]) if isinstance(ident, str) else None
             if kind == 'turn_requested':
                 turn.update(requested_wall=moment,
@@ -197,7 +197,7 @@ class Analysis:
             elif kind == 'turn_ended':
                 turn.update(ended_wall=moment, active_s=event.get('active_s'), pending_tools=event.get('pending_tools'))
                 for pending in event.get('pending_tools') or []:
-                    self.tool(directory, pending)['interrupted_by_turn_end'] = True
+                    self.tool(directory, timing_tool_id(pending))['interrupted_by_turn_end'] = True
             elif kind == 'tool_requested' and tool:
                 tool.update(requested_wall=moment, turn_id=turn_id, game_tool=event.get('game_tool'),
                             requested_time_source='controller.tool_requested',
@@ -220,13 +220,13 @@ class Analysis:
 
     def codex(self, directory):
         context = self.context(directory)
-        names = {'commandExecution': 'Bash', 'fileChange': 'apply_patch', 'imageView': 'view_image'}
         for index, event in self.read(directory, 'codex_events.jsonl'):
             params = event.get('params') if isinstance(event.get('params'), dict) else {}
             if params.get('threadId') not in (None, self.session_id):
                 continue
             method, moment = event.get('method', ''), wall(event.get('wall'))
             item = params.get('item') if isinstance(params.get('item'), dict) else {}
+            kind = item.get('type')
             fact = params.get('fact') if isinstance(params.get('fact'), dict) else {}
             source = directory / 'codex_events.jsonl'
             if method == 'tool/history' and isinstance(fact.get('id'), str):
@@ -246,12 +246,14 @@ class Analysis:
                         row['success'], row['_success_priority'] = fact['success'], 1
                 row['native_turn_id'] = params.get('turnId') or row['native_turn_id']
                 self.provenance(row, source, index, 'safe_summary')
-            elif method in ('item/started', 'item/completed') and item.get('type') in ('dynamicToolCall', 'commandExecution', 'fileChange', 'mcpToolCall', 'imageView') and isinstance(item.get('id'), str):
-                ident, kind = item['id'], item['type']
+            elif (method in ('item/started', 'item/completed') and isinstance(item.get('id'), str)
+                  and isinstance(kind, str) and (kind == 'dynamicToolCall' or kind in CODEX_NATIVE_ITEMS)):
+                ident = item['id']
                 if params.get('threadId') is None and str(directory) not in self.call_runs.get(ident, set()):
                     self.warnings.append(f'{directory}: 未关联到本次计时的无会话身份工具记录已跳过')
                     continue
-                row = self.tool(directory, ident, item.get('tool') or names.get(kind) or 'MCP')
+                row = self.tool(directory, ident, item.get('tool') or
+                                ('Bash' if kind == 'commandExecution' else CODEX_NATIVE_ITEMS.get(kind, 'MCP')))
                 row['native_turn_id'] = params.get('turnId') or row['native_turn_id']
                 stamp = params.get('startedAtMs') if method == 'item/started' else params.get('completedAtMs')
                 instant = stamp / 1000 if finite(stamp) else moment

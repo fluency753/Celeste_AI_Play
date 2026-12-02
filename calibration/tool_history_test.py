@@ -51,6 +51,21 @@ class ToolHistoryTests(unittest.TestCase):
         self.append(self.run/'codex_events.jsonl', {'method': method, 'wall': 19,
             'params': {'threadId': self.sid, **({'item': item} if item else {}), **extra}})
 
+    def test_managed_shell_has_one_history_row_with_legacy_or_current_timing_id(self):
+        for ident, timed_id in [('current', 'current'), ('legacy', 'native:turn:legacy')]:
+            self.begin(timed_id, 'Shell')
+            self.append(self.run/'decision_timing.jsonl', {'event': 'tool_completed', 'tool_id': timed_id,
+                        'tool_active_s': 1.5, 'wall': 12})
+            self.app_event('item/completed', {'id': ident, 'type': 'commandExecution', 'exitCode': 0,
+                           'status': 'completed', 'command': 'echo ok'}, turnId='turn')
+        rows = self.reader.snapshot()['items']
+        self.assertEqual({r['id'] for r in rows}, {'current', 'legacy'})
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            self.assertEqual(row['status'], 'returned')
+            self.assertEqual(row['duration_s'], 1.5)
+            self.assertEqual(row['parameters']['command'], 'echo ok')
+
     def test_desktop_history_backfills_only_bound_turns_and_deduplicates_wrappers(self):
         self.run = self.root/'runs'/'agent'/'20261202-034839'
         self.run.mkdir()

@@ -135,11 +135,11 @@ class AnalysisTests(unittest.TestCase):
     def test_turn_parallel_tools_cleanup_failure_and_no_private_reasoning(self):
         self.timing('turn_requested', 1000)
         self.timing('turn_acknowledged', 1001, turn_id='uuid')
-        self.timing('tool_requested', 1010, tool_id='shell', tool='Bash', decision_wait_s=10)
+        self.timing('tool_requested', 1010, tool_id='native:uuid:shell', tool='Bash', decision_wait_s=10)
         self.timing('tool_requested', 1011, tool_id='missing', tool='Read', decision_wait_s=0)
         self.runtime('item/completed', 1012, turnId='uuid', item={'type': 'commandExecution', 'id': 'shell',
                      'command': 'echo test --token SECRET_TOKEN', 'aggregatedOutput': 'failed', 'exitCode': 2, 'durationMs': 250})
-        self.timing('tool_completed', 1013, tool_id='shell', tool_active_s=3)
+        self.timing('tool_completed', 1013, tool_id='native:uuid:shell', tool_active_s=3)
         self.timing('turn_ended', 1020, active_s=20, pending_tools=['missing'])
         self.timing('tool_completed', 1020, tool_id='missing', tool_active_s=9)
         self.runtime('item/completed', 1015, item={'type': 'reasoning', 'text': 'PRIVATE_REASONING_CANARY'})
@@ -151,6 +151,8 @@ class AnalysisTests(unittest.TestCase):
         tools = {row['call_id']: row for row in records['tool_calls']}
         self.assertEqual(tools['shell']['status'], 'failed')
         self.assertEqual(tools['shell']['exit_code'], 2)
+        self.assertEqual(tools['shell']['active_s'], 3)
+        self.assertNotIn('native:uuid:shell', tools)
         self.assertEqual(tools['missing']['status'], 'interrupted_result_missing')
         self.assertIsNone(tools['missing']['result_wall'])
         self.assertIsNone(tools['missing']['thinking_interval_start_wall'])

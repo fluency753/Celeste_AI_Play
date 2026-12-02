@@ -1,7 +1,14 @@
-"""Adapt native Codex hooks to the same tool gate used by Claude Code."""
+"""Adapt Codex native tool events and container gate receipts to one lifecycle."""
 import asyncio
 import math
 import secrets
+
+from .tool_facts import CODEX_NATIVE_ITEMS, native_shell_args, safe_text
+
+
+def owns_active_turn(runner, thread, turn):
+    return bool(runner.turn_active and not runner.turn_done.is_set() and runner.turn_id
+                and runner.session_id and thread == runner.session_id and turn == runner.turn_id)
 
 
 def _denied(reason):
@@ -21,8 +28,8 @@ def _timeout(cfg, arguments):
 async def native_tool_hook(runner, data):
     """Return a gate decision; execution and result delivery remain native Codex tools.
 
-    Pre/Post adaptation owns timing and replay bookkeeping. Business rules belong
-    to tool_gate.decide_tool, not to a second Codex-specific permission policy.
+    Business rules belong to tool_gate.decide_tool. Hooks and app-server events
+    refer to the same tool item, so either can supply a missing lifecycle event.
     """
     lock = runner.__dict__.setdefault('_native_hook_lock', asyncio.Lock())
     async with lock:
@@ -47,8 +54,7 @@ async def native_tool_hook(runner, data):
         def turn_guard():
             if getattr(runner, 'wall_budget_expired', lambda: False)():
                 return '现实时间预算已用完，本次原生工具未执行。'
-            if (getattr(runner, 'stop_requested', False) or not runner.turn_active or runner.turn_done.is_set() or not turn
-                    or (runner.turn_id is not None and turn != runner.turn_id)):
+            if getattr(runner, 'stop_requested', False) or not owns_active_turn(runner, data.get('session_id'), turn):
                 return '发起此请求的轮次已结束，本次未执行；等待当前轮次的新指令。'
             return None
 
@@ -76,9 +82,6 @@ async def native_tool_hook(runner, data):
                 return _denied('本次只开放受限时控制的前台程序，不支持 PTY；本次未执行。')
             if arguments.get('login') not in (None, False):
                 return _denied('原生程序使用非登录 shell，请省略 login 或设为 false；本次未执行。')
-        event_timing = getattr(runner, '_native_event_timing', False)
-        if not event_timing:
-            runner.metrics.add(tool_calls=1)
         from .tool_gate import decide_tool
         canonical = {'Bash': 'Bash', 'apply_patch': 'Write', 'view_image': 'Read'}[name]
         # PreToolUse additionalContext 是否进入模型无法确认：提醒不在这里确认送达，
@@ -86,16 +89,9 @@ async def native_tool_hook(runner, data):
         decision = await decide_tool(canonical, metrics=runner.metrics, session=session,
                                      reminders=False, execution_guard=turn_guard)
         if decision.get('decision') == 'allow':
-            offer = getattr(runner, 'offer_native_reminders', None)
-            if offer is not None:
-                offer(turn)
             decision = {**decision, 'timeout_s': _timeout(runner.cfg, arguments)}
-            detail = arguments.get('description') or arguments.get('command') or arguments.get('path') or ''
-            if not event_timing:
-                runner.metrics.tool_begin(ident, game_tool=False,
-                                          label=name + (' · ' + ' '.join(str(detail).split())[:120] if detail else ''))
-            if runner.playback and canonical == 'Bash':
-                runner.playback.note_tool_use(ident, ident, 'Bash', arguments)
+            begin_native_item(runner, ident, HOOK_ITEMS[name], turn, description=arguments.get('description'),
+                              detail=arguments.get('command') or arguments.get('path'))
         calls[ident] = {'name': name, 'turn': turn, 'decision': decision,
                         'canonical': canonical,
                         'input_keys': sorted(arguments),
@@ -116,72 +112,78 @@ def finish_native_call(runner, ident, *, observe_file=True):
     if not call or not call['running']:
         return False
     call['running'] = False
-    if not getattr(runner, '_native_event_timing', False):
-        runner.metrics.tool_end(ident)
-    if runner.playback and call.get('canonical', call['name']) == 'Bash':
+    end_native_item(runner, ident, HOOK_ITEMS[call['name']], call['turn'], observe_file=observe_file)
+    return True
+
+
+HOOK_ITEMS = {'Bash': 'commandExecution', 'apply_patch': 'fileChange', 'view_image': 'imageView'}
+
+
+def begin_native_item(runner, ident, kind, turn, *, description=None, detail=None):
+    items = runner.__dict__.setdefault('_native_items', {})
+    key = turn, ident
+    if key in items:
+        return
+    items[key] = kind, True
+    if runner.metrics.count_tool_in_turn():
+        label = CODEX_NATIVE_ITEMS[kind]
+        detail = description or detail
+        if isinstance(detail, str) and detail.strip():
+            label += ' · ' + safe_text(' '.join(detail.split()), 120)
+        runner.metrics.tool_begin(ident, label=label, only_in_turn=True)
+    if runner.playback and kind == 'commandExecution':
+        args = {'description': safe_text(description, 80)} if description else {}
+        runner.playback.note_tool_use(ident, ident, 'Bash', args)
+    if offer := getattr(runner, 'offer_native_reminders', None):
+        offer(turn)
+
+
+def end_native_item(runner, ident, kind, turn, *, observe_file=True):
+    items = runner.__dict__.setdefault('_native_items', {})
+    key = turn, ident
+    previous = items.get(key)
+    if previous is None:
+        items[key] = kind, False
+        runner.metrics.count_tool_in_turn()
+        return
+    if previous != (kind, True):
+        return
+    items[key] = kind, False
+    runner.metrics.tool_end(ident)
+    if runner.playback and kind == 'commandExecution':
         runner.playback.note_tool_result(ident)
     notes = getattr(getattr(runner, 'native_session', runner.session), 'note_reminders', None)
     if observe_file and notes is not None:
         notes.observe_file()
-    return True
 
 
-NATIVE_ITEMS = {'commandExecution': 'Bash', 'fileChange': 'apply_patch', 'imageView': 'view_image'}
-HOST_TOOLS = {**NATIVE_ITEMS, 'commandExecution': 'Shell', 'mcpToolCall': 'MCP', 'webSearch': 'web_search',
-              'imageGeneration': 'image_generation', 'collabToolCall': '子代理',
-              'collabAgentToolCall': '子代理', 'sleep': 'sleep'}
-
-
-def time_native_item(runner, method, params):
-    """Host app-server events own timing; these tools need not use our hooks."""
-    turn = runner.turn_id or runner._starting_turn_id
-    if not (runner.turn_active and turn and params.get('threadId') == runner.session_id
-            and params.get('turnId') == turn and not runner.turn_done.is_set()):
+def observe_native_item(runner, method, params):
+    """Deduplicate both transports before feeding metrics, history and playback."""
+    turn = params.get('turnId')
+    if not owns_active_turn(runner, params.get('threadId'), turn):
         return
     item = params.get('item') or {}
-    ident, name = item.get('id'), HOST_TOOLS.get(item.get('type'))
-    if not isinstance(ident, str) or not ident or not name:
+    ident, kind = item.get('id'), item.get('type')
+    if not isinstance(ident, str) or not ident or not isinstance(kind, str) or kind not in CODEX_NATIVE_ITEMS:
         return
-    calls = runner._native_timed_items
-    timing_id = f'native:{turn}:{ident}'
-    if ident not in calls:
-        if not runner.metrics.count_tool_in_turn():
-            calls[ident] = None
-            return
-        if method == 'item/started':
-            runner.metrics.tool_begin(timing_id, label=name, only_in_turn=True)
-            calls[ident] = timing_id
-            return
-    if method == 'item/completed':
-        if active := calls.get(ident):
-            runner.metrics.tool_end(active)
-        calls[ident] = None  # Ignore duplicate delivery and a late start.
-
-
-def complete_native_item(runner, item):
-    """item/completed is the reliable end of a native tool; it covers a lost or late Post receipt.
-
-    Without it, planning playback keeps waiting for the program's result until
-    the turn ends, and an action waiting behind it would be released then.
-    """
-    ident = item.get('id')
-    call = runner.__dict__.get('_native_tool_calls', {}).get(ident) if isinstance(ident, str) else None
-    if not call or call['name'] != NATIVE_ITEMS.get(item.get('type')):
+    if method == 'item/started':
+        detail = native_shell_args(item).get('command') if kind == 'commandExecution' else item.get('path')
+        begin_native_item(runner, ident, kind, turn, description=item.get('description'), detail=detail)
         return False
-    return finish_native_call(runner, ident)
+    call = runner.__dict__.get('_native_tool_calls', {}).get(ident)
+    if call and call['turn'] == turn and HOOK_ITEMS[call['name']] == kind:
+        if finish_native_call(runner, ident):
+            return True
+    end_native_item(runner, ident, kind, turn)
+    return False
 
 
 def finish_native_tools(runner):
     """Balance timing if interruption/shutdown prevents native PostToolUse delivery."""
-    if getattr(runner, '_native_event_timing', False):
-        for call in runner._native_timed_items.values():
-            if call:
-                runner.metrics.tool_end(call)
-        runner._native_timed_items.clear()
-    for ident, call in runner.__dict__.get('_native_tool_calls', {}).items():
-        if call['running']:
-            call['running'] = False
-            if not getattr(runner, '_native_event_timing', False):
-                runner.metrics.tool_end(ident)
-            if runner.playback and call.get('canonical', call['name']) == 'Bash':
-                runner.playback.note_tool_result(ident)
+    for call in runner.__dict__.get('_native_tool_calls', {}).values():
+        call['running'] = False
+    items = runner.__dict__.get('_native_items', {})
+    for (turn, ident), (kind, running) in items.items():
+        if running:
+            end_native_item(runner, ident, kind, turn, observe_file=False)
+    items.clear()

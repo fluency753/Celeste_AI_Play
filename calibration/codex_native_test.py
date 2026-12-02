@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from orchestrator.config import RunConfig
-from orchestrator.codex_native import finish_native_tools, native_tool_hook, time_native_item
+from orchestrator.codex_native import finish_native_tools, native_tool_hook, observe_native_item
 from orchestrator.metrics import Metrics
 from orchestrator.planning_budget import PlanningBudget
 from orchestrator.program_sandbox import bwrap_args
@@ -36,6 +36,7 @@ class NativeHookTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(folder.cleanup)
         self.metrics = Metrics(Path(folder.name)/'metrics.json', 'test', 'test', 'high', 60)
         self.metrics.update(tool_calls=0)  # CodexRunner.run initializes native/dynamic call accounting.
+        self.metrics.turn_begin()
         self.cfg = RunConfig(agent='test', save='test', model='test', mode='explore', engine='codex', live=False)
         self.budget = PlanningBudget(self.metrics, Path(folder.name)/'planning_budget.json')
         self.session = SimpleNamespace(cfg=self.cfg, planning_budget=self.budget)
@@ -57,6 +58,7 @@ class NativeHookTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.budget.rounds_used, 0)
 
         self.assertTrue(self.metrics.tools_running)
+        self.assertEqual(self.metrics.state.tool_call, 'Shell · python3 experiment.py')
         self.assertEqual(await native_tool_hook(self.runner, data), result)
         self.assertEqual(self.budget.bank, 0)
         self.assertEqual(self.budget.rounds_used, 0)
@@ -69,21 +71,22 @@ class NativeHookTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.budget.bank, 0)
         self.assertEqual(self.budget.rounds_used, 0)
 
-    async def test_host_hook_and_events_do_not_count_the_same_call_twice(self):
-        self.metrics.turn_begin()
-        self.runner._native_event_timing = True
-        self.runner._native_timed_items = {}
+    async def test_hook_and_events_share_one_call_and_playback_boundary(self):
+        self.runner.playback = Mock()
         event = {'threadId': 'thread-a', 'turnId': 'turn-a',
-                 'item': {'id': 'call-a', 'type': 'commandExecution'}}
+                 'item': {'id': 'call-a', 'type': 'commandExecution', 'command': 'python plan.py --token REMOVE_ME'}}
+        observe_native_item(self.runner, 'item/started', event)
         self.assertEqual((await native_tool_hook(self.runner, self.data()))['decision'], 'allow')
-        self.assertFalse(self.metrics.tools_running)
-        time_native_item(self.runner, 'item/started', event)
-        await native_tool_hook(self.runner, self.data(hook_event_name='PostToolUse'))
         self.assertTrue(self.metrics.tools_running)
-        time_native_item(self.runner, 'item/completed', event)
-        time_native_item(self.runner, 'item/completed', event)
+        self.assertIn('python plan.py', self.metrics.state.tool_call)
+        self.assertNotIn('REMOVE_ME', self.metrics.state.tool_call)
+        observe_native_item(self.runner, 'item/completed', event)
+        await native_tool_hook(self.runner, self.data(hook_event_name='PostToolUse'))
+        observe_native_item(self.runner, 'item/completed', event)
         self.assertFalse(self.metrics.tools_running)
         self.assertEqual(self.metrics.state.tool_calls, 1)
+        self.runner.playback.note_tool_use.assert_called_once_with('call-a', 'call-a', 'Bash', {})
+        self.runner.playback.note_tool_result.assert_called_once_with('call-a')
 
     async def test_omitted_timeout_uses_claude_default_and_explicit_timeout_is_capped(self):
         from orchestrator.agent import bash_limits_ms

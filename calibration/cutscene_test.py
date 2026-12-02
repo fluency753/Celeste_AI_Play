@@ -353,8 +353,26 @@ class CutsceneTests(unittest.TestCase):
 
     def test_agent_checkpoint_cleanup_does_not_exit_or_send_inputs(self):
         self.s.done=True;self.s.done_reason='分段完成';self.s.last_obs={'scene':'Level'}
+        self.s.wall_budget_expired=lambda: True
         self.s.finish_at_checkpoint()
         self.assertEqual(self.s.client.steps,[]);self.assertEqual(self.s.end_scene,'Level')
+
+    def test_auto_checkpoint_can_return_to_map_after_budget_cutoff(self):
+        self.s.cfg.cutscene_mode = 'auto'
+        self.s.done, self.s.done_reason = True, '分段完成'
+        self.s.wall_budget_expired = lambda: True
+        self.s.client = SceneClient({'scene': 'Level', 'controllable': True})
+        self.assertTrue(self.s._cancel_bridge_step())
+
+        def leave(client):
+            self.assertFalse(self.s._cancel_bridge_step())
+            return {'scene': 'Overworld'}
+
+        with patch('orchestrator.game_session.leave_level_by_pause_menu', side_effect=leave) as menu:
+            self.s.finish_at_checkpoint()
+        menu.assert_called_once_with(self.s.client)
+        self.assertEqual(self.s.end_scene, 'Overworld')
+        self.assertTrue(self.s._cancel_bridge_step())
 
     def test_choose_moves_to_explicit_index_before_confirm(self):
         self.s.client=SceneClient(dialog(True))

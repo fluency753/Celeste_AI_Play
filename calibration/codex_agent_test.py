@@ -84,31 +84,76 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('未执行', response_text(denied))
         self.server.call_tool.assert_not_awaited()
 
+    async def test_app_server_accepts_owned_tool_after_turn_started_before_ack(self):
+        for environment in ('host', 'container'):
+            with self.subTest(environment=environment):
+                self.cfg.environment = environment
+                runner = CodexRunner(self.cfg, self.root, None, self.metrics, None)
+                runner.session_id, runner.turn_active = 'session', True
+                runner._event('turn/completed', {'threadId': 'session', 'turn': {'id': 'previous', 'status': 'completed'}})
+                self.assertFalse(runner.turn_done.is_set())
+                runner._event('turn/started', {'threadId': 'session', 'turn': {'id': environment}})
+                params = {'threadId': 'session', 'turnId': environment, 'tool': 'read', 'arguments': {}}
+                with patch.object(runner, '_request', AsyncMock(return_value={'success': True})) as dispatch:
+                    self.assertTrue((await runner._rpc_request('item/tool/call', params))['success'])
+                    dispatch.assert_awaited_once_with('item/tool/call', params)
+                    runner._event('turn/completed', {'threadId': 'session', 'turn': {'id': environment, 'status': 'completed'}})
+                    self.assertFalse((await runner._rpc_request('item/tool/call', params))['success'])
+                    self.assertEqual(dispatch.await_count, 1)
+
+    async def test_transport_does_not_send_queued_turn_start_after_budget_cutoff(self):
+        from orchestrator.codex_rpc import CodexRPC
+        self.runner.rpc.request = CodexRPC.request.__get__(self.runner.rpc)
+        sink = SimpleNamespace(write=Mock(), drain=AsyncMock())
+        self.runner.rpc.proc = SimpleNamespace(stdin=sink)
+        async with self.runner.rpc.write_lock:
+            request = asyncio.create_task(self.runner._request_turn_start({'threadId': 'session'}))
+            async with asyncio.timeout(3):
+                while not self.runner.rpc.pending:
+                    await asyncio.sleep(0)
+            self.cfg.max_minutes = 0
+        self.assertIsNone(await request)
+        sink.write.assert_not_called()
+        self.assertFalse(self.runner.rpc.pending)
+
     def test_host_collaboration_events_follow_environment_capabilities(self):
+        import io
         from orchestrator.execution import execution_environment
-        for kind in ('mcpToolCall', 'collabToolCall'):
-            self.runner._event('item/completed', {'threadId': 'session', 'item': {'type': kind}})
+        self.runner._events = io.StringIO()
+        self.addCleanup(self.runner.close_events)
+        for kind in ('mcpToolCall', 'collabToolCall', 'collabAgentToolCall'):
+            self.runner._event('item/completed', {'threadId': 'session', 'turnId': 'previous', 'item': {'type': kind}})
+            self.assertIsNone(self.runner.fatal)
+            self.runner._event('item/completed', {'threadId': 'session', 'turnId': 'turn', 'item': {'type': kind}})
             self.assertTrue(self.runner.fatal)
             self.runner.fatal = None
+            self.runner.turn_done.clear()
         self.cfg.environment = 'host'
         self.runner.execution = execution_environment(self.cfg)
         self.runner.turn_done.clear()
-        for kind in ('mcpToolCall', 'collabToolCall'):
-            self.runner._event('item/completed', {'threadId': 'session', 'item': {'type': kind}})
+        for kind in ('mcpToolCall', 'collabToolCall', 'collabAgentToolCall'):
+            self.runner._event('item/completed', {'threadId': 'session', 'turnId': 'turn', 'item': {'type': kind}})
+        self.runner._event('item/completed', {'threadId': 'session', 'turnId': 'previous', 'item': {'type': 'webSearch'}})
+        self.assertNotIn('previous', self.runner._events.getvalue())
         self.assertIsNone(self.runner.fatal)
         self.assertFalse(self.runner.turn_done.is_set())
 
-    def test_host_native_stream_times_overlapping_tools_once(self):
-        self.cfg.environment = 'host'
+    def test_native_stream_times_overlapping_tools_once_in_each_environment(self):
+        for environment in ('host', 'container'):
+            with self.subTest(environment=environment):
+                self.check_native_stream(environment)
+
+    def check_native_stream(self, environment):
+        self.cfg.environment = environment
         with (patch('orchestrator.metrics.time.monotonic', return_value=100) as clock,
               patch('orchestrator.metrics.time.time', side_effect=lambda: clock.return_value + 1000)):
             metrics = Metrics(self.root / 'host-metrics.json', 'native-test', 'test-model', 'medium', 600)
-            runner = CodexRunner(self.cfg, self.root, None, metrics, None)
+            playback = Mock()
+            runner = CodexRunner(self.cfg, self.root, None, metrics, None, playback=playback)
             runner.session_id, runner.turn_active = 'session', True
+            runner.require_exclusive = environment == 'host'
             metrics.update(status='thinking', tool_calls=0)
             metrics.turn_begin()
-            runner._event('turn/completed', {'threadId': 'session', 'turn': {'id': 'old-turn', 'status': 'completed'}})
-            self.assertFalse(runner.turn_done.is_set())
             runner._event('turn/started', {'threadId': 'session', 'turn': {'id': 'turn'}})
 
             def event(phase, ident, kind='commandExecution', turn='turn'):
@@ -131,6 +176,8 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
             event('completed', 'shell')
             event('started', 'shell')  # A stale repeat cannot reopen or increase the count.
             self.assertEqual(metrics.state.tool_call, 'apply_patch')
+            playback.note_tool_use.assert_called_once_with('shell', 'shell', 'Bash', {})
+            playback.note_tool_result.assert_called_once_with('shell')
             clock.return_value = 109
             runner._event('turn/completed', {'threadId': 'session', 'turn': {'id': 'turn', 'status': 'interrupted'}})
             self.assertEqual(metrics.state.thinking_s, 2)
@@ -153,19 +200,19 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(metrics.state.tool_s, 8)  # 5 seconds total, including 4 seconds of game advance.
 
             metrics.tool_begin('game', game_tool=True)
-            event('started', 'parallel', kind='collabAgentToolCall', turn='other')
+            event('started', 'parallel', kind='fileChange', turn='other')
             metrics.update(status='executing')
             clock.return_value = 119
             metrics.add(play_game_s=4)
             metrics.tool_end('game')
             hud = json.loads((self.root / 'host-metrics.json').read_text(encoding='utf-8'))
             self.assertEqual(hud['activity_status'], 'tool')
-            self.assertEqual(hud['tool_call'], '子代理')
+            self.assertEqual(hud['tool_call'], 'apply_patch')
             self.assertEqual(hud['tool_s'] + 1119 - hud['thinking_since_wall'], 9)
             metrics.pause(status='paused')
             self.assertEqual(metrics.state.tool_call, '')
             previous_count = metrics.state.tool_calls
-            event('completed', 'parallel', kind='collabAgentToolCall', turn='other')
+            event('completed', 'parallel', kind='fileChange', turn='other')
             event('started', 'late-start', turn='other')
             event('completed', 'late-only', turn='other')
             self.assertEqual(metrics.state.tool_calls, previous_count)
@@ -375,7 +422,7 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
         # before the next model request; the acknowledgement alone is not delivery.
         await self.read(1, record=False)
         self.assertTrue(self.runner._receipts)
-        self.runner._event('turn/completed', {'turn': {'id': 'turn', 'status': 'interrupted'}})
+        self.runner._event('turn/completed', {'threadId': 'session', 'turn': {'id': 'turn', 'status': 'interrupted'}})
         self.assertFalse(self.study.read['README.md'])
         self.assertEqual(self.runner._receipts, {})
 
@@ -492,7 +539,7 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_kb_steer_on_normally_completed_turn_counts_without_item_event(self):
         await self.read(1, record=False)
-        self.runner._event('turn/completed', {'turn': {'id': 'turn', 'status': 'completed'}})
+        self.runner._event('turn/completed', {'threadId': 'session', 'turn': {'id': 'turn', 'status': 'completed'}})
         self.assertEqual(self.study.read['README.md'], {1})
         self.assertEqual(self.runner._receipts, {})
 
@@ -643,7 +690,7 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(notes.peek(), ())
                         restore.assert_not_called()
                     else:
-                        self.runner._event('turn/completed', {'turn': {'id': 'turn', 'status': 'interrupted'}})
+                        self.runner._event('turn/completed', {'threadId': 'session', 'turn': {'id': 'turn', 'status': 'interrupted'}})
                         self.assertTrue(notes.peek())
                         restore.assert_called_once_with(45.0)
                         self.runner.turn_done.clear()
@@ -696,7 +743,7 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(bool(self.runner._inflight_notes), isinstance(error, TimeoutError))
                     if isinstance(error, TimeoutError):
                         restore.assert_not_called()
-                    self.runner._event('turn/completed', {'turn': {'id': 'turn', 'status': 'interrupted'}})
+                    self.runner._event('turn/completed', {'threadId': 'session', 'turn': {'id': 'turn', 'status': 'interrupted'}})
                     self.assertEqual(self.runner._inflight_notes, set())
                     restore.assert_called_once_with(40.0)
                 # An ended originating turn must never forward the reminder into another turn.
@@ -1141,6 +1188,7 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_workspace_chat_programs_do_not_need_legacy_flag_and_game_stays_closed(self):
         self.runner.chat_only = self.runner.paused = True
+        self.metrics.turn_begin()
         data = self.native_request('offline-chat')
         result = await native_tool_hook(self.runner, data)
         self.assertEqual(result['decision'], 'allow')
@@ -1419,6 +1467,7 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_bash_has_hard_time_limit(self):
         # 探索模式：单次规划程序的上限（explore_program_s，默认 120 秒，与提示词一致）；速通模式：Bash 最长时长 bash_max_s
+        self.metrics.turn_begin()
         async def call():
             data = self.native_request('cap-' + str(self.metrics.state.tool_calls), timeout_ms=1000000)
             decision = await native_tool_hook(self.runner, data)
@@ -1476,6 +1525,7 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn('未执行', response_text(result))
 
     async def test_lost_post_receipt_is_reconciled_by_completion_event_mid_turn(self):
+        self.metrics.turn_begin()
         self.runner.playback = Mock()
         data = self.native_request('search-program')
         self.assertEqual((await native_tool_hook(self.runner, data))['decision'], 'allow')
@@ -1501,7 +1551,7 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
         raw='frame=22 bounds=room exits=right\n'+'spinner\n'*1000+'LAST SPINNER'
         data = self.native_request('geometry-output')
         self.assertEqual((await native_tool_hook(self.runner, data))['decision'], 'allow')
-        event = {'item':{'type':'commandExecution', 'id':'geometry-output', 'aggregatedOutput':raw,
+        event = {'threadId': 'session', 'turnId': 'turn', 'item':{'type':'commandExecution', 'id':'geometry-output', 'aggregatedOutput':raw,
                          'exitCode':0, 'status':'completed'}}
         before = deepcopy(event)
         self.runner._events = io.StringIO()

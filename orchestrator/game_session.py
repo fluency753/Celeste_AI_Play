@@ -479,6 +479,7 @@ class GameSession:
         self.token_change_notice = None
         self._token_death_context = None
         self._token_advancing = False
+        self._checkpoint_cleanup = False
         self._token_cancel = threading.Event()
         self.token_guard = lambda: False
         self.replay_stiffness: dict | None = None   # 重放（orchestrator/replay.py）：下一次 act 前按记录僵直
@@ -581,10 +582,7 @@ class GameSession:
         self.client.step_options = self._step_options
         self.client.step_filter = self._token_step_filter
         self.client.after_step = self._after_step
-        self.client.cancel_check = lambda: (self.goals.immediate
-            or (self.goals.stop_motion.is_set() and self.done_reason != "章节完成")
-            or (self.done_reason != "章节完成" and getattr(self, 'wall_budget_expired', lambda: False)())
-            or (self._token_advancing and (self._token_cancel.is_set() or not self.token_guard())))
+        self.client.cancel_check = self._cancel_bridge_step
         from .chapter_recording import menu_options
         task = getattr(self, "map_task", None)
         reply = self.client.call("activate", entities=False, tiles=False, continuous_music=self.cfg.continuous_music,
@@ -4287,6 +4285,13 @@ class GameSession:
         else:
             self._mark_done("分段完成")
 
+    def _cancel_bridge_step(self) -> bool:
+        return (self.goals.immediate
+                or (self.goals.stop_motion.is_set() and self.done_reason != "章节完成")
+                or (not self._checkpoint_cleanup and self.done_reason != "章节完成"
+                    and getattr(self, 'wall_budget_expired', lambda: False)())
+                or (self._token_advancing and (self._token_cancel.is_set() or not self.token_guard())))
+
     def finish_at_checkpoint(self) -> None:
         """最后一截在检查点结束（不是章节结尾）：用暂停菜单返回地图，不让游戏在关卡里无人看管地继续运行。"""
         if not self.done or self.done_reason != "分段完成" or self.chapter_queue:
@@ -4302,13 +4307,17 @@ class GameSession:
             self._before_advance()
             started = time.monotonic()
             obs = self.client.call("observe", image=False, entities=False, tiles=False)["obs"]
-            for _ in range(20):            # 换房间的转场走完再打开暂停菜单
-                if obs.get("scene") != "Level" or obs.get("controllable") or (obs.get("level") or {}).get("canPause"):
-                    break
-                obs = self.client.call("step", inputs=["6"], stop_on=["controllable"], speed=1,
-                                       image=False, entities=False, tiles=False)["obs"]
-            if obs.get("scene") == "Level":
-                obs = leave_level_by_pause_menu(self.client)
+            self._checkpoint_cleanup = True
+            try:
+                for _ in range(20):            # 换房间的转场走完再打开暂停菜单
+                    if obs.get("scene") != "Level" or obs.get("controllable") or (obs.get("level") or {}).get("canPause"):
+                        break
+                    obs = self.client.call("step", inputs=["6"], stop_on=["controllable"], speed=1,
+                                           image=False, entities=False, tiles=False)["obs"]
+                if obs.get("scene") == "Level":
+                    obs = leave_level_by_pause_menu(self.client)
+            finally:
+                self._checkpoint_cleanup = False
             self.end_scene = obs.get("scene")
             self.metrics.add(auto_game_s=time.monotonic() - started)
             print(f"[run] 本次的最后一截已完成，已用暂停菜单返回地图（{self.end_scene}）", flush=True)

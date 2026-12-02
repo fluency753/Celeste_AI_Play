@@ -91,7 +91,8 @@ class ReadonlyCheckTests(unittest.IsolatedAsyncioTestCase):
                                 'tool': tool, 'arguments': arguments, 'callId': tool})
                             responses.append(response)
                             self.assertTrue(response['success'], response)
-                        runner._event('turn/completed', {'turn': {'id': runner.turn_id, 'status': 'completed'}})
+                        runner._event('turn/completed', {'threadId': runner.session_id,
+                                                         'turn': {'id': runner.turn_id, 'status': 'completed'}})
 
                     async def rpc(method, params, **options):
                         if method == 'thread/resume':
@@ -99,6 +100,8 @@ class ReadonlyCheckTests(unittest.IsolatedAsyncioTestCase):
                                     'model': 'fixture', 'activePermissionProfile': {'id': params['permissions']}}
                         if method == 'turn/start':
                             turns.append(params)
+                            runner._event('turn/started', {'threadId': runner.session_id,
+                                                           'turn': {'id': 'readonly-fixture-turn'}})
                             external_tasks.append(asyncio.create_task(act_as_model()))
                             return {'turn': {'id': 'readonly-fixture-turn'}}
                         if method == 'turn/steer':

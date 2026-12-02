@@ -170,7 +170,8 @@ class CodexChatLoopTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(.02)
                     metrics.narrated()
                     self.assertGreater(metrics.state.thinking_s, 0)
-                    runner._event('turn/completed', {'turn': {'status': 'completed'}})
+                    runner._event('turn/completed', {'threadId': runner.session_id,
+                                                     'turn': {'id': runner.turn_id, 'status': 'completed'}})
                     async with asyncio.timeout(3):
                         while metrics.state.status != 'chat_idle':
                             await asyncio.sleep(.01)

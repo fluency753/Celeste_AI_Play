@@ -1620,7 +1620,6 @@ async def _run_connected_session(cfg, args, run_dir, token, previous, study, met
                 raise PlayerOwnershipError(f'无法独占 Codex 试玩会话。未启动模型轮次、扣减预算或操作游戏。{error}') from error
             session_id = runner.session_id
             cfg._startup_owner_check = runner.check_thread_owner
-            session.wall_budget_expired = runner.wall_budget_expired
             session.prepare_workspace()
             recorder = await asyncio.to_thread(open_game)
             session.map_task = getattr(cfg, '_map_task_runtime', None)

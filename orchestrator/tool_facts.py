@@ -5,6 +5,20 @@ import math
 import re
 
 
+CODEX_NATIVE_ITEMS = {'commandExecution': 'Shell', 'fileChange': 'apply_patch', 'imageView': 'view_image',
+                      'mcpToolCall': 'MCP', 'webSearch': 'web_search', 'imageGeneration': 'image_generation',
+                      'collabToolCall': '子代理', 'collabAgentToolCall': '子代理', 'sleep': 'sleep'}
+
+
+def timing_tool_id(ident):
+    """Resolve the extra prefix written by host Codex timing in 1.59.1–1.59.2."""
+    if isinstance(ident, str) and ident.startswith('native:'):
+        turn, _, item = ident[len('native:'):].partition(':')
+        if turn and item:
+            return item
+    return ident
+
+
 def native_shell_args(item):
     """Unwrap the exact Codex shell launcher for display only."""
     args = {key: item[key] for key in ('command', 'cwd') if key in item}

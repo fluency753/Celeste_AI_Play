@@ -129,12 +129,12 @@ class CodexCapacityTests(unittest.IsolatedAsyncioTestCase):
     async def run_case(self, *, failure='rpc', failures=1, action=False,
                        waiting=None, configure=None, initial_user=None, preparing=False, naming=False,
                        report_goal=False, restored_elapsed=None, study_elapsed=None, during_turn=None,
-                       rpc_boundary=None):
+                       rpc_boundary=None, environment='container', before_start_reply=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             cfg = RunConfig(agent='capacity-test', save='test', model='test', engine='codex',
                             mode='explore', runtime='container', sim=False, sim_assist=False,
-                            collision_image='off', record=False)
+                            collision_image='off', record=False, environment=environment)
             cfg.min_frames_per_act = 1
             cfg.net_wait_cap_s = 60        # 秒数都是 WaitClock 上的：一次等待不占真实时间
             cfg.net_probe_s = .005
@@ -164,7 +164,8 @@ class CodexCapacityTests(unittest.IsolatedAsyncioTestCase):
             study_started = study.started if study else None
             if not preparing:
                 metrics.start_play()
-            runner = CodexRunner(cfg, root, session, metrics, 'unused', game_server=build_server(session),
+            runner = CodexRunner(cfg, root, session, metrics, 'unused' if environment == 'container' else None,
+                                 game_server=build_server(session),
                                  resume_note='原始任务，请执行原始动作标记。', study=study, naming_only=naming)
             if initial_user:
                 ident = runner.control.enqueue('message', initial_user)
@@ -176,6 +177,8 @@ class CodexCapacityTests(unittest.IsolatedAsyncioTestCase):
             async def finish(number, failed):
                 if during_turn and number == 1:
                     await during_turn(runner, session, metrics, actions)
+                    if runner.stop_requested:
+                        return
                 if report_goal:
                     session.agent_stop = {'reason': '已解决的历史阻塞'}
                     response = await runner._request('item/tool/call', {
@@ -194,7 +197,7 @@ class CodexCapacityTests(unittest.IsolatedAsyncioTestCase):
                     'quota_after_action': QUOTA,
                     'parameter_after_turn': {'code': -32602, 'message': 'HTTP 401 is not a valid model name'},
                 }
-                runner._event('turn/completed', {'turn': {
+                runner._event('turn/completed', {'threadId': 'same-thread', 'turn': {
                     'id': f'turn-{number}', 'status': 'failed' if failed else 'completed',
                     **({'error': terminal_errors.get(failure, {'message': CAPACITY})} if failed else {})}})
                 if not failed and not report_goal:
@@ -205,6 +208,8 @@ class CodexCapacityTests(unittest.IsolatedAsyncioTestCase):
 
             async def request(method, params, *, timeout=None):
                 if method == 'thread/start':
+                    if environment == 'host':
+                        return {'thread': {'id': 'same-thread'}, 'model': 'test', 'sandbox': {'type': 'dangerFullAccess'}}
                     return {'thread': {'id': 'same-thread'}, 'model': 'test',
                             'activePermissionProfile': {'id': params['permissions']}}
                 if method == 'turn/start':
@@ -212,6 +217,9 @@ class CodexCapacityTests(unittest.IsolatedAsyncioTestCase):
                     number = len(sent)
                     failed = failures is None or number <= failures
                     if failed and failure == 'rpc':
+                        raise RuntimeError(CAPACITY)
+                    if failed and failure == 'capacity_after_start_event':
+                        runner._event('turn/started', {'threadId': 'same-thread', 'turn': {'id': f'turn-{number}'}})
                         raise RuntimeError(CAPACITY)
                     if failed and failure == 'quota_rpc':
                         raise CodexRPCError({'code': -32000, 'data': QUOTA})
@@ -223,6 +231,9 @@ class CodexCapacityTests(unittest.IsolatedAsyncioTestCase):
                         raise TimeoutError('turn/start acknowledgment timed out')
                     if failed and failure == 'connection':
                         raise ConnectionError('Codex app-server disconnected')
+                    if before_start_reply:
+                        return await before_start_reply(runner, session, metrics)
+                    runner._event('turn/started', {'threadId': 'same-thread', 'turn': {'id': f'turn-{number}'}})
                     child = asyncio.create_task(finish(number, failed))
                     children.append(child)
                     return {'turn': {'id': f'turn-{number}'}}
@@ -451,7 +462,67 @@ class CodexCapacityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['steps'], [])
         self.assertEqual(result['shutdown'], 'release')
 
-    async def test_budget_cutoff_waits_for_inflight_image_before_interrupt(self):
+    async def test_capacity_reply_after_start_event_does_not_repeat_owned_turn(self):
+        for environment in ('host', 'container'):
+            with self.subTest(environment=environment):
+                result = await self.run_case(failure='capacity_after_start_event', environment=environment)
+                self.assertIsNotNone(result['error'])
+                self.assertEqual(len(result['sent']), 1)
+                self.assertEqual(result['shutdown'], 'retain')
+
+    async def test_budget_can_end_turn_before_start_rpc_returns(self):
+        observed = []
+
+        async def pending(runner, session, metrics):
+            runner._event('turn/started', {'threadId': 'same-thread', 'turn': {'id': 'early-turn'}})
+            metrics.start_play()
+            runner.cfg.max_minutes = 0
+            await asyncio.Future()  # The request reply is lost; only the notification arrived.
+
+        async def server(runner, method, params):
+            if method == 'turn/interrupt':
+                observed.append(params)
+                runner._event('turn/completed', {'threadId': 'same-thread',
+                                                 'turn': {'id': 'early-turn', 'status': 'interrupted'}})
+            return {}
+
+        result = await self.run_case(failures=0, preparing=True, before_start_reply=pending, rpc_boundary=server)
+        self.assertIsNone(result['error'])
+        self.assertEqual(result['reason'], '现实时间预算用完')
+        self.assertEqual(observed, [{'threadId': 'same-thread', 'turnId': 'early-turn'}])
+        self.assertEqual(result['metrics'].snapshot()['wall_budget_remaining_s'], 0)
+
+    async def test_budget_at_send_boundary_ends_normally_without_start_rpc(self):
+        begin = CodexRunner._begin_model_turn
+
+        def exhaust_after_begin(runner, **kwargs):
+            begin(runner, **kwargs)
+            runner.cfg.max_minutes = 0
+
+        with patch.object(CodexRunner, '_begin_model_turn', exhaust_after_begin):
+            for environment in ('host', 'container'):
+                with self.subTest(environment=environment):
+                    result = await self.run_case(failures=0, environment=environment)
+                    self.assertIsNone(result['error'])
+                    self.assertEqual(result['reason'], '现实时间预算用完')
+                    self.assertEqual(result['sent'], [])
+                    self.assertEqual(result['shutdown'], 'release')
+
+    async def test_budget_without_turn_ack_preserves_already_submitted_user_interrupt(self):
+        async def awaiting_start(runner, session, metrics):
+            runner._before_rpc_send('turn/start')
+            runner.control.enqueue('interrupt')
+            await asyncio.wait_for(runner.interrupt_ready.wait(), 3)
+            runner.cfg.max_minutes = 0
+            await asyncio.Future()
+
+        result = await self.run_case(failures=0, before_start_reply=awaiting_start)
+        self.assertIsNone(result['error'])
+        self.assertIn('用户中断', result['reason'])
+        self.assertEqual(result['shutdown'], 'retain')
+        self.assertEqual([row['status'] for row in result['control_actions'] if row['kind'] == 'interrupt'], ['submitted'])
+
+    async def test_budget_cutoff_interrupts_without_waiting_for_inflight_image(self):
         delivery_order = []
 
         async def act(runner, session, metrics, actions):
@@ -464,13 +535,12 @@ class CodexCapacityTests(unittest.IsolatedAsyncioTestCase):
         async def server(runner, method, params):
             if method == 'turn/steer' and any(part['type'] == 'image' for part in params['input']):
                 runner.cfg.max_minutes = 0
-                await self.until(lambda: getattr(runner, '_budget_expired', False) or 'interrupt' in delivery_order)
-                if 'interrupt' in delivery_order:
-                    raise CodexRPCError({'code': -32600, 'message': 'no active turn to steer'})
-                delivery_order.append('image')
-                return {'turnId': params['expectedTurnId']}
+                await self.until(lambda: 'interrupt' in delivery_order)
+                delivery_order.append('image cancelled')
+                raise CodexRPCError({'code': -32600, 'message': 'no active turn to steer'})
             if method == 'turn/interrupt':
                 delivery_order.append('interrupt')
+                runner._event('turn/completed', {'threadId': 'same-thread', 'turn': {'id': 'turn-1', 'status': 'interrupted'}})
             return {}
 
         result = await self.run_case(failures=0, during_turn=act, rpc_boundary=server,
@@ -478,10 +548,11 @@ class CodexCapacityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(result['error'])
         self.assertEqual(result['reason'], '现实时间预算用完')
         self.assertEqual(result['steps'], [['1,R']])
-        self.assertTrue(result['actions'][0]['success'], result['actions'][0])
+        self.assertFalse(result['actions'][0]['success'], result['actions'][0])
+        self.assertIn('图像送达未确认', '\n'.join(item['text'] for item in result['actions'][0]['contentItems']))
         self.assertFalse(result['runner'].paused)
         self.assertEqual(result['shutdown'], 'release')
-        self.assertEqual(delivery_order, ['image', 'interrupt'])
+        self.assertEqual(delivery_order, ['interrupt', 'image cancelled'])
 
     async def test_budget_cutoff_cancels_new_image_from_finished_game_action(self):
         interrupted = threading.Event()
@@ -506,6 +577,7 @@ class CodexCapacityTests(unittest.IsolatedAsyncioTestCase):
         async def server(runner, method, params):
             if method == 'turn/interrupt':
                 interrupted.set()
+                runner._event('turn/completed', {'threadId': 'same-thread', 'turn': {'id': 'turn-1', 'status': 'interrupted'}})
             if method == 'turn/steer' and any(part['type'] == 'image' for part in params['input']):
                 raise CodexRPCError({'code': -32600, 'message': 'no active turn to steer'})
             return {}
@@ -522,12 +594,60 @@ class CodexCapacityTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result['runner'].paused)
         self.assertEqual(result['shutdown'], 'release')
 
-    async def test_exclusive_budget_cutoff_waits_for_the_owned_turn_terminal_event(self):
+    async def test_budget_cutoff_waits_for_the_owned_turn_terminal_event_in_each_environment(self):
+        for environment in ('container', 'host'):
+            with self.subTest(environment=environment):
+                await self.check_cutoff_terminal_event(environment)
+
+    async def test_budget_cutoff_preserves_concurrent_user_interrupt(self):
+        for terminal in (True, False):
+            with self.subTest(terminal=terminal):
+                await self.check_concurrent_user_interrupt(terminal)
+
+    async def check_concurrent_user_interrupt(self, terminal):
+        ready = asyncio.Event()
+        user_interrupt_pending = asyncio.Event()
+        user_rpc_released = asyncio.Event()
+
+        async def expire(runner, session, metrics, actions):
+            runner.cfg.max_minutes = 0
+            await ready.wait()
+
+        async def server(runner, method, params):
+            if method == 'turn/interrupt':
+                if runner.stop_requested:
+                    user_interrupt_pending.set()
+                    await user_rpc_released.wait()
+                    if terminal:
+                        raise CodexRPCError({'code': -32600, 'message': 'no active turn to interrupt'})
+                    return {}
+                runner.control.enqueue('interrupt')
+                await user_interrupt_pending.wait()
+                if terminal:
+                    runner._event('turn/completed', {'threadId': 'same-thread', 'turn': {'id': 'turn-1', 'status': 'interrupted'}})
+
+                async def complete_handoff():
+                    await asyncio.sleep(.03 if terminal else 5.1)
+                    runner.rpc.close.assert_not_awaited()
+                    user_rpc_released.set()
+                    await runner.interrupt_ready.wait()
+                    ready.set()
+
+                asyncio.create_task(complete_handoff())
+            return {}
+
+        result = await self.run_case(failures=0, during_turn=expire, rpc_boundary=server)
+        self.assertIsNone(result['error'])
+        self.assertIn('用户中断', result['reason'])
+        self.assertEqual(result['shutdown'], 'retain')
+        actions = [row for row in result['control_actions'] if row['kind'] == 'interrupt']
+        self.assertEqual([row['status'] for row in actions], ['submitted'])
+
+    async def check_cutoff_terminal_event(self, environment):
         ended = asyncio.Event()
         seen = []
 
         async def expire(runner, session, metrics, actions):
-            runner.require_exclusive = True
             runner.cfg.max_minutes = 0
             await ended.wait()
 
@@ -549,7 +669,7 @@ class CodexCapacityTests(unittest.IsolatedAsyncioTestCase):
             asyncio.create_task(complete())
             return {}
 
-        result = await self.run_case(failures=0, during_turn=expire, rpc_boundary=server)
+        result = await self.run_case(failures=0, during_turn=expire, rpc_boundary=server, environment=environment)
         self.assertIsNone(result['error'])
         self.assertEqual(result['reason'], '现实时间预算用完')
         self.assertEqual(seen, ['interrupted'])
@@ -678,7 +798,7 @@ class CapacityRecordingLifecycleTests(unittest.IsolatedAsyncioTestCase):
             runners = []
             def create_rpc(directory, on_event, on_request, **options):
                 runners.append(on_event.__self__)
-                async def request(method, params):
+                async def request(method, params, *, timeout=None):
                     if method == 'thread/start':
                         return {'thread': {'id': 'retained-thread'}, 'model': 'test',
                                 'activePermissionProfile': {'id': params['permissions']}}

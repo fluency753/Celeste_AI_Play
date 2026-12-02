@@ -70,7 +70,7 @@ class CodexRPCError(RuntimeError):
 
 class CodexRPC:
     def __init__(self, directory: Path, on_event=None, on_request=None, *, container=None,
-                 before_start=None, environment=None, require_login=True, placement=None):
+                 before_start=None, before_send=None, environment=None, require_login=True, placement=None):
         self.directory = directory
         self.on_event, self.on_request = on_event, on_request
         self.proc = None
@@ -85,6 +85,7 @@ class CodexRPC:
         from .execution import CodexMaintenanceHost, ContainerEnvironment
         self.placement = placement or (ContainerEnvironment() if container else CodexMaintenanceHost())
         self.before_start = before_start
+        self.before_send = before_send
         self.environment = environment or {}
         self.owner = uuid.uuid4().hex
         self.closing = False
@@ -131,8 +132,11 @@ class CodexRPC:
         return result
 
     async def send(self, data):
+        payload = (json.dumps(data, ensure_ascii=False) + "\n").encode("utf-8")
         async with self.write_lock:
-            self.proc.stdin.write((json.dumps(data, ensure_ascii=False) + "\n").encode("utf-8"))
+            if self.before_send and 'method' in data:
+                self.before_send(data['method'])
+            self.proc.stdin.write(payload)
             await self.proc.stdin.drain()
 
     async def request(self, method, params, timeout=60):
