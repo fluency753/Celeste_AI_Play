@@ -276,6 +276,8 @@ class RunConfig:
     study_minutes: float = 60.0      # 准备阶段上限；到时自动开始计时并开放游戏工具
     max_usage: float | None = None   # 可选：5 小时或 7 天窗口的用量到这个比例就提前暂停；None = 用到额度真正用完
     quota_wait: bool = True          # 额度用完（或到 max_usage）时等重置后接着同一个会话；False 则直接停止
+    ref_workspaces: list = field(default_factory=list)  # 只读挂到容器 /ref/<标签> 的其他智能体工作区（workspaces/<标签>）
+    host_memory_limit_gb: float | None = None  # 可选：本机物理内存总用量上限（含其他进程）；设了就把本机内存写进工作区、超过时提醒智能体，不暂停
     quota_wait_max_h: float = 24.0   # 重置还要等更久时直接停止
     quota_wait_cap_s: float | None = None  # 只用于测试：等待额度的最长秒数
     net_wait: bool = True            # 模型服务不可用（含 Codex 容量不足）时保留接管，等待后重试原会话

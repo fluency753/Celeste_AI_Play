@@ -49,6 +49,20 @@ def prediction(request):
     return candidate(request)
 
 
+TREE_SECONDS = 75       # 服务端树搜索单个请求的用时上限：通道每个请求 85 秒超时，客户端 90 秒
+
+
+def tree_request(request):
+    """服务端树搜索请求（{"tree": {...}}）：交给模拟器校验字段；用时上限压到通道超时以内。不是这种请求时返回 None。"""
+    if request.keys() != {'tree'} or not isinstance(request['tree'], dict):
+        return None
+    spec = dict(request['tree'])
+    seconds = spec.get('max_seconds', 60)
+    if type(seconds) in (int, float) and seconds > TREE_SECONDS:
+        spec['max_seconds'] = TREE_SECONDS
+    return spec
+
+
 def pipe(lane, name, flags):
     fd = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=lane)
     if not stat.S_ISFIFO(os.fstat(fd).st_mode):
@@ -212,7 +226,7 @@ def simulate(p, reader, writer, audit, budget, decoding, byte_limit, codec, exit
         if not line:
             break
         signal.alarm(85)
-        is_prediction = False
+        is_prediction = is_tree = False
         if len(line) > MAX_REQUEST or not line.endswith(b'\n'):
             break
         request = json.loads(line)
@@ -228,12 +242,23 @@ def simulate(p, reader, writer, audit, budget, decoding, byte_limit, codec, exit
             next_check = 0.0
         elif (is_prediction := prediction(request)) or request == {'info': True}:
             data = reply(p, line)
+        elif (tree := tree_request(request)) is not None:
+            data = reply(p, json.dumps({'tree': tree}).encode() + b'\n')
+            is_tree = True
         else:
             data = b'{"ok":false,"error":"unsupported simulation request"}\n'
         try:
             writer.write(data)
             writer.flush()
         finally:
+            if is_tree:
+                try:
+                    paths = (json.loads(data).get('tree') or {}).get('paths')
+                    if type(paths) is int and paths > 0:
+                        with audit:   # 树搜索只计数（路线条数），不画规划回放
+                            print(json.dumps({'simulated': paths}, separators=(',', ':')), flush=True)
+                except Exception as exc:  # do not replace a completed simulation reply
+                    print(f'simulation telemetry failed: {exc}', file=sys.stderr, flush=True)
             if is_prediction:
                 try:
                     now = time.monotonic()

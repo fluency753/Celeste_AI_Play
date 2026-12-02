@@ -82,6 +82,14 @@ class SessionControls(PlayLifecycle):
                                             lambda: getattr(self.cfg, 'notes_warn_percent', 60),
                                             None if getattr(self, 'naming_only', False)
                                             else getattr(self.cfg, '_user_note', None))
+        self.host_memory = None
+        limit = getattr(self.cfg, 'host_memory_limit_gb', None)
+        if limit and readable and workspace is not None and workspace_capabilities(self.cfg).programs:
+            from pathlib import Path
+            from .host_memory import FILE_NAME, HostMemoryMonitor
+            notes = self.note_reminders
+            self.host_memory = HostMemoryMonitor(limit, Path(workspace) / 'game' / FILE_NAME,
+                                                 lambda text: notes.system_message('host_memory', text))
         self.completed_preparation = False
         self.control = None if disabled else RunControl(self.run_dir)
         if self.control:
@@ -529,8 +537,18 @@ class SessionControls(PlayLifecycle):
         facts += self._workspace_notice()
         return notification('paused', facts=facts, cfg=self.cfg)
 
+    def _host_memory_tick(self):
+        monitor = getattr(self, 'host_memory', None)
+        if monitor is None:
+            return
+        try:
+            monitor.tick()
+        except Exception as error:  # 本机内存只是参考信息，读写失败不影响心跳
+            log_exception('本机内存', error, stack=False)
+
     async def _heartbeat(self):
         while True:
+            self._host_memory_tick()
             self.metrics.refresh_wall_budget()
             self.control.heartbeat(paused=self.paused and not self.pausing,
                 phase="pausing" if self.pausing else "chatting" if self.turn_active else "idle",

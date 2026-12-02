@@ -166,6 +166,15 @@ def idle_uncontrolled(obs: dict) -> bool:
             and not obs.get("mapPanel") and not level.get("frozen") and not level.get("completed") and not story_input(obs))
 
 
+
+def room_transition_pending(obs: dict) -> bool:
+    """换房转场进行中：Madeline 活着、不在重生，也没有剧情输入或剧情决策等着。这时主控默认按住出房那一帧的键代为推进。"""
+    level = obs.get("level") or {}
+    player = obs.get("player") or {}
+    return (obs.get("scene") == "Level" and bool(level.get("transitioning")) and bool(player)
+            and not player.get("dead") and player.get("state") != "IntroRespawn"
+            and not story_pending(obs) and not story_decision(obs))
+
 PROGRESS_EVERY = 6                   # 执行中每 6 帧（0.1 秒）推送一次进度给 HUD
 
 # 自动重试：计划文件里声明重算程序，死亡或偏离预期时由主控在零网络沙箱里运行它，不唤醒大模型
@@ -1624,8 +1633,11 @@ class GameSession:
         return predict(self, request)
 
     def act(self, inputs: list[str] | None, thought: str, stop_on: list[str] | None,
-            plan_file: str | None = None, input_format: str | None = None) -> ActOutcome:
+            plan_file: str | None = None, input_format: str | None = None,
+            transition_input: str | None = None) -> ActOutcome:
         self._require_reload_observation()
+        if transition_input not in (None, 'hold', 'plan'):
+            raise ActError('transition_input 须为 hold 或 plan')
         if self.done:
             raise ActError(f"本次试玩已结束（{self.done_reason}），请结束本轮。")
         if plan_file:
@@ -1640,6 +1652,8 @@ class GameSession:
             if plan_file and isinstance(json.loads(plan.text), dict) and 'input_format' in json.loads(plan.text) and plan.input_format != input_format:
                 raise ActError('input_format 与计划文件声明不一致')
             plan = replace(plan, input_format=input_format)
+        # plan：换房转场期间也按这次的按键执行，按键在转场中途用完时交回，不由主控按住出房那一帧的键推进
+        plan_transitions = transition_input == 'plan' and plan.input_format == 'celeste_ai'
         thought = (thought or "").strip()
         if not thought:
             raise ActError("thought 不能为空：用一两句话说明这段操作的意图")
@@ -1654,7 +1668,7 @@ class GameSession:
             forced.append('story_input')
             if plan.input_format != 'celeste_tas':
                 forced.append('story_decision')
-            if (self.last_obs or {}).get('controllable'):
+            if (self.last_obs or {}).get('controllable') and not plan_transitions:
                 forced.append('uncontrollable')
             elif story_input(self.last_obs or {}) == 'tutorial':
                 forced.append('controllable')
@@ -1688,7 +1702,7 @@ class GameSession:
         while True:
             label = thought if attempt == 0 else f"{thought}（自动重试 {attempt}）"
             result, obs, image, game_s, auto_frames, auto_notes = self._execute(
-                plan, frames, label, stop, plan_file, attempt, stiff_stats)
+                plan, frames, label, stop, plan_file, attempt, stiff_stats, plan_transitions=plan_transitions)
             total_game_s += game_s
             total_auto += auto_frames
             notes.extend(auto_notes)
@@ -1894,7 +1908,7 @@ class GameSession:
         return frames
 
     def _execute(self, plan: PlanSpec, frames: list[str], thought: str, stop: list[str], plan_file: str | None,
-                 attempt: int, stiff_stats: dict | None = None):
+                 attempt: int, stiff_stats: dict | None = None, *, plan_transitions: bool = False):
         """执行一次计划：推进游戏、自动推进非可控段、记录日志与工作区数据。"""
         if attempt == 0 and self.playback is not None:
             # 规划回放（游戏不推进）：先等排队的轮次放完（不持有连接锁，回放线程要用），再把镜头送回 Madeline
@@ -2001,6 +2015,10 @@ class GameSession:
             ending_agent = self._ending_agent       # 片尾已交给智能体：主控不再自动推进
             # 计划外地图的片尾交给了智能体，或智能体自己打开了暂停菜单（auto 模式开了计划外地图）：同样不自动推进
             handed = ending_agent or self._detour_agent or self._agent_menu(obs)
+            if plan_transitions and room_transition_pending(obs):
+                handed = True
+                notes.append('换房转场还没走完，本次按键已用完。按 transition_input="plan" 的约定，主控没有按住出房那一帧的键代为推进；'
+                             '请继续用 act 提供转场剩余帧的按键。')
             if not handed and not respawn_handover and not result.get('map_task_fault') and result['stop'] not in BLOCK_STOPS | {'native_transition', 'map_task_boundary'} and plan.input_format != 'celeste_tas' and not self.done and (self.cfg.cutscene_mode == 'agent' or not self.chapter_finished) and not self.goals.stop_motion.is_set() and (not self._agent_controls(obs)
                     or story_pending(obs)):
                 obs, image, auto_frames, more = self._auto_advance(obs, image)

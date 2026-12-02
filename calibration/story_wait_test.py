@@ -1260,6 +1260,55 @@ class StoryWaitTests(unittest.TestCase):
         self.assertEqual(self.session._held_input, ('RG', 'celeste_ai'))
         self.assertEqual(self.session.last_obs['level']['room'], 'next')
 
+    def test_plan_transition_input_runs_through_and_hands_back_mid_transition(self):
+        class Recording(StoryBridge):
+            stops = []
+
+            def call(self, command, **args):
+                if command == 'step':
+                    self.stops.append(args.get('stop_on'))
+                return super().call(command, **args)
+
+        def after(client, inputs):
+            if client.frames >= 40:
+                client.obs['controllable'] = False
+                client.obs['level']['transitioning'] = True
+
+        bridge = Recording(observation(controllable=True, cutscene=False), after)
+        self.session.client = bridge
+        self.session.last_obs = copy.deepcopy(bridge.obs)
+        result = self.session.act(['40,R,G'], '计划里写好转场按键', None, transition_input='plan')
+        self.assertEqual(bridge.steps, [['40,R,G']])
+        self.assertNotIn('uncontrollable', bridge.stops[0])
+        self.assertEqual(result.auto_frames, 0)
+        self.assertIn('transition_input="plan"', '\n'.join(result.auto_notes))
+
+        # The next act starts mid-transition and supplies the remaining frames itself.
+        def finish(client, inputs):
+            if client.frames >= 80:
+                client.obs['controllable'] = True
+                client.obs['level'].update(room='next', transitioning=False)
+
+        bridge.after_step = finish
+        result = self.session.act(['40,J'], '转场里换成跳键', None, transition_input='plan')
+        self.assertEqual(bridge.steps, [['40,R,G'], ['40,J']])
+        self.assertEqual(self.session.last_obs['level']['room'], 'next')
+        with self.assertRaisesRegex(ActError, 'transition_input'):
+            self.session.act(['40,R'], '无效取值', None, transition_input='auto')
+
+    def test_plan_transition_input_reaches_the_tool(self):
+        def after(client, inputs):
+            if client.frames >= 40:
+                client.obs['controllable'] = False
+                client.obs['level']['transitioning'] = True
+
+        bridge = StoryBridge(observation(controllable=True, cutscene=False), after)
+        server = self._wire_bridge(bridge)
+        result = asyncio.run(server.call_tool('act', {'inputs': ['40,RG'], 'thought': '转场按计划',
+                                                      'transition_input': 'plan'}))
+        self.assertFalse(result.is_error)
+        self.assertEqual(bridge.steps, [['40,RG']])
+
     def test_room_transition_does_not_keep_inputs_into_automatic_story(self):
         start = observation(cutscene=False, transitioning=True)
 

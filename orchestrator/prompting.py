@@ -714,6 +714,12 @@ def prompt_parts(cfg) -> list[PromptPart]:
                                 AssistRules.of(cfg).instructions(
                                     'celeste_simulate' if getattr(cfg, 'engine', None) == 'codex' else 'simulate'
                                 ).lstrip("\n"), None, "\n\n"))
+    if workspace_capabilities(cfg).workspace_read and getattr(cfg, 'ref_workspaces', None):
+        from .ref_workspace import instructions as reference_instructions
+        parts.append(PromptPart("参考工作区（指定了才加）", reference_instructions(cfg), None, "\n\n"))
+    if workspace_capabilities(cfg).programs and (memory_limit := getattr(cfg, 'host_memory_limit_gb', None)):
+        from .host_memory import prompt_rule
+        parts.append(PromptPart("本机内存（设了上限才加）", prompt_rule(memory_limit), None, "\n\n"))
     parts.append(PromptPart("工具输出异常", "首次遇到大量编码串（如Base64）、乱码、无信息重复或关键内容截断时，公开报告工具名、现象及影响；不编造token数，不粘贴大块原文，不把编码当作已看到图像，不反复调用堆积。优先从可靠局部查询或原始文件恢复信息，按最新结果判断下一步。", None, "\n\n"))
     for part in parts:
         part.text = fill(part.text, cfg)

@@ -149,10 +149,18 @@ async def chat(directory, name_request=None, allow_programs=False, sim=False, fr
     cfg.collision_image = state.get("collision_image")
     cfg.save_context = bool(state.get("save_context"))
     cfg.autocompact = state.get("autocompact") or None    # 原运行显式设的压缩窗口（没设过的按模型档案等取默认）
+    cfg.host_memory_limit_gb = state.get("host_memory_limit_gb")   # 本机内存上限与提醒沿用原运行（聊天时程序同样占内存）
+    if capabilities.needs_container:          # 参考工作区（/ref）沿用原运行，容器挂载不变
+        from .ref_workspace import resolve as resolve_references
+        cfg.ref_workspaces = resolve_references(cfg, state.get("ref_workspaces") or [])
     runtime(cfg.engine).token(cfg)
     from .control import RunControl
     cfg.cutscene_mode=RunControl(directory).cutscene_preference() or state.get('cutscene_mode','auto')
     cfg.sim, cfg.live, cfg.chapters = bool(sim), True, []   # 只有 Claude 能走到这里带 sim：挂 /sim
+    # 原运行由主控代跑 /sim（中继）时，聊天带 --sim 也开同一个中继：容器挂载与试玩相同（不重建），
+    # 走 /sim/endpoint 的中继客户端在聊天里照常可用；聊天里的推演不计入试玩的模拟统计，也不画规划回放。
+    cfg.sim_relay = bool(sim and state.get('sim_relay') is True and capabilities.needs_container and capabilities.programs
+                         and not cfg.pause_limit and (cfg.sim_dir / 'sim.py').is_file())
     if name_request:
         cfg.max_minutes = 3
     if capabilities.needs_container:
@@ -162,7 +170,14 @@ async def chat(directory, name_request=None, allow_programs=False, sim=False, fr
     container = await asyncio.to_thread(environment.prepare, cfg, provision=lambda settings, _: ensure_container(settings))
     metrics = Metrics(directory / "metrics.json", cfg.agent, cfg.model, cfg.effort, cfg.budget_seconds)
     metrics.restore(previous, str(directory))
+    relay = None
     try:
+        if cfg.sim_relay:
+            from types import SimpleNamespace
+            from .sim_relay import SimRelay
+            relay = SimRelay(SimpleNamespace(cfg=cfg, run_dir=directory, metrics=None, playback=None))
+            await asyncio.to_thread(relay.start)
+            print('[chat] 已开启主控模拟中继（/sim/endpoint），聊天里的推演不计入试玩统计', flush=True)
         async with host_runner(cfg, directory, metrics, container, session_id=state['session_id'],
                                resume=not pending, chat_only=True, naming_only=bool(name_request)) as runner:
             runner.ready_to_play = state.get('session_kind') == 'ready'
@@ -182,7 +197,11 @@ async def chat(directory, name_request=None, allow_programs=False, sim=False, fr
                 temporary.write_text(json.dumps({'request_id': name_request, 'name': runner.name_result}, ensure_ascii=False), encoding='utf-8')
                 temporary.replace(result)
     finally:
-        metrics.update(status="done")
+        try:
+            if relay is not None:
+                await asyncio.to_thread(relay.close)
+        finally:
+            metrics.update(status="done")
 
 
 def main():

@@ -55,6 +55,12 @@ def worker_mounts(cfg) -> list[str]:
     return mounts
 
 
+def memory_limit(cfg) -> list[str]:
+    """代跑模拟容器的内存上限：默认 3 GB；运行设了本机内存上限（--host-memory-limit-gb）时由智能体按本机内存自行控制，
+    不另设（仍受 Docker 虚拟机的内存上限约束）。"""
+    return [] if getattr(cfg, 'host_memory_limit_gb', None) else ['--memory', '3g']
+
+
 def prepare(cfg):
     from .container import docker
     public = public_dir(cfg)
@@ -117,7 +123,7 @@ class SimRelay:
         cpus = str(max(1, int(available_cpus)))
         command = [self.docker, 'run', '--rm', '--init', '--pull', 'never', '--name', name, '--network', 'none',
                    '--read-only', '--log-driver', 'none', '--user', '1500:1500', '--cap-drop', 'ALL',
-                   '--security-opt', 'no-new-privileges', '--pids-limit', '768', '--cpus', cpus, '--memory', '3g',
+                   '--security-opt', 'no-new-privileges', '--pids-limit', '768', '--cpus', cpus, *memory_limit(cfg),
                    '--tmpfs', '/tmp:rw,nosuid,nodev,size=256m,mode=1777',
                    '--label', 'celeste.sim-assist=1', '--label', f'celeste.run={self.session.run_dir.name}',
                    '-e', 'DOTNET_EnableDiagnostics=0', *worker_mounts(cfg),
@@ -189,7 +195,7 @@ class SimRelay:
                 self.preview_key, self.preview_count, self.preview_chunks, self.preview_bytes = None, 0, [], 0
                 key = group[0] if group else None
             try:
-                if count:
+                if count and self.session.metrics is not None:   # 聊天里的中继不计入试玩统计
                     try:
                         self.session.metrics.add(sim_calls=calls, sim_rollouts=count)
                     except OSError as exc:

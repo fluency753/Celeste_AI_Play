@@ -150,6 +150,12 @@ class NoteReminders:
         with self.lock:
             self.pending['user:' + str(ident)] = (self.cycle, USER_MESSAGE + str(text).strip())
 
+    def system_message(self, key, text):
+        """排一条主控的不打断提醒（例如本机内存超限），随下一次工具结果送达；同一 key 只保留最新一条。"""
+        with self.lock:
+            self.pending.pop(str(key), None)
+            self.pending[str(key)] = (self.cycle, str(text))
+
     def take_delivered(self):
         with self.lock:
             done, self.delivered = self.delivered, []

@@ -39,6 +39,12 @@ class SimRelayTests(unittest.TestCase):
         self.assertFalse(_sim_mount_matches(self.cfg, [raw, relay_mount]))
         self.assertFalse(_sim_mount_matches(self.cfg, [managed]))
 
+    def test_worker_memory_cap_is_lifted_when_the_run_sets_a_host_memory_limit(self):
+        # 本次运行告诉了智能体本机内存上限时，由它自己控制内存：代跑模拟容器不再另设 3 GB 上限
+        self.assertEqual(sim_relay.memory_limit(self.cfg), ['--memory', '3g'])
+        self.cfg.host_memory_limit_gb = 42
+        self.assertEqual(sim_relay.memory_limit(self.cfg), [])
+
     def test_worker_gets_map_data_only_when_present(self):
         # 官方地图数据（sim/maps）只挂给主控的私有模拟进程，用于跨房间推演；没有时照旧只挂发布目录
         self.assertEqual(sim_relay.worker_mounts(self.cfg), ['-v', f'{self.cfg.sim_dir}:/sim:ro'])
@@ -259,6 +265,25 @@ class RelayWorkerPreviewTests(unittest.TestCase):
         # 结束时 Madeline 的全部字段（player）也只是回复里的附加字段：照常转发、照常计入推演
         self.assertTrue(self.worker.prediction({'inputs': [], 'player': True}))
         self.assertTrue(self.worker.prediction({'batch': [{'inputs': ['3,R'], 'player': True, 'rows': 'last'}, {'inputs': ['1']}]}))
+
+    def test_tree_search_is_forwarded_with_bounded_time_and_counted(self):
+        # 服务端树搜索：转发给模拟器（用时上限压到通道超时以内），只按回复的路线条数计数，不画回放
+        self.assertIsNone(self.worker.tree_request({'tree': [], 'inputs': []}))
+        self.assertIsNone(self.worker.tree_request({'tree': 'x'}))
+        self.assertEqual(self.worker.tree_request({'tree': {'keys': ['R'], 'depth': 2}}), {'keys': ['R'], 'depth': 2})
+        self.assertEqual(self.worker.tree_request({'tree': {'keys': [''], 'depth': 1, 'max_seconds': 600}})['max_seconds'], 75)
+        sent = []
+        reply = {'ok': True, 'tree': {'leaves': [], 'stopped': [], 'paths': 37}, 'warnings': []}
+        process = SimpleNamespace(stdin=SimpleNamespace(write=sent.append, flush=lambda: None),
+                                  stdout=io.BytesIO(json.dumps(reply).encode() + b'\n'))
+        reader = io.BytesIO(json.dumps({'tree': {'keys': ['', 'R'], 'depth': 3, 'max_seconds': 300}}).encode() + b'\n')
+        writer = io.BytesIO()
+        printed = io.StringIO()
+        with patch.object(self.worker.signal, 'alarm'), patch('sys.stdout', printed):
+            self.worker.simulate(process, reader, writer, threading.Lock(), [0, 0], None, 4096, show, 40)
+        self.assertEqual(json.loads(sent[0]), {'tree': {'keys': ['', 'R'], 'depth': 3, 'max_seconds': 75}})
+        self.assertEqual(json.loads(writer.getvalue()), reply)
+        self.assertEqual(json.loads(printed.getvalue()), {'simulated': 37})
 
     def test_encoding_error_does_not_drop_simulation_count(self):
         result = self.result(1_000_000_000, 2)

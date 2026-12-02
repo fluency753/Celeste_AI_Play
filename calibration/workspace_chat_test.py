@@ -124,6 +124,51 @@ class WorkspaceChatTests(unittest.IsolatedAsyncioTestCase):
             container.assert_called_once()
             runner.run.assert_awaited_once()
 
+    async def test_claude_chat_keeps_the_relay_of_a_relay_run(self):
+        # 原运行由主控代跑 /sim 时，聊天带 --sim 用同一个中继：容器按中继挂载（不重建），聊天期间开着中继，结束时关掉
+        root_dir = Path(self.isolated.name)
+        (root_dir / 'sim' / 'dist').mkdir(parents=True)
+        (root_dir / 'sim' / 'dist' / 'sim.py').write_text('', encoding='utf-8')
+        for relay_state in (True, False):
+            with self.subTest(sim_relay=relay_state), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                state = {'agent': 'test', 'save': 'test', 'model': 'model', 'effort': 'medium', 'engine': 'claude',
+                         'provider': 'anthropic', 'session_id': 'original', 'mode': 'speedrun',
+                         'knowledge_profile': 'full', 'runtime': 'container', 'sim_relay': relay_state}
+                (root/'run_state.json').write_text(json.dumps(state), encoding='utf-8')
+                (root/'summary.json').write_text('{"completed":true}', encoding='utf-8')
+                Metrics(root/'metrics.json', 'test', 'model', 'medium', 600)
+                events = []
+                runner = SimpleNamespace(run=AsyncMock(side_effect=lambda: events.append('run')))
+
+                class Relay:
+                    def __init__(self, session):
+                        self.session = session
+                        events.append(('relay', session.run_dir, session.metrics, session.playback))
+
+                    def start(self):
+                        events.append('start')
+
+                    def close(self):
+                        events.append('close')
+
+                @asynccontextmanager
+                async def host(cfg, directory, metrics, container, **options):
+                    yield runner
+
+                with patch('orchestrator.chat.ensure_container', return_value='offline') as container, \
+                     patch('orchestrator.chat.host_runner', host), \
+                     patch('orchestrator.sim_relay.SimRelay', Relay), \
+                     patch('orchestrator.runtimes.Runtime.token', return_value='test'):
+                    await chat(root, sim=True)
+                cfg = container.call_args.args[0]
+                self.assertTrue(cfg.sim)
+                self.assertIs(cfg.sim_relay, relay_state)
+                if relay_state:
+                    self.assertEqual(events, [('relay', root, None, None), 'start', 'run', 'close'])
+                else:
+                    self.assertEqual(events, ['run'])
+
     async def test_sim_resource_mount_cannot_leak_into_naming(self):
         with patch('orchestrator.chat.ensure_container') as container:
             with self.assertRaisesRegex(ValueError, '命名'):

@@ -48,6 +48,9 @@ thought：给观众的一句中文解说{thought_brief}，会显示给观众。�
   不写具体数值（帧数、坐标、速度、推演条数等），也不写用了什么算法、程序搜出了什么路线。{thought_mood_short}{formal_thought_act}
 stop_on：提前停下的条件，可选 death room uncontrollable controllable land refill complete story_input story_decision；
   默认 ["death", "room", "complete"]，death 总会生效；智能体自理时已登记通关后不再用 complete 反复截断结算操作。
+transition_input：换房转场期间的按键。省略或 hold：智能体自理时角色失去控制就停下，换房转场由主控按住出房那一帧的键推进到恢复控制。
+  plan：失去控制时不停下，转场期间照常执行这次的按键；按键在转场中途用完时直接交回，主控不代按，用下一次 act 提供转场剩余帧的按键。
+  只对 celeste_ai 格式有效；celeste_tas 格式本来就不自动推进转场。
 celeste_ai格式下，{auto_handling}智能体自理模式下主控在剧情可尝试跳过时先交回，可选skip或watch继续观看到实际输入节点或恢复控制。celeste_tas格式下不自动补这些帧，由明确输入推进。读取storyDecision、storyInput与story；inCutscene标记本身不表示角色失控。"""
 
 WORKSPACE_NOTE = "（完整观测：/workspace/game/latest_obs.json；统一碰撞：/workspace/game/collision.json，image指向同一快照的碰撞图；本次逐帧轨迹：/workspace/game/last_act.json；最近游戏工具调用：/workspace/game/last_tool.json）"
@@ -448,7 +451,8 @@ def build_server(session: GameSession, study: KbStudy | None = None, *, catalog:
     @server.tool(name="act", description=fill(act_description, session.cfg), structured_output=False)
     @token_boundary
     async def act(thought: str, inputs: list[str] | None = None, plan_file: str | None = None,
-                  stop_on: list[str] | None = None, input_format: str | None = None) -> list:
+                  stop_on: list[str] | None = None, input_format: str | None = None,
+                  transition_input: str | None = None) -> list:
         ticket = reload_ticket()
         async with journal.execution(call_lock):
             if (note := gated('act', ticket)) is not None:
@@ -463,6 +467,8 @@ def build_server(session: GameSession, study: KbStudy | None = None, *, catalog:
                 result = None
                 try:
                     options = {'input_format':input_format} if input_format is not None else {}
+                    if transition_input is not None:
+                        options['transition_input'] = transition_input
                     outcome = await asyncio.to_thread(session.act, inputs, thought, stop_on, plan_file, **options)
                     paid = await flush_tokens()
                     if paid and session.token_last_observation is not None:

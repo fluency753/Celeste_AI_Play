@@ -173,6 +173,19 @@ def _sim_mount_matches(cfg: RunConfig, mounts: list) -> bool:
             and _mount_source(found[0].get('Source', '')) == _mount_source(str(source.resolve())))
 
 
+def _ref_mount_matches(cfg: RunConfig, mounts: list) -> bool:
+    """参考工作区（/ref/<标签>）的只读挂载与本次设置一致；多出、缺少或可写都算变化（重建容器）。"""
+    from .ref_workspace import MOUNT_ROOT, mounts as ref_mounts
+    found = {row.get('Destination'): row for row in mounts
+             if row.get('Destination') == MOUNT_ROOT or row.get('Destination', '').startswith(MOUNT_ROOT + '/')}
+    expected = dict(ref_mounts(cfg))
+    if found.keys() != expected.keys():
+        return False
+    return all(row.get('Type') == 'bind' and row.get('RW') is False
+               and _mount_source(row.get('Source', '')) == _mount_source(str(expected[target]))
+               for target, row in found.items())
+
+
 def _codex_volume(cfg: RunConfig) -> str:
     return f'celeste-codex-{slug(cfg.workspace_dir.name)}'
 
@@ -221,6 +234,9 @@ def _create(cfg: RunConfig, name: str) -> None:
         args += ["-v", f"{cfg.sim_dir}:/sim:ro"]
         if (maps := _agent_maps(cfg)) is not None:
             args += ["-v", f"{maps}:/maps:ro"]
+    from .ref_workspace import mounts as ref_mounts
+    for target, source in ref_mounts(cfg):
+        args += ['-v', f'{source}:{target}:ro']
     if cfg.seccomp_unconfined:
         args += ["--security-opt", "seccomp=unconfined"]
     for key, value in _labels(cfg).items():
@@ -346,7 +362,7 @@ def ensure_container(cfg: RunConfig, log=print) -> str:
                        or player_mounts[0].get('RW') is not True) if expected_login else bool(player_mounts)
         if login_stale:
             raise RuntimeError(f'容器 {name} 已使用另一种 Codex 登录方式，请使用新工作区标签')
-        stale = not _sim_mount_matches(cfg, mounted) or git_stale or container_image != image_id or any(current.get(k, LABEL_DEFAULTS.get(k)) != v
+        stale = not _sim_mount_matches(cfg, mounted) or not _ref_mount_matches(cfg, mounted) or git_stale or container_image != image_id or any(current.get(k, LABEL_DEFAULTS.get(k)) != v
                                                    for k, v in _labels(cfg).items())
         if stale:
             log(f"[container] {name} 的镜像或配置已变化，重建（工作区、会话与 /tmp 保留）")

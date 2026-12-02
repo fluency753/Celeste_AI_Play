@@ -125,6 +125,12 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
     ap.add_argument("--max-usage", type=float, default=None,
                     help="可选：订阅额度 5 小时或 7 天窗口的已用比例达到该值（0~1）就提前暂停智能体、等额度重置后接着玩；"
                          "不写时按提供方的用量设置，默认不设，一直用到额度真正用完（用完时同样冻结游戏、等重置后接着玩）")
+    ap.add_argument("--ref-workspace", action="append", default=None, metavar="标签",
+                    help="把另一个智能体的工作区（workspaces/<标签>）只读挂到容器的 /ref/<标签>，可写多次；需要容器运行方式。"
+                         "续跑不写时沿用原运行的设置")
+    ap.add_argument("--host-memory-limit-gb", type=float, default=None,
+                    help="可选：本机物理内存总用量上限（GB，含本机其他进程）。设了就约每 5 秒把本机实际内存写到工作区 game/host_memory.json，"
+                         "超过时随下一次工具结果提醒智能体一次（回落后再超过会再提醒），不暂停试玩；续跑沿用原运行的值")
     ap.add_argument("--hud-port", type=int, default=47790, help="HUD 页面与数据的端口（OBS 浏览器源与置顶窗口都连它）")
     ap.add_argument("--limit-planning", action="store_true",
                     help="模拟规划硬限额：按章节记录，每进入一个没来过的房间按房间大小存入轮次，死亡补 1 轮，"
@@ -543,6 +549,10 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
     usage = provider_usage(cfg.provider_info)
     cfg.max_usage = args.max_usage if args.max_usage is not None else usage["max_usage"]
     cfg.quota_wait = args.quota_wait if args.quota_wait is not None else usage["quota_wait"]
+    if args.host_memory_limit_gb is not None and not 1 <= args.host_memory_limit_gb <= 4096:
+        ap.error("--host-memory-limit-gb 须在 1～4096 之间")
+    cfg.host_memory_limit_gb = (args.host_memory_limit_gb if args.host_memory_limit_gb is not None
+                                else (previous["state"].get("host_memory_limit_gb") if previous else None))
     cfg.quota_wait_cap_s = args.quota_wait_cap_seconds
     cfg.quota_wait_max_h = (args.quota_wait_max_hours if args.quota_wait_max_hours is not None
                             else usage["quota_wait_max_hours"])
@@ -550,6 +560,15 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
     cfg.net_wait_max_h = args.net_wait_max_hours
     cfg.net_wait_cap_s = args.net_wait_cap_seconds
     capabilities = workspace_capabilities(cfg)
+    references = args.ref_workspace if args.ref_workspace is not None else (
+        previous["state"].get("ref_workspaces") or [] if previous else [])
+    if references and not capabilities.needs_container:
+        ap.error("--ref-workspace 需要容器运行方式")
+    from .ref_workspace import resolve as resolve_references
+    try:
+        cfg.ref_workspaces = resolve_references(cfg, references)
+    except ValueError as exc:
+        ap.error(str(exc))
     if args.sim is None and type(prepared_metadata.get('sim_direct')) is bool:
         args.sim = prepared_metadata['sim_direct']
     if args.sim is None:
@@ -871,6 +890,10 @@ def write_run_state(run_dir: Path, cfg: RunConfig, session_id: str | None, previ
         state['sim_relay'] = True
     if cfg.codex_player_login:
         state['codex_player_login'] = True
+    if cfg.host_memory_limit_gb is not None:
+        state['host_memory_limit_gb'] = cfg.host_memory_limit_gb
+    if getattr(cfg, 'ref_workspaces', None):
+        state['ref_workspaces'] = list(cfg.ref_workspaces)
     if getattr(cfg, "profile", "local") != "local":
         state["profile"] = cfg.profile     # 用了配置（--profile）；没记的是本机原有设置，与旧运行相同
     # 接着同一个会话续跑：带上这个会话最近一次送达的规则摘要（见 agent.ClaudeRunner），规则没变时首条不再重复附上
