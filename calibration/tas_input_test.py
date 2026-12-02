@@ -49,7 +49,7 @@ class TasParsingTests(unittest.TestCase):
 
 
 class TasPauseTests(unittest.TestCase):
-    """StunPause (Input mode) expands like CelesteTAS; the simulator gets the same game keys."""
+    """StunPause (Input mode) and SaveAndQuitReenter expand like CelesteTAS; the simulator gets the same game keys."""
     def load(self, text, **options):
         directory = tempfile.TemporaryDirectory();self.addCleanup(directory.cleanup)
         path = Path(directory.name)/'route.tas';path.write_text(text, encoding='utf-8')
@@ -70,6 +70,18 @@ class TasPauseTests(unittest.TestCase):
         for text, message in (('StunPause, Simulate\n1,R\nEndStunPause\n','Simulate'),('StunPauseMode, Simulate\nStunPause\n1\nEndStunPause\n','Simulate'),
                               ('StunPause\nStunPause\n','nested'),('StunPause\n1,R\n','EndStunPause'),('SkipInput\n1\n','outside')):
             with self.assertRaisesRegex(ValueError,message):self.load(text)
+
+    def test_save_and_quit_boundary_keeps_the_wipe_and_ends_windows(self):
+        document = self.load('1,S\n1,D\n1,O\nSaveAndQuitReenter\n4,R\n')
+        self.assertEqual(tas.compress(document['frames']), ['1,S','1,D','1,O','31','4,R'])
+        self.assertEqual(document['metadata'], [{'line':4,'text':'SaveAndQuitReenter','save_quit_reenter':34}])
+        plan = tas.window(document, input_format='celeste_ai')
+        self.assertEqual(plan['inputs'], ['1,P','1,D','1,C','31'])
+        self.assertTrue(plan['input_source']['save_quit_reenter'])
+        self.assertEqual(plan['input_source']['following_location'], [5,0])
+        self.assertEqual(len(plan['input_source']['locations']), 34)
+        self.assertEqual(parse_plan(json.loads(json.dumps(plan))).input_format, 'celeste_ai')
+        self.assertEqual(tas.window(document, offset=34)['inputs'], ['4,R'])
 
 
 class TasAnalogTests(unittest.TestCase):
@@ -209,6 +221,14 @@ class TasSessionTests(unittest.TestCase):
         self.assertNotIn('uncontrollable',stops[0])
         self.s.act(['1,S,N','10,O','2,R'],'StunPause 一周期',None,input_format='celeste_tas')
         self.assertIn('uncontrollable',stops[1])
+
+    def test_save_and_quit_in_progress_is_not_an_attempt_ending(self):
+        from orchestrator.segments import Piece
+        self.s.speedrun_target_ticks=200;self.s.piece=Piece(1)
+        for scene in ('LevelExit','Overworld','LevelEnter'):
+            obs={'scene':scene,'menu':{'current':'OuiMainMenu'},'saveQuitPending':True}
+            self.assertFalse(self.s._speedrun_retry_ending(obs))
+        self.assertTrue(self.s._speedrun_retry_ending({'scene':'LevelExit'}))
 
     def test_older_bridge_rejects_tas_before_any_step(self):
         self.s.client=Mock(call=Mock(return_value={}))

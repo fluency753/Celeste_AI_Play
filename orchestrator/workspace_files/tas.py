@@ -33,7 +33,8 @@ GAMEPLAY_SIM_KEYS = {'L':'L', 'R':'R', 'U':'U', 'D':'D', 'J':'J', 'K':'K',
 MAX_SOURCE_FRAMES = 1_000_000
 _METADATA = re.compile(r'^(ChapterTime|FileTime):\s*\d[\d:.]*(?:\(\d+\))?\s*$', re.I)
 _ANALOG_MODE = re.compile(r'^Analog(?:ue)?Mode[\s,]+(\w+)\s*$', re.I)
-_COMMAND = re.compile(r'^(StunPause|EndStunPause|StunPauseMode|SkipInput|SkipAutoInput)\b[\s,]*(.*)$', re.I)
+_COMMAND = re.compile(r'^(StunPause|EndStunPause|StunPauseMode|SkipInput|SkipAutoInput|SaveAndQuitReenter)\b[\s,]*(.*)$', re.I)
+SAVE_QUIT_WIPE_FRAMES = 31     # SaveAndQuitReenter: the frames after confirming Save & Quit until the level exits
 ANALOG_MODES = ('Ignore', 'Circle', 'Square', 'Precise')
 
 # CelesteTAS AnalogHelper constants
@@ -303,7 +304,7 @@ def load(path, start_line=1, end_line=None, analog_mode='Ignore'):
             elif name == 'endstunpause':
                 if stun is None:raise ValueError(where + 'EndStunPause without StunPause')
                 stun = None
-            else:   # SkipInput / SkipAutoInput
+            elif name in ('skipinput', 'skipautoinput'):
                 if stun is None:raise ValueError(where + 'SkipInput outside StunPause is not supported')
                 if not args:
                     stun.update(skip_next=True, skip_frames=0, skip_wait=0)
@@ -311,6 +312,11 @@ def load(path, start_line=1, end_line=None, analog_mode='Ignore'):
                     if not args[0].isdigit() or int(args[0]) <= 0 or (len(args) > 1 and not args[1].isdigit()):
                         raise ValueError(where + 'SkipInput takes a positive frame count and an optional wait')
                     stun.update(skip_next=False, skip_frames=int(args[0]), skip_wait=int(args[1]) if len(args) > 1 else 0)
+            else:   # SaveAndQuitReenter: the 31 wipe frames after confirming Save & Quit; menus and loading are not frames here
+                if stun is not None:raise ValueError(where + 'SaveAndQuitReenter inside StunPause is not supported')
+                frames.extend([''] * SAVE_QUIT_WIPE_FRAMES)
+                lines.extend((line_number, index) for index in range(SAVE_QUIT_WIPE_FRAMES))
+                metadata.append({'line':line_number, 'text':content, 'save_quit_reenter':len(frames)})
             continue
         try:part = _expand_source_line(content, mode, MAX_SOURCE_FRAMES - len(frames))
         except ValueError as exc:
@@ -348,14 +354,20 @@ def window(document, offset=0, count=600, input_format='celeste_tas'):
     if type(offset) is not int or not 0 <= offset < len(frames):raise ValueError('offset outside source frames')
     if type(count) is not int or not 1 <= count <= MAX_SOURCE_FRAMES:raise ValueError('count must be positive and bounded')
     selected = frames[offset:offset + count]
+    # Save & Quit, then continue the save: menus and loading are done in the game, so a window ends at the boundary
+    boundary = next((item['save_quit_reenter'] for item in document.get('metadata', [])
+                     if item.get('save_quit_reenter') is not None and offset < item['save_quit_reenter'] < offset + len(selected)), None)
+    if boundary is not None:
+        selected = frames[offset:boundary]
     if input_format == 'celeste_ai':
         inputs = frames_to_sim(selected)
     elif any('F:' in frame for frame in selected):
         raise ValueError('This window contains feather/analog frames; use input_format="celeste_ai" (raw stick A:x:y)')
     else:
         inputs = compress(selected)
+    source_extra = {'save_quit_reenter':True} if boundary is not None else {}
     return {'input_format':input_format, 'inputs':inputs,
-            'input_source':{'path':document['source'], 'sha256':document['sha256'], 'offset':offset,
+            'input_source':{**source_extra, 'path':document['source'], 'sha256':document['sha256'], 'offset':offset,
                             'total':len(frames), 'start_line':document['start_line'], 'end_line':document['end_line'],
                             'following_location':list(document['locations'][offset+len(selected)]) if offset+len(selected)<len(frames) else None,
                             'locations':[list(item) for item in document['locations'][offset:offset + len(selected)]]}}

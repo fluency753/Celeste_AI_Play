@@ -49,7 +49,7 @@ thought：给观众的一句中文解说{thought_brief}，会显示给观众。�
 stop_on：提前停下的条件，可选 death room uncontrollable controllable land refill complete story_input story_decision；
   默认 ["death", "room", "complete"]，death 总会生效；智能体自理时已登记通关后不再用 complete 反复截断结算操作。
 transition_input：失去控制期间的按键。省略或 hold：智能体自理时角色失去控制就停下，换房转场由主控按住出房那一帧的键推进到恢复控制。
-  plan：失去控制时不停下（换房转场、暂停菜单与 StunPause），照常执行这次的按键；按键在转场中途用完时直接交回，主控不代按，用下一次 act 提供剩余帧的按键。
+  plan：失去控制时不停下（换房转场、暂停菜单与 StunPause、保存并退出后的菜单与重新载入），照常执行这次的按键；按键在转场中途用完时直接交回，主控不代按，用下一次 act 提供剩余帧的按键。
   两种格式都可用；celeste_tas 格式本来就不代按转场，plan 只去掉失去控制时的强制截断。
 celeste_ai格式下，{auto_handling}智能体自理模式下主控在剧情可尝试跳过时先交回，可选skip或watch继续观看到实际输入节点或恢复控制。celeste_tas格式下不自动补这些帧，由明确输入推进。读取storyDecision、storyInput与story；inCutscene标记本身不表示角色失控。"""
 

@@ -21,7 +21,7 @@ namespace CelesteAI.Bridge;
 /// 任务完成后回报并恢复对应场景的空闲策略。加载场景自动走完。
 /// </summary>
 internal static class Bridge {
-    public const string Version = "1.27.0";
+    public const string Version = "1.28.0";
     private sealed record ChapterCapture(object? Capture);
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Session, ChapterCapture> chapterCaptures = new();
     private static object captureEpoch = new();
@@ -52,8 +52,14 @@ internal static class Bridge {
     private static bool reloadBoundaryHeld;
     public static bool FeedInputThisFrame { get => BridgeRuntime.FeedInputThisFrame; private set => BridgeRuntime.FeedInputThisFrame = value; }
     public static InputFrame CurrentInput { get => BridgeRuntime.CurrentInput; private set => BridgeRuntime.CurrentInput = value; }
-    public static bool AllowMenuConfirmation(TextMenu.Item item) =>
-        job?.AllowMenuConfirmation(item) ?? true;
+    public static bool AllowMenuConfirmation(TextMenu.Item item) {
+        bool allowed = job?.AllowMenuConfirmation(item) ?? true;
+        // 1.28.0：关卡暂停菜单里确认「保存并退出」——记下这一章的会话，重新进入时接上录像与"从章首录制"的凭据
+        if (allowed && !item.Disabled && Engine.Scene is Level { Paused: true } level &&
+                ChapterResetGuard.ActionOf(item) == "save_quit")
+            SaveQuitReentry.Begin(level.Session);
+        return allowed;
+    }
     public static bool AllowMapEntry(OuiChapterPanel panel, string? checkpoint) =>
         job?.AllowMapEntry(panel, checkpoint) ?? (!MapTaskBoundary.Bound ||
             MapTaskBoundary.Allow(StepJob.PanelDestination(panel, checkpoint), SaveData.Instance?.FileSlot));
@@ -610,10 +616,14 @@ internal static class Bridge {
         bool atChapterStart = chapterBefore?.Time == 0;
         try {
             runOriginal();
-            if (Engine.Scene is Overworld or GameLoader) RecordingChapterActive = false;
+            // 保存并退出后回到标题与选存档、再从存档继续同一章：分章录像不在主菜单结束（菜单画面照录），见 SaveQuitReentry
+            if (Engine.Scene is Overworld or GameLoader) RecordingChapterActive = RecordingChapterActive && SaveQuitReentry.Pending;
             else if (SceneControl.ChapterScene(Engine.Scene)) RecordingChapterActive = true;
             captureThisFrame = !RecordOnlyChapters || RecordingChapterActive;
             if (Engine.Scene is Level { Session: { } chapter }) {
+                // 从存档继续的是保存并退出时的那一趟（读回的新会话）：沿用它从章首录制的凭据
+                if (SaveQuitReentry.Take(chapter) is { } previous && chapterCaptures.TryGetValue(previous, out var proof))
+                    chapterCaptures.AddOrUpdate(chapter, proof);
                 chapterCaptures.GetValue(chapter, current => new ChapterCapture(
                     captureThisFrame && captureStarted && lockstepEngaged && current.StartedFromBeginning &&
                     (ReferenceEquals(chapterBefore, current) ? atChapterStart : current.Time == 0)
@@ -769,6 +779,7 @@ internal static class Bridge {
                     w.WriteString("tas_keys", "LRUDJKXCZVGHSQNO");
                     w.WriteBoolean("tas_analog", false);
                     w.WriteBoolean("raw_stick", true);   // A:x:y 摇杆原值（1.26.0）
+                    w.WriteBoolean("save_quit_reentry", true);   // 保存并退出再继续同一章：观测的 saveQuitPending、录像不断（1.28.0）
                     w.WriteBoolean("tas_script_commands", false);
                     w.WriteString("everest", Everest.VersionString);
                     w.WriteBoolean("active", Active);

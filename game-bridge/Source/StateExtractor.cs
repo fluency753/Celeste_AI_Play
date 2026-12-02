@@ -66,6 +66,8 @@ internal static class StateExtractor {
         ReloadBoundary.Write(w);
         SummitEpilogue.Write(w, Engine.Scene);
         w.WriteBoolean("saving", UserIO.Saving);
+        // 1.28.0：关卡里确认了「保存并退出」、还没从存档继续回到关卡（标题、选存档、载入途中都为 true）
+        w.WriteBoolean("saveQuitPending", SaveQuitReentry.Pending);
         w.WriteBoolean("frozen", Bridge.Frozen);
         w.WriteString("scene", Engine.Scene?.GetType().Name ?? "none");
         w.WriteString("input_format", Bridge.CurrentInput.Tas ? "celeste_tas" : "celeste_ai");

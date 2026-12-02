@@ -152,7 +152,7 @@ internal sealed class StepJob {
     public void NoteScene(Scene? scene) {
         policy.NoteScene(scene);
         if (SceneControl.ChapterScene(scene)) recordingSawChapter = true;
-        if (Bridge.ChapterRecordingEnabled && recordingSawChapter && scene is Overworld && StopReason == null) {
+        if (Bridge.ChapterRecordingEnabled && recordingSawChapter && scene is Overworld && StopReason == null && !SaveQuitReentry.Pending) {
             StopReason = "recording_boundary";
             events.Add((Bridge.Frame + 1, "recording_boundary", "Chapter presentation ended; remaining inputs were not executed"));
         }

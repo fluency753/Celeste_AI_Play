@@ -654,7 +654,7 @@ class GameSession:
         timed_menu = self.speedrun_target_ticks is not None and self._at_chapter_menu(obs)
         task_settlement = task and task.state.get('settling') and obs.get('scene') in END_SCENES | {'LevelExitToLobby'}
         task_loader = task and obs.get('scene') in {'LevelEnter', 'IntroVignette', 'LevelLoader'}
-        if obs.get("scene") != "Level" and not (task_settlement or task_loader) and not (self._summit_source(obs) or self._planned_epilogue(obs)) and not parked_menu and not timed_menu and not timed_result and not self._speedrun_retry_ending(obs) and not (self.cfg.cutscene_mode == 'agent' and (
+        if obs.get("scene") != "Level" and not obs.get('saveQuitPending') and not (task_settlement or task_loader) and not (self._summit_source(obs) or self._planned_epilogue(obs)) and not parked_menu and not timed_menu and not timed_result and not self._speedrun_retry_ending(obs) and not (self.cfg.cutscene_mode == 'agent' and (
                 story_pending(obs) or ((self._pending_complete or self.chapter_finished or self._in_detour()) and obs.get('scene') in END_SCENES)
                 or (obs.get('scene') == 'Overworld' and (obs.get('menu') or {}).get('current') in {'OuiChapterSelect','OuiChapterPanel'}))):
             raise RuntimeError(f"当前不在关卡内（scene={obs.get('scene')}），请先进入存档")
@@ -1665,7 +1665,7 @@ class GameSession:
             if plan_file and isinstance(json.loads(plan.text), dict) and 'input_format' in json.loads(plan.text) and plan.input_format != input_format:
                 raise ActError('input_format 与计划文件声明不一致')
             plan = replace(plan, input_format=input_format)
-        # plan：换房转场与暂停菜单期间也按这次的按键执行（不在失去控制的那一帧强制停下），按键在转场中途用完时交回，
+        # plan：换房转场、暂停菜单与保存并退出期间也按这次的按键执行（不在失去控制的那一帧强制停下），按键在转场中途用完时交回，
         # 不由主控按住出房那一帧的键推进；TAS 格式本来就不代按转场，plan 只去掉强制的失控截断
         plan_transitions = transition_input == 'plan'
         thought = (thought or "").strip()
@@ -1818,6 +1818,8 @@ class GameSession:
         return source.get('chapterTimeValid', getattr(self.metrics.state, 'chapter_time_valid', None)) is False
 
     def _speedrun_retry_ending(self, obs) -> bool:
+        if obs.get('saveQuitPending'):
+            return False      # 保存并退出、还没从存档继续：这一趟没有结束（桥接 1.28.0）
         if not ((obs.get('level') or {}).get('completed') or obs.get('scene') in END_SCENES
                 or (obs.get('scene') == 'Level' and self._summit_source(obs))):
             return False
