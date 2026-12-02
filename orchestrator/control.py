@@ -6,10 +6,20 @@ from contextlib import contextmanager
 from .efforts import valid_effort
 
 
+def private_hud(directory):
+    return (directory / 'private_hud_control').exists()
+
+
+def control_database(directory):
+    return directory / ('private_control.sqlite3' if private_hud(directory) else 'control.sqlite3')
+
+
 class RunControl:
     def __init__(self, directory):
         directory.mkdir(parents=True, exist_ok=True)
-        self.path = directory / "control.sqlite3"
+        # A pre-existing HUD service may still run older code. Its database
+        # never carries controls or a connected heartbeat for a private Player.
+        self.path = control_database(directory)
         with self._db() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS actions(id INTEGER PRIMARY KEY,kind TEXT,text TEXT,status TEXT,detail TEXT,wall REAL);

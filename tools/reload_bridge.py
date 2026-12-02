@@ -141,8 +141,15 @@ def main():
             run_state = load_json(Path(run) / 'run_state.json')
             if run_state.get('bridge_port') != args.bridge_port:
                 raise RuntimeError('在用主控的桥接端口与部署目标不同；未提交重载')
-        accepted = request(base, {'run': run, 'kind': 'bridge_reload', 'text': json.dumps(data, ensure_ascii=False)})
-        ident = accepted.get('id')
+        text = json.dumps(data, ensure_ascii=False)
+        if state.get('private_hud_control'):
+            from orchestrator.control import RunControl, private_hud
+            directory = Path(run)
+            if not private_hud(directory):
+                raise RuntimeError('专用 HUD 正在切换运行，未提交重载')
+            ident = RunControl(directory).enqueue('bridge_reload', text)
+        else:
+            ident = request(base, {'run': run, 'kind': 'bridge_reload', 'text': text}).get('id')
         if ident is None:
             raise RuntimeError('主控没有返回重载指令编号')
         if args.abort:

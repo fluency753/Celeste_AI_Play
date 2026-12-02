@@ -24,9 +24,10 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from .prompting import current_rules_note, next_chapter_prompt, resume_prompt
@@ -49,6 +50,14 @@ from .session_store import load_json, write_json
 from . import run_log
 
 
+class PlayerOwnershipError(RuntimeError):
+    """A managed Player never obtained a usable, exclusively owned thread."""
+
+
+class GameStartRejected(RuntimeError):
+    """Game startup checks reported a refusal to the user."""
+
+
 def parse_args() -> tuple[RunConfig, argparse.Namespace]:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--agent", required=True, help="智能体标签，用于日志目录与独立配置目录，如 opus5.5、dev-opus")
@@ -56,6 +65,8 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
                     help="独立执行器：claude（原有）、codex（原生 GPT，复用 Codex 登录）")
     ap.add_argument("--prepared", help="复用 preparation 完成的知识库准备与独立会话（校验知识库未变化）")
     ap.add_argument("--codex-player-login", action="store_true", help="新工作区使用项目持久的 Codex player 登录")
+    ap.add_argument('--take-over-player', action='store_true',
+                    help='续跑桌面 Player 时，由主控独占接管原 Codex 线程并改用 HUD 交互')
     ap.add_argument("--start-paused", action="store_true", help="原生 GPT 启动后保持暂停，可先聊天再点继续")
     callback_args = ap.add_mutually_exclusive_group()
     callback_args.add_argument('--pause-callback-command', default=None,
@@ -269,6 +280,21 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
             ap.error(f"启动目标无效：{exc}")
     previous = args.previous = load_previous(args.resume) if args.resume else None
     saved_player = previous['state'].get('external_player') if previous else None
+    if args.take_over_player:
+        if not saved_player or args.external_player or args.prepared or args.no_agent:
+            ap.error('--take-over-player 需要续跑一个原桌面 Player，且不能同时绑定桌面、复用准备会话或启动调试服务')
+        if args.engine not in (None, 'codex') or args.environment not in (None, 'host'):
+            ap.error('--take-over-player 只支持宿主机 Codex')
+        try:
+            takeover_thread = str(uuid.UUID(saved_player))
+        except (ValueError, TypeError, AttributeError):
+            ap.error('原运行的 Codex 桌面线程 ID 无效')
+        # Preserve the source run. The normal managed resume path acquires the native writer.
+        previous = args.previous = {**previous, 'state': {**previous['state'],
+            'external_player': None, 'external_player_wake': False, 'host_retry_token_file': None, 'session_id': takeover_thread,
+            'session_pending': False, 'environment': 'host', 'runtime': 'host'}}
+        saved_player = None
+        args.engine, args.environment = 'codex', 'host'
     if previous and args.external_player and args.external_player != saved_player:
         ap.error('续跑须使用原桌面会话，不能变更 Player 或将已有运行改为桌面接管')
     if external_player := args.external_player or saved_player:
@@ -294,7 +320,7 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
     if previous:
         state = previous["state"]
         inherited = ("model", "effort", "max_minutes", "runtime", "provider")
-        if external_player:
+        if external_player or args.take_over_player:
             inherited += ('bridge_port', 'mcp_port')
         for key in inherited:
             flag = f"--{key.replace('_', '-')}"
@@ -368,9 +394,13 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
     cfg.completion_policy = completion_policy("chapter" if cfg.map_task else cfg.play_scope, args.completion_policy if args.completion_policy is not None else
         previous['state'].get('completion_policy') if previous and not choosing_visited else None)
     permissions = ActionPermissions()
+    previous_control = None
     if previous:
-        from .control import RunControl
-        permissions = permissions_from_state(previous['state'], RunControl(previous['dir']).action_permissions_preference())
+        from .control import RunControl, control_database
+        if control_database(previous['dir']).is_file():
+            previous_control = RunControl(previous['dir'])
+        permissions = permissions_from_state(previous['state'], previous_control.action_permissions_preference()
+                                             if previous_control else None)
     if choosing_visited or (cfg.map_task and not previous):
         permissions = permissions.update({'restart_chapter':True, 'return_to_map':True})
     if args.allow_chapter_reset is not None:
@@ -382,8 +412,7 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
     # 计划外地图：续跑沿用运行中最后一次设置（控制台改过时以它为准），再按这次的命令行覆盖
     previous_detour = None
     if previous:
-        from .control import RunControl
-        previous_detour = RunControl(previous['dir']).detour_preference()
+        previous_detour = previous_control.detour_preference() if previous_control else None
         if previous_detour is None:
             previous_detour = bool(previous['state'].get('allow_detour', False))
     if cfg.play_scope in ('visited', 'map_task'):
@@ -402,9 +431,8 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
     configure(cfg, permissions)
     cfg.create_save = args.create_save
     cfg.cutscene_mode = args.cutscene_mode or (previous['state'].get('cutscene_mode','auto') if previous else 'auto')
-    if previous and args.cutscene_mode is None:
-        from .control import RunControl
-        cfg.cutscene_mode=RunControl(previous['dir']).cutscene_preference() or cfg.cutscene_mode
+    if previous_control and args.cutscene_mode is None:
+        cfg.cutscene_mode = previous_control.cutscene_preference() or cfg.cutscene_mode
     if cfg.play_scope in ('visited', 'map_task') or cfg.completion_policy == 'continue':
         if args.cutscene_mode == 'auto':
             raise SystemExit('自由探索或通关后继续须使用 智能体自理模式，由智能体操作结算与选章')
@@ -807,6 +835,9 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
                         changed_save_context=args.save_context is not None and
                         cfg.save_context != bool(profile_origin.get('save_context', False)))
     cfg._machine_settings_origin = machine_origin
+    if (sys.platform == 'win32' and cfg.engine == 'codex' and not (args.no_agent or cfg.external_player)
+            and execution_environment(cfg).local_files and (args.no_hud or args.no_hud_window)):
+        ap.error('宿主机独占试玩需要专用 HUD 来交互，请开启 HUD 和 HUD 窗口后重试')
     return cfg, args
 
 
@@ -918,11 +949,20 @@ def check_provider(info: dict) -> None:
             raise SystemExit(f"连不上 {info.get('name')} 的接口转换网关（{url}）：{exc}。先在本机启动这个网关（地址见平台配置的 gateway_check）")
 
 
-def make_run_dir(agent: str) -> Path:
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    run_dir = REPO_ROOT / "runs" / agent / stamp
-    run_dir.mkdir(parents=True, exist_ok=True)
-    (REPO_ROOT / "runs" / "latest.txt").write_text(str(run_dir), encoding="utf-8")
+def make_run_dir(agent: str, *, publish=True) -> Path:
+    started = datetime.now()
+    for second in range(60):
+        stamp = (started + timedelta(seconds=second)).strftime('%Y%m%d-%H%M%S')
+        run_dir = REPO_ROOT / 'runs' / agent / stamp
+        try:
+            run_dir.mkdir(parents=True)
+        except FileExistsError:
+            continue
+        break
+    else:
+        raise RuntimeError('无法为本次试玩分配独立运行目录')
+    if publish:
+        (REPO_ROOT / "runs" / "latest.txt").write_text(str(run_dir), encoding="utf-8")
     return run_dir
 
 
@@ -970,6 +1010,7 @@ def enter_save(cfg: RunConfig, recorder: Recorder | None = None, *, player=True)
             raise ValueError('请选择具体存档槽位并刷新列表')
         cfg.save_slot = slots[0]
     client = BridgeClient(port=cfg.bridge_port, timeout=120)
+    client.startup_owner_check = getattr(cfg, '_startup_owner_check', None)
     # Startup navigation is explicitly requested by the user, before the agent
     # owns this connection. Allow leaving a previously loaded map to enter the
     # selected save; the runtime session installs its own stricter policy.
@@ -1134,6 +1175,7 @@ def check_resume_position(cfg: RunConfig) -> bool:
     from .segments import Piece
 
     client = BridgeClient(port=cfg.bridge_port, timeout=120)
+    client.startup_owner_check = getattr(cfg, '_startup_owner_check', None)
     def load_selected_save():
         if cfg.play_scope == 'visited':
             client.step_options = lambda: startup_step_options(client, cfg)
@@ -1262,35 +1304,52 @@ def backup_save(obs: dict, run_dir: Path) -> None:
           else "[run] 提示：存档文件还不存在，跳过备份", flush=True)
 
 
-def start_hud_window(port: int, run_dir: Path) -> subprocess.Popen | None:
+def start_hud_window(port: int, run_dir: Path, *, private=False) -> subprocess.Popen | None:
     """在屏幕上打开网页 HUD 的独立窗口（只在 Windows；overlay/window.py）：无边框，可拖动、缩放、切换置顶，关闭后留在托盘。
     录像里的网页 HUD 来自 OBS 的浏览器源，与它无关；OBS 的游戏采集也采不到这个窗口，所以录像里不会出现两份。"""
     if sys.platform != "win32":
         return None
     from overlay.hud_startup import find_hud_window
 
-    if find_hud_window():
+    if not private and find_hud_window():
         print("[run] 置顶 HUD 窗口已经开着，沿用", flush=True)
         return None
     if importlib.util.find_spec("webview") is None:
         print("[run] 提示：没装 pywebview，不打开置顶 HUD 窗口（.venv 里 pip install -r requirements.txt）", flush=True)
         return None
-    log = open(run_dir / "hud_window.log", "ab")
-    proc = subprocess.Popen([sys.executable, "-m", "overlay.window", "--url", f"http://127.0.0.1:{port}/hud"],
-                            cwd=str(REPO_ROOT), stdout=log, stderr=subprocess.STDOUT,
-                            creationflags=0x08000000)  # CREATE_NO_WINDOW：不弹出控制台
+    command = [sys.executable, '-m', 'overlay.window', '--url', f'http://127.0.0.1:{port}/hud']
+    with (run_dir / 'hud_window.log').open('ab') as log:
+        if private:
+            command.append('--private-control')
+            proc = subprocess.Popen(command, cwd=REPO_ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=log, encoding='utf-8', creationflags=0x08000000)
+        else:
+            proc = subprocess.Popen(command, cwd=REPO_ROOT, stdout=log, stderr=subprocess.STDOUT,
+                                    creationflags=0x08000000)
+    if private:
+        from overlay.player_control_pipe import serve
+        proc.control_ready = threading.Event()
+        proc.control_reader = threading.Thread(target=serve, args=(run_dir, proc.stdout, proc.stdin, proc.control_ready),
+                                               name='private-player-hud', daemon=True)
+        proc.control_reader.start()
     print("[run] 已打开 HUD 窗口（--no-hud-window 关闭）", flush=True)
     return proc
 
 
 def stop_hud_window(proc: subprocess.Popen | None) -> None:
-    if proc is None or proc.poll() is not None:
+    if proc is None:
         return
-    proc.terminate()
-    try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        proc.kill()
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+    if worker := getattr(proc, 'control_reader', None):
+        worker.join(timeout=6)
+        proc.stdin.close()
+        proc.stdout.close()
 
 
 def port_free(port: int) -> bool:
@@ -1303,7 +1362,7 @@ def port_free(port: int) -> bool:
 
 
 async def run_async(cfg: RunConfig, args: argparse.Namespace, run_dir: Path, token: str | None,
-                    previous: dict | None = None, recorder: Recorder | None = None) -> dict:
+                    previous: dict | None = None, recorder: Recorder | None = None, *, open_game=None) -> dict:
     study = None
     if workspace_capabilities(cfg).workspace_read and not args.no_agent:
         from .kb_access import prepare_view
@@ -1326,22 +1385,43 @@ async def run_async(cfg: RunConfig, args: argparse.Namespace, run_dir: Path, tok
                        compactions=prepared["metrics"].get("compactions", 0))
     if previous:
         metrics.restore(previous["metrics"], str(previous["dir"]))
+    if open_game is not None:
+        metrics.pause(status='starting', since=metrics._t0)
+    if getattr(cfg, '_private_player_control', False):
+        (run_dir / 'private_hud_control').touch()
     metrics.update(formal_only=bool(cfg.formal_thought))   # 开局录制与续跑进入关卡期间，游戏内 HUD 就按开关显示
     if not args.no_hud:
         from overlay.server import start_in_thread  # noqa: WPS433
         hud = start_in_thread(args.hud_port)
         print(f"[run] HUD：http://127.0.0.1:{args.hud_port}/hud"
               + ("" if hud else "（已在运行，沿用）"), flush=True)
-    hud_window = None if (args.no_hud or args.no_hud_window or cfg.hud_mod) else start_hud_window(args.hud_port, run_dir)
+    hud_window = None
+    private_hud = None
     try:
-        return await _run_session(cfg, args, run_dir, token, previous, study, metrics, recorder, prepared)
+        if not (args.no_hud or args.no_hud_window):
+            if getattr(cfg, '_private_player_control', False):
+                private_hud = start_in_thread(0, pinned=run_dir)
+                if private_hud is None:
+                    raise RuntimeError('无法启动本次试玩的专用 HUD。')
+                hud_window = start_hud_window(private_hud.server_port, run_dir, private=True)
+                if hud_window is None or not await asyncio.to_thread(hud_window.control_ready.wait, 18) or hud_window.poll() is not None:
+                    raise RuntimeError('专用 HUD 未就绪。未开始模型轮次、计时或游戏，详见 hud_window.log。')
+            elif not cfg.hud_mod:
+                hud_window = start_hud_window(args.hud_port, run_dir)
+        return await _run_session(cfg, args, run_dir, token, previous, study, metrics, recorder, prepared,
+                                  **({'open_game': open_game} if open_game is not None else {}))
     finally:
-        stop_hud_window(hud_window)
+        try:
+            stop_hud_window(hud_window)
+        finally:
+            if private_hud is not None:
+                private_hud.shutdown()
+                private_hud.server_close()
 
 
 async def _run_session(cfg: RunConfig, args: argparse.Namespace, run_dir: Path, token: str | None,
                        previous: dict | None, study: KbStudy | None, metrics: Metrics,
-                       recorder: Recorder | None = None, prepared: dict | None = None) -> dict:
+                       recorder: Recorder | None = None, prepared: dict | None = None, *, open_game=None) -> dict:
     if previous and not getattr(cfg, 'map_task', None) and getattr(args, 'initial_goal', None) is None and (previous['dir'] / 'goal.json').exists():
         previous_goal = json.loads((previous["dir"] / "goal.json").read_text(encoding="utf-8"))
         if not previous_goal.get("reached") and not previous_goal.get("completion_report"):
@@ -1351,10 +1431,12 @@ async def _run_session(cfg: RunConfig, args: argparse.Namespace, run_dir: Path, 
     if previous:
         from .sim_assist import inherit_leftovers
         inherit_leftovers(previous['dir'], run_dir / 'sim_private')
-    session = GameSession(cfg, run_dir, metrics)
+    session = (GameSession(cfg, run_dir, metrics) if open_game is None
+               else GameSession(cfg, run_dir, metrics, prepare_workspace=False))
     result = None
     try:
-        result = await _run_connected_session(cfg,args,run_dir,token,previous,study,metrics,recorder,prepared,session)
+        result = await _run_connected_session(cfg,args,run_dir,token,previous,study,metrics,recorder,prepared,session,
+                                              **({'open_game': open_game} if open_game is not None else {}))
         return result
     finally:
         # 即使连接、后台初始化或其他清理失败，也必须通过自己的连接解除接管。
@@ -1380,11 +1462,17 @@ async def _run_session(cfg: RunConfig, args: argparse.Namespace, run_dir: Path, 
             except (OSError, ValueError):
                 final = None
         if final is not None:
-            final['game_released'] = not keep
+            if getattr(cfg, '_ownership_refused', False):
+                if previous:
+                    final['game_released'] = not _previous_kept_frozen(previous)
+            else:
+                final['game_released'] = not keep
             if final.get('parked') and (keep or not had_connection):
                 final.pop('parked', None)
             write_json(run_dir / 'summary.json', final)
-        if keep:
+        if getattr(cfg, '_ownership_refused', False):
+            print('[run] 未接管游戏，原运行状态未改动', flush=True)
+        elif keep:
             print('[run] 游戏保持冻结在当前帧（章节计时不走）：可以用 --resume 续跑；'
                   '不续跑时在控制台交还游戏控制'
                   + ('，先收尾保留的录像' if getattr(cfg, '_recording_retained', False) else ''), flush=True)
@@ -1420,10 +1508,12 @@ def _shutdown_mode(cfg, args, session, *, interrupted=False, model_failed=False)
     return 'release'
 
 
-async def _run_connected_session(cfg, args, run_dir, token, previous, study, metrics, recorder, prepared, session):
+async def _run_connected_session(cfg, args, run_dir, token, previous, study, metrics, recorder, prepared, session,
+                                 *, open_game=None):
     playback = live = runner = http_context = None
     primary = None
     reason = "中断"
+    runner_started = False
     saved_recording = getattr(cfg, '_recording_resume_manifest', None)
     deferred_recording = getattr(cfg, 'speedrun_record_on_demand', False)
 
@@ -1467,23 +1557,62 @@ async def _run_connected_session(cfg, args, run_dir, token, previous, study, met
     if deferred_recording:
         session.open_speedrun_recording = start_speedrun_recording
         session.verify_speedrun_capture = verify_speedrun_capture
+
+    def make_runner(container, server, *, playback=None):
+        from .runtimes import runtime
+        note = opening_note(cfg, previous, resumed_session, getattr(args, 'note_text', None),
+                            include_rules=cfg.engine != 'claude')
+        return runtime(cfg.engine).runner(cfg, run_dir, session, metrics, container, study,
+            game_server=server, token=token, session_id=session_id,
+            resume=resumed_session is not None, resume_note=note,
+            **restore_task_flags(cfg, previous, getattr(args, 'initial_goal', None)),
+            playback=playback, start_paused=args.start_paused)
+
     try:
         if args.prepared or previous:
-            from .control import RunControl
-            source_control = RunControl(Path(args.prepared) if args.prepared else previous['dir'])
-            preference = source_control.fast_preference()
-            if preference is not None:
-                RunControl(run_dir).set_fast(preference)
-            RunControl(run_dir).set_effort(source_control.effort_preference())
+            from .control import RunControl, control_database
+            source = Path(args.prepared) if args.prepared else previous['dir']
+            if control_database(source).is_file():
+                source_control = RunControl(source)
+                preference = source_control.fast_preference()
+                if preference is not None:
+                    RunControl(run_dir).set_fast(preference)
+                RunControl(run_dir).set_effort(source_control.effort_preference())
             RunControl(run_dir).set_cutscene_mode(cfg.cutscene_mode)
             from .action_policy import permissions_for
             RunControl(run_dir).set_action_permissions(permissions_for(cfg).snapshot())
             RunControl(run_dir).set_detour(bool(getattr(cfg, 'allow_detour', False)))
+        server = None
+        if open_game is not None:
+            resumed_session, session_id = choose_session(previous, args.fresh_session, prepared)
+            if resumed_session is None:
+                session_id = None  # The app-server assigns the ID.
+            cfg._user_note = getattr(args, 'note_text', None)
+            runner = make_runner(None, None)
+            runner.require_exclusive = True
+            runner.rpc.exclusive_player = True
+            try:
+                await runner.claim_thread()
+                runner.check_thread_owner()
+            except (RuntimeError, OSError, ValueError) as error:
+                raise PlayerOwnershipError(f'无法独占 Codex 试玩会话。未启动模型轮次、扣减预算或操作游戏。{error}') from error
+            session_id = runner.session_id
+            cfg._startup_owner_check = runner.check_thread_owner
+            session.wall_budget_expired = runner.wall_budget_expired
+            session.prepare_workspace()
+            recorder = await asyncio.to_thread(open_game)
+            session.map_task = getattr(cfg, '_map_task_runtime', None)
+            saved_recording = getattr(cfg, '_recording_resume_manifest', None)
         if cfg.play_scope in ('visited', 'map_task'):
             # The save-bound authorization is committed by connect before any input.
             # Publish its run-state owner first; session identity is finalized below.
             write_run_state(run_dir, cfg, None, previous)
-        obs = session.connect()
+        if open_game is None:
+            obs = session.connect()
+        else:
+            runner.check_thread_owner()
+            obs = await asyncio.to_thread(session.connect)
+            runner.check_thread_owner()
         initial_goal = getattr(args, 'initial_goal', None)
         if initial_goal is not None:
             session.set_goal(initial_goal, wait_for_entry=True)
@@ -1496,9 +1625,10 @@ async def _run_connected_session(cfg, args, run_dir, token, previous, study, met
             print(f"[run] 续跑 {previous['dir']}：已通关 {len(metrics.state.splits or [])} 章，现实用时已用 "
                   f"{metrics.elapsed() / 60:.0f} 分钟" + (f"，剩余章节 {cfg.chapters}" if cfg.chapters else ""), flush=True)
         backup_save(obs, run_dir)
-        resumed_session, session_id = choose_session(previous, args.fresh_session, prepared)
-        if cfg.engine == 'codex' and resumed_session is None:
-            session_id = None  # App Server assigns the ID; a failed startup must not publish a placeholder.
+        if open_game is None:
+            resumed_session, session_id = choose_session(previous, args.fresh_session, prepared)
+            if cfg.engine == 'codex' and resumed_session is None:
+                session_id = None
         if args.no_agent or cfg.external_player:
             metrics.update(telemetry_source="external", chat_thread_id=cfg.external_player)
         write_run_state(run_dir, cfg, None if args.no_agent or cfg.external_player else session_id, previous,
@@ -1560,26 +1690,37 @@ async def _run_connected_session(cfg, args, run_dir, token, previous, study, met
         if cfg.engine == 'claude' and execution_environment(cfg).local_files:
             from secrets import token_urlsafe
             cfg._host_retry_token = token_urlsafe(32)
-        server = build_server(session, study)
+        if server is None:
+            server = build_server(session, study)
+        if open_game is not None:
+            runner.game_server = server
         if cfg.external_player:
             from .external_player import ExternalPlayer
             runner = ExternalPlayer(cfg, run_dir, session, metrics, start_paused=args.start_paused)
-        app = server.streamable_http_app(streamable_http_path="/mcp", session_idle_timeout=None, host="127.0.0.1",
-                                         transport_security=TRANSPORT_SECURITY)
-        add_gate_route(app, metrics, cfg.live_remind_s if capabilities.workspace_write else None,
-                       session=session)
-        context = http_service(app, port=cfg.mcp_port, label='游戏工具服务')
-        service = await context.__aenter__()
-        http_context = context
-        cfg.mcp_port = service.port
+        if open_game is not None:
+            if runner._native_web_task is None or runner._native_web_task.done():
+                raise RuntimeError('Codex 私有工具门禁未就绪。')
+            web_task = runner._native_web_task
+        else:
+            app = server.streamable_http_app(streamable_http_path="/mcp", session_idle_timeout=None, host="127.0.0.1",
+                                             transport_security=TRANSPORT_SECURITY)
+            add_gate_route(app, metrics, cfg.live_remind_s if capabilities.workspace_write else None,
+                           session=session)
+            context = http_service(app, port=cfg.mcp_port, label='游戏工具服务')
+            service = await context.__aenter__()
+            http_context = context
+            cfg.mcp_port = service.port
+            web_task = service.task
         # Preserve the session identity and delivery metadata already written before startup.
         state_path = run_dir / 'run_state.json'
         if state_path.exists():
             state = load_json(state_path)
-            state['mcp_port'] = service.port
+            state['mcp_port'] = cfg.mcp_port
             write_json(state_path, state)
-        web_task = service.task
-        print(f"[run] 游戏工具服务：http://127.0.0.1:{cfg.mcp_port}/mcp", flush=True)
+        if open_game is not None:
+            print('[run] 游戏工具仅通过 Codex 私有连接开放', flush=True)
+        else:
+            print(f"[run] 游戏工具服务：http://127.0.0.1:{cfg.mcp_port}/mcp", flush=True)
 
         # 等工具服务就绪才认领原录制；之前任何初始化失败均保留原运行供续跑。
         if recorder is None and args.record and saved_recording:
@@ -1593,6 +1734,9 @@ async def _run_connected_session(cfg, args, run_dir, token, previous, study, met
             session.before_advance = recording_guard(recorder, run_dir)
             if deferred_recording:
                 session.mark_speedrun_recording()
+        if open_game is not None:
+            runner.check_thread_owner()
+            (REPO_ROOT / 'runs' / 'latest.txt').write_text(str(run_dir), encoding='utf-8')
         if getattr(session, 'done', False):
             reason = session.done_reason
         elif cfg.external_player:
@@ -1620,19 +1764,32 @@ async def _run_connected_session(cfg, args, run_dir, token, previous, study, met
                 from .sim_relay import SimRelay
                 relay = session.sim_relay = SimRelay(session)
                 await asyncio.to_thread(relay.start)
-            note = opening_note(cfg, previous, resumed_session, getattr(args, "note_text", None),
-                                include_rules=cfg.engine != 'claude')
             publish_user_note(run_dir, getattr(args, "note_text", None))
             cfg._user_note = getattr(args, "note_text", None)   # 每次上下文压缩后重发原文（note_reminders）
-            from .runtimes import runtime
-            runner = runtime(cfg.engine).runner(cfg, run_dir, session, metrics, container, study,
-                game_server=server, token=token, session_id=session_id,
-                resume=resumed_session is not None, resume_note=note,
-                **restore_task_flags(cfg, previous, getattr(args, 'initial_goal', None)),
-                playback=playback if playback.collect else None, start_paused=args.start_paused)
+            if runner is None:
+                runner = make_runner(container, server, playback=playback if playback.collect else None)
+            else:
+                runner.check_thread_owner()
+                cfg._startup_owner_check = None
+                session.client.startup_owner_check = None
+                runner.playback = playback if playback.collect else None
+                if not runner.paused:
+                    metrics.resume(quota=False)
             print(f"[run] 启动智能体：model={cfg.model} effort={cfg.effort} 运行方式 {cfg.runtime} "
                   f"预算 {cfg.max_minutes:g} 分钟", flush=True)
+            runner_started = True
             reason = await runner.run()
+    except PlayerOwnershipError as error:
+        reason = str(error)
+        cfg._ownership_refused = True
+        print(f'[run] {reason}', flush=True)
+        if runner.control:
+            runner.control.heartbeat(stopped=True, ownership_error=reason)
+        latest = _latest_pointer()
+        write_json(REPO_ROOT / 'runs' / 'ownership_refusal.json',
+                   {'run': str(run_dir), 'reason': reason, 'active_run': latest})
+        from .telemetry import publish
+        publish(run_dir, 'system:player-ownership', reason, role='system', kind='系统')
     except BaseException as error:
         primary = error
         if isinstance(error, Exception):
@@ -1642,9 +1799,17 @@ async def _run_connected_session(cfg, args, run_dir, token, previous, study, met
         # Commit the ownership decision before cleanup that may itself fail.
         # The outer socket/error cleanup must never undo a reached goal's hold.
         cleanup_errors = []
+        if open_game is not None and runner is not None and not runner_started:
+            try:
+                await runner.release_unstarted_thread()
+            except BaseException as error:
+                cleanup_errors.append(('Codex 会话', error))
         parked = bool(runner and getattr(runner, 'parked_for_switch', False))
         try:
-            if getattr(session, 'speedrun_recording_uncertain', False):
+            if (primary is not None and open_game is not None and getattr(cfg, '_startup_owner_check', None)
+                    and previous and _previous_kept_frozen(previous)):
+                shutdown = 'retain'
+            elif getattr(session, 'speedrun_recording_uncertain', False):
                 shutdown = 'retain'
             elif saved_recording and not getattr(cfg, '_recording_adopted', False):
                 # Startup/adopt failure must not release another run's live capture.
@@ -1745,6 +1910,8 @@ async def _run_connected_session(cfg, args, run_dir, token, previous, study, met
                            kb_study=study.summary() if study else None, recording=recording)
             if cfg.external_player:
                 summary['external_player'] = cfg.external_player
+            if getattr(cfg, '_ownership_refused', False):
+                summary['ownership_error'] = reason
             if cleanup_errors:
                 summary['cleanup_errors'] = [f'{label}：{error}' for label, error in cleanup_errors]
             game_watch = getattr(session, 'game_watch', None)
@@ -1899,12 +2066,13 @@ def opening_note(cfg, previous, resumed_session, user_note: str | None = None, *
     return "（系统）主控中断后续跑，这是一个新的会话：" + history + state + "调用 observe 核对当前状态后继续游玩。" + extra
 
 
-def abandon_recording(bridge_port: int, saved: dict | None, previous_dir, problem) -> dict:
+def abandon_recording(bridge_port: int, saved: dict | None, previous_dir, problem, *, owner_check=None) -> dict:
     """--new-recording：原录像接不上时放弃它，这次续跑另起一段录像；返回最新的 hello。
     OBS 还开着同一目录的录像（例如独立音频停了）就先收尾它；OBS 已经停了就把会话标成 abandoned；
     OBS 正在录别的会话时不动它，照常报错（不能另开录像）。"""
     from tools.bridge_client import BridgeClient  # noqa: WPS433
     client = BridgeClient(port=bridge_port, timeout=900)
+    client.startup_owner_check = owner_check
     try:
         hello = client.call('hello')
         if pending_recording(saved):
@@ -1979,36 +2147,11 @@ def main() -> int:
             callback.close()
 
 
-def _main(cfg, args) -> int:
-    if cfg.create_save:
-        from .saves import validate_selection
-        validate_selection(cfg.save, True, cfg.chapter)
-    if args.prepared:
-        # 在选档、录制或连接游戏前验证，错误的准备目录不能导致游戏动作。
-        from .prepared import load_preparation
-        from .kb_access import prepare_view
-        prepare_view(cfg)
-        from .sim_mode import sim_readme
-        preparation_study = KbStudy(cfg.kb_dir, cfg.study_minutes, sim_readme(cfg), required=cfg.kb_required)
-        load_preparation(args.prepared, cfg, preparation_study)
-    previous = args.previous
-    from .parked_run import check_reserved_slot
-    check_reserved_slot(REPO_ROOT / 'runs', cfg, previous)
-    if not port_free(cfg.mcp_port):
-        raise SystemExit(f"端口 {cfg.mcp_port} 已被占用：可能有另一个主控在运行，或用 --mcp-port 换一个端口")
-    if not (args.no_agent or cfg.external_player) and cfg.engine == 'codex':
-        from .codex_preflight import verify_model
-        log_dir = REPO_ROOT / 'local' / 'codex-preflight' / uuid.uuid4().hex
-        try:
-            environment = execution_environment(cfg)
-            container = environment.prepare(cfg, lambda message: print(message, flush=True), provision=ensure_container)
-            print(f'[run] 正在验证 Codex 执行环境 {container or environment.name} 的模型访问', flush=True)
-            asyncio.run(verify_model(cfg, container, log_dir))
-        except (RuntimeError, OSError) as exc:
-            print(f'[run] Codex 开局预检失败，未接管游戏或启动录像。{exc}。预检日志 {log_dir}', flush=True)
-            return 2
-        args.codex_preflight = (container, cfg.mcp_port)
+def prepare_game_start(cfg, args, previous):
     from .bridge_requirements import preflight_bridge, require_summit_epilogue
+    owner_check = getattr(cfg, '_startup_owner_check', None)
+    if owner_check:
+        owner_check()
     hello = preflight_bridge(cfg.bridge_port)
     external_player = getattr(cfg, 'external_player', None)
     if external_player and not previous and any(hello.get(key) for key in ('active', 'input_owned', 'record_chapter_active')):
@@ -2053,12 +2196,13 @@ def _main(cfg, args) -> int:
             if args.previous and (saved_recording or {}).get('state') != 'abandoned':
                 print("[record] 原录像保持，处理故障后正常 --resume 会重试恢复；仅明确放弃它时加 --new-recording"
                       "（控制台里用“另起录像续跑”）；不续跑时在控制台交还游戏控制", flush=True)
-            return 2
+            raise GameStartRejected
         try:
-            hello = abandon_recording(cfg.bridge_port, saved_recording, args.previous['dir'], exc)
+            hello = abandon_recording(cfg.bridge_port, saved_recording, previous['dir'], exc,
+                                      **({'owner_check': owner_check} if owner_check else {}))
         except RecordingError as again:
             print(f"[record] {again}", flush=True)
-            return 2
+            raise GameStartRejected from again
         saved_recording, resume_recording, recording_mode = None, False, 'new'
     if resume_recording:
         if not args.record:
@@ -2067,32 +2211,72 @@ def _main(cfg, args) -> int:
             else:
                 print(f"[record] 原录像尚未收尾（{saved_recording.get('state')}），不能用 --no-record 续跑：请不加 --no-record 正常 --resume，"
                       '以原会话恢复并收尾；确定放弃原录像时加 --new-recording', flush=True)
-            return 2
+            raise GameStartRejected
         cfg._recording_resume_manifest = saved_recording
         cfg._keep_frozen = True  # 新主控完成接管前，启动失败不得破坏原冻结和录制。
         cfg.continuous_music = saved_recording['options']['continuous_music']
     if cfg.hud_mod and not hello.get("mod_hud"):
         print("[run] 桥接还不支持游戏内 HUD（需要 0.13.0）：这次改用网页 HUD", flush=True)
         cfg.hud_mod = False
+    return hello, saved_recording, resume_recording, recording_mode
+
+
+def _latest_pointer():
+    try:
+        return (REPO_ROOT / 'runs' / 'latest.txt').read_text(encoding='utf-8').strip()
+    except FileNotFoundError:
+        return None
+
+
+def _main(cfg, args) -> int:
+    if getattr(cfg, 'external_player', None):
+        print('[run] 无法独占桌面端持有的 Codex 会话。未启动模型轮次、扣减预算或操作游戏。'
+              '请结束试玩轮次并关闭它在桌面端的标签，从原运行目录用 --take-over-player 交给主控。', flush=True)
+        return 2
+    if cfg.create_save:
+        from .saves import validate_selection
+        validate_selection(cfg.save, True, cfg.chapter)
+    if args.prepared:
+        # 在选档、录制或连接游戏前验证，错误的准备目录不能导致游戏动作。
+        from .prepared import load_preparation
+        from .kb_access import prepare_view
+        prepare_view(cfg)
+        from .sim_mode import sim_readme
+        preparation_study = KbStudy(cfg.kb_dir, cfg.study_minutes, sim_readme(cfg), required=cfg.kb_required)
+        load_preparation(args.prepared, cfg, preparation_study)
+    previous = args.previous
+    from .parked_run import check_reserved_slot
+    check_reserved_slot(REPO_ROOT / 'runs', cfg, previous)
+    if not port_free(cfg.mcp_port):
+        raise SystemExit(f"端口 {cfg.mcp_port} 已被占用：可能有另一个主控在运行，或用 --mcp-port 换一个端口")
+    managed_codex = not (args.no_agent or cfg.external_player) and cfg.engine == 'codex'
+    exclusive_host = managed_codex and execution_environment(cfg).local_files
+    cfg._private_player_control = exclusive_host and sys.platform == 'win32'
+    if exclusive_host and (not math.isfinite(cfg.max_minutes) or cfg.max_minutes <= 0
+                           or (previous and cfg.budget_seconds <= float(previous['metrics'].get('elapsed_s') or 0))):
+        print('[run] 没有可用的现实时间预算。请用 --max-minutes 指定大于已用时间的总上限。', flush=True)
+        return 2
+    if managed_codex and not exclusive_host:
+        from .codex_preflight import verify_model
+        log_dir = REPO_ROOT / 'local' / 'codex-preflight' / uuid.uuid4().hex
+        try:
+            environment = execution_environment(cfg)
+            container = environment.prepare(cfg, lambda message: print(message, flush=True), provision=ensure_container)
+            print(f'[run] 正在验证 Codex 执行环境 {container or environment.name} 的模型访问', flush=True)
+            asyncio.run(verify_model(cfg, container, log_dir))
+        except (RuntimeError, OSError) as exc:
+            print(f'[run] Codex 开局预检失败，未接管游戏或启动录像。{exc}。预检日志 {log_dir}', flush=True)
+            return 2
+        args.codex_preflight = (container, cfg.mcp_port)
+    external_player = getattr(cfg, 'external_player', None)
+    if not exclusive_host:
+        try:
+            game_setup = prepare_game_start(cfg, args, previous)
+        except GameStartRejected:
+            return 2
     from .runtimes import runtime
     token = None if args.no_agent or cfg.external_player else runtime(cfg.engine).token(cfg)
-    run_dir = make_run_dir(cfg.agent)
-    if getattr(cfg, 'map_task', None):
-        from tools.bridge_client import BridgeClient
-        from .campaign_catalog import read_catalog
-        from .map_task import MapTask
-        if hello.get('map_task') is not True:
-            raise RuntimeError('地图任务需要支持持久范围和原生目标事件的 Bridge')
-        client = BridgeClient(port=cfg.bridge_port, timeout=30)
-        try:
-            catalog = read_catalog(client)
-        finally:
-            client.close()
-        run_dir.mkdir(parents=True, exist_ok=True)
-        write_json(run_dir / 'campaign_catalog.json', catalog, indent=2)
-        if previous:
-            shutil.copyfile(previous['dir'] / 'map_task.json', run_dir / 'map_task.json')
-        cfg._map_task_runtime = MapTask(cfg.map_task, catalog, run_dir, cfg.save_slot)
+    run_dir = make_run_dir(cfg.agent, publish=False) if exclusive_host else make_run_dir(cfg.agent)
     run_log.attach(run_dir)   # Timestamped copy of this process's output, including what came before.
     from .pause_callback import owner
     callback = owner(cfg, run_dir, args.previous['dir'] if args.previous else None)
@@ -2101,7 +2285,28 @@ def _main(cfg, args) -> int:
     recorder = None
     obs_launched = False
     handoff_needed = False
-    try:
+    def open_game():
+        nonlocal mod_hud, recorder, obs_launched, handoff_needed
+        hello, saved_recording, resume_recording, recording_mode = (
+            prepare_game_start(cfg, args, previous) if exclusive_host else game_setup)
+        if exclusive_host:
+            cfg._startup_owner_check()
+        if getattr(cfg, 'map_task', None):
+            from tools.bridge_client import BridgeClient
+            from .campaign_catalog import read_catalog
+            from .map_task import MapTask
+            if hello.get('map_task') is not True:
+                raise RuntimeError('地图任务需要支持持久范围和原生目标事件的 Bridge')
+            client = BridgeClient(port=cfg.bridge_port, timeout=30)
+            try:
+                catalog = read_catalog(client)
+            finally:
+                client.close()
+            run_dir.mkdir(parents=True, exist_ok=True)
+            write_json(run_dir / 'campaign_catalog.json', catalog, indent=2)
+            if previous:
+                shutil.copyfile(previous['dir'] / 'map_task.json', run_dir / 'map_task.json')
+            cfg._map_task_runtime = MapTask(cfg.map_task, catalog, run_dir, cfg.save_slot)
         if getattr(cfg, '_recording_resume_manifest', None):
             Recorder.link_saved(cfg._recording_resume_manifest, run_dir)
         mod_hud = start_mod_hud(cfg, run_dir)
@@ -2110,6 +2315,7 @@ def _main(cfg, args) -> int:
         if recording_mode == 'recover':
             from tools.bridge_client import BridgeClient
             recovery_client = BridgeClient(port=cfg.bridge_port, timeout=120)
+            recovery_client.startup_owner_check = getattr(cfg, '_startup_owner_check', None)
             try:
                 Recorder.validate_recovery(saved_recording, recovery_client.call('hello'))
                 recovery_client.call('activate', entities=False, tiles=False, continuous_music=cfg.continuous_music)
@@ -2136,7 +2342,7 @@ def _main(cfg, args) -> int:
             if (args.record and not getattr(cfg, 'speedrun_record_on_demand', False)
                     and not getattr(cfg, '_recording_resume_manifest', None)):
                 # 开局（选存档、进章节）也录进录像：录制从选档页开始。HUD 服务先起来，显示这一局的名字
-                if not args.no_hud:
+                if not (args.no_hud or exclusive_host):
                     from overlay.server import start_in_thread  # noqa: WPS433
                     start_in_thread(args.hud_port)
                     write_placeholder_metrics(run_dir, cfg)
@@ -2149,7 +2355,15 @@ def _main(cfg, args) -> int:
                 recorder = wrap(cfg,recorder)
             enter_save(cfg, recorder, player=not args.no_agent or bool(external_player))
             handoff_needed = True
-        summary = asyncio.run(run_async(cfg, args, run_dir, token, previous, recorder))
+        return recorder
+
+    try:
+        if exclusive_host:
+            summary = asyncio.run(run_async(cfg, args, run_dir, token, previous, open_game=open_game))
+        else:
+            summary = asyncio.run(run_async(cfg, args, run_dir, token, previous, open_game()))
+    except GameStartRejected:
+        return 2
     except KeyboardInterrupt:
         print("[run] 已中断", flush=True)
         return 130

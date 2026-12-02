@@ -1,5 +1,6 @@
 """消息投递、暂停在途动作与恢复的契约验收，不连接游戏或模型。"""
 import asyncio
+import io
 import json
 import sys
 import tempfile
@@ -299,6 +300,38 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
             http.shutdown()
             http.server_close()
             thread.join()
+
+    def test_private_hud_queues_messages_only_through_the_controller_pipe(self):
+        from overlay.player_control_pipe import serve
+
+        legacy_control = RunControl(self.root)
+        (self.root / 'private_hud_control').touch()
+        control = RunControl(self.root)
+        control.heartbeat(paused=True)
+        with ThreadingHTTPServer(('127.0.0.1', 0), make_handler(self.root)) as http:
+            thread = threading.Thread(target=http.serve_forever, daemon=True)
+            thread.start()
+            try:
+                req = urllib.request.Request(f'http://127.0.0.1:{http.server_port}/api/control',
+                    data=json.dumps({'run': str(self.root), 'kind': 'message', 'text': 'loopback'}).encode(),
+                    headers={'Content-Type': 'application/json'})
+                with self.assertRaises(urllib.error.HTTPError) as error:
+                    urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req)
+                with error.exception as response:
+                    self.assertIn('专用 HUD', json.load(response)['error'])
+            finally:
+                http.shutdown()
+                thread.join()
+        requests = io.StringIO(json.dumps(['old-run', 'message', 'wrong']) + '\n' +
+                               json.dumps([str(self.root), 'message', 'from HUD']) + '\n')
+        replies = io.StringIO()
+        serve(self.root, requests, replies)
+        refused, accepted = map(json.loads, replies.getvalue().splitlines())
+        self.assertIn('error', refused)
+        pending, = control.pending()
+        self.assertEqual((pending['id'], pending['text']), (accepted['id'], 'from HUD'))
+        self.assertFalse(legacy_control.snapshot()['connected'])
+        self.assertEqual(legacy_control.pending(), [])
 
 
 if __name__ == "__main__":

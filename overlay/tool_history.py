@@ -13,6 +13,7 @@ import math
 
 from orchestrator.tool_facts import native_shell_args, safe_text, request_summary, result_summary
 from orchestrator.session_store import load_json
+from orchestrator.control import control_database
 
 ROOT = Path(__file__).resolve().parents[1]
 DESKTOP_ITEMS = {'CommandExecution': 'commandExecution', 'FileChange': 'fileChange',
@@ -419,7 +420,7 @@ class ToolHistory:
         self._locate(state, external=True)
         legacy_windows = []
         cursor = start
-        control_path = self.directory/'control.sqlite3'
+        control_path = control_database(self.directory)
         try:
             uri = control_path.as_uri() + '?mode=ro'
             with closing(sqlite3.connect(uri, uri=True, timeout=.1)) as db:

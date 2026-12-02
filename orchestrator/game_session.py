@@ -431,7 +431,7 @@ class GameSession:
         """检查点表（按段通关）。"""
         return getattr(self.cfg, "checkpoints", None) or {}
 
-    def __init__(self, cfg: RunConfig, run_dir: Path, metrics: Metrics):
+    def __init__(self, cfg: RunConfig, run_dir: Path, metrics: Metrics, *, prepare_workspace=True):
         if (cfg.play_scope == 'visited' or getattr(cfg, 'completion_policy', 'stop') == 'continue') and cfg.cutscene_mode != 'agent':
             raise ValueError('自由探索或通关后继续需要 智能体自理模式，由智能体操作结算与选章')
         self.cfg = cfg
@@ -528,6 +528,11 @@ class GameSession:
         self.sim_energy = SimEnergy(run_dir / "sim_energy.json", rules=self.assist_rules) if cfg.sim_assist else None
         if self.sim_energy:
             self.metrics.update(sim_energy=self.sim_energy.snapshot())
+        if prepare_workspace:
+            self.prepare_workspace()
+
+    def prepare_workspace(self):
+        cfg = self.cfg
         if self.workspace:
             from .sim_mode import agent_sim
             (self.workspace / "game" / "rooms").mkdir(parents=True, exist_ok=True)
@@ -543,6 +548,7 @@ class GameSession:
 
     def connect(self) -> dict:
         self.client = BridgeClient(port=self.cfg.bridge_port, timeout=600)
+        self.client.startup_owner_check = getattr(self.cfg, '_startup_owner_check', None)
         hello = self.client.call('hello')
         from .bridge_requirements import require_summit_epilogue
         require_summit_epilogue(self.cfg, hello)

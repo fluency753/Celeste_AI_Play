@@ -19,6 +19,7 @@ from .runtimes import runtime, config_from_state
 from .container import ensure_container
 from .metrics import Metrics
 from .execution import execution_environment, workspace_capabilities
+from .control import control_database
 from .session_store import load_json, write_json
 from . import run_log
 
@@ -72,9 +73,9 @@ def successor_run(directory):
         raise ValueError("已准备、尚未开始的会话不需要接班")
     from .action_policy import permissions_from_state
     from .control import RunControl
-    preference = RunControl(directory).action_permissions_preference() if (directory / 'control.sqlite3').exists() else None
+    preference = RunControl(directory).action_permissions_preference() if control_database(directory).exists() else None
     state['action_permissions'] = permissions_from_state(state, preference).snapshot()
-    detour = RunControl(directory).detour_preference() if (directory / 'control.sqlite3').exists() else None
+    detour = RunControl(directory).detour_preference() if control_database(directory).exists() else None
     if detour is not None:
         state['allow_detour'] = detour
     stamp = time.strftime("%Y%m%d-%H%M%S")

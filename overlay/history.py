@@ -8,6 +8,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
+from orchestrator.control import control_database
 from orchestrator.conversations import session_key
 from orchestrator.session_store import load_json
 
@@ -25,7 +26,7 @@ def read_object(path):
 
 
 def user_messages(directory):
-    path = directory / "control.sqlite3"
+    path = control_database(directory)
     if not path.is_file():
         return []
     try:

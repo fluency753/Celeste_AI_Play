@@ -522,6 +522,39 @@ class CodexCapacityTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result['runner'].paused)
         self.assertEqual(result['shutdown'], 'release')
 
+    async def test_exclusive_budget_cutoff_waits_for_the_owned_turn_terminal_event(self):
+        ended = asyncio.Event()
+        seen = []
+
+        async def expire(runner, session, metrics, actions):
+            runner.require_exclusive = True
+            runner.cfg.max_minutes = 0
+            await ended.wait()
+
+        async def server(runner, method, params):
+            if method != 'turn/interrupt':
+                return {}
+            self.assertEqual(params, {'threadId': 'same-thread', 'turnId': 'turn-1'})
+            runner._event('turn/completed', {'threadId': 'other-thread', 'turn': {'id': 'turn-1', 'status': 'interrupted'}})
+            runner._event('turn/completed', {'threadId': 'same-thread', 'turn': {'id': 'old-turn', 'status': 'interrupted'}})
+            self.assertFalse(runner.turn_done.is_set())
+
+            async def complete():
+                await asyncio.sleep(.02)
+                runner.rpc.close.assert_not_awaited()
+                runner._event('turn/completed', {'threadId': 'same-thread', 'turn': {'id': 'turn-1', 'status': 'interrupted'}})
+                seen.append('interrupted')
+                ended.set()
+
+            asyncio.create_task(complete())
+            return {}
+
+        result = await self.run_case(failures=0, during_turn=expire, rpc_boundary=server)
+        self.assertIsNone(result['error'])
+        self.assertEqual(result['reason'], '现实时间预算用完')
+        self.assertEqual(seen, ['interrupted'])
+        self.assertEqual(len(result['sent']), 1)
+
     async def test_preparation_deadline_opens_game_tools_and_starts_play_clock(self):
         # 试玩里的准备阶段到了上限（--study-minutes）：与 Claude 执行器相同，开放游戏工具并开始计现实用时
         async def act(runner, session, metrics, actions):

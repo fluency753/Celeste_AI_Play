@@ -72,14 +72,27 @@ def orchestrator_status(mcp_port: int = 47780) -> dict:
     failed = (bool(launch.get("host")) and not running and host.get("state") in {"exited", "failed"}
               and (host.get("state") == "failed" or host.get("exit_code") not in (0, None))
               and not (started_run and (run / "summary.json").exists()))
+    refusal = player_ownership_refusal(run) if not running else {}
     return {"running": running, "run": str(run) if run else None, "host": launch.get("host"),
             "host_state": host.get("state"), "host_exit_code": host.get("exit_code"), "failed": failed,
             "launched": launch.get("argv"), "launched_wall": launch.get("wall"),
             "log_tail": _tail(Path(launch["host"]) / "output.log") if failed else "",
+            "ownership_error": refusal.get('reason'), "ownership_run": refusal.get('run'),
             "crash": None if running or failed else _crash(run)}
 
 
 CRASH_NOTICE_S = 24 * 3600
+
+
+def player_ownership_refusal(run: Path | None) -> dict:
+    path = REPO_ROOT / 'runs' / 'ownership_refusal.json'
+    try:
+        if time.time() - path.stat().st_mtime > CRASH_NOTICE_S:
+            return {}
+        refusal = _read_json(path)
+        return refusal if refusal.get('active_run') == (str(run) if run else None) else {}
+    except OSError:
+        return {}
 
 
 def _crash(run: Path | None) -> dict | None:
@@ -809,7 +822,7 @@ def _button_template(name):
 
 # ---------------------------------------------------------------- 关于页
 
-CONSOLE_VERSION = "1.58.0"     # 控制台的版本（启动器 CelesteAIConsole.exe 的文件版本相同）
+CONSOLE_VERSION = "1.58.1"     # 控制台的版本（启动器 CelesteAIConsole.exe 的文件版本相同）
 GITHUB = "https://github.com/fluency753/Celeste_AI_Play"
 AUTHORS = [{"name": "Fluency", "url": "https://space.bilibili.com/490510003"},
            {"name": "Mechanic Pig", "url": "https://space.bilibili.com/384651096"}]

@@ -1,4 +1,5 @@
 """A real completion boundary gates game startup; RPC and bridge are isolated."""
+import json
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -7,6 +8,7 @@ from unittest.mock import AsyncMock, patch
 
 from orchestrator.codex_container import CodexLoginRequired
 from orchestrator.codex_preflight import verify_model
+from orchestrator.codex_rpc import CodexRPCError
 
 
 class CodexPreflightTests(unittest.IsolatedAsyncioTestCase):
@@ -49,6 +51,60 @@ class CodexPreflightTests(unittest.IsolatedAsyncioTestCase):
 
 
 class GameStartupTests(unittest.TestCase):
+    def test_host_resume_refusal_preserves_budget_and_precedes_bridge_and_model(self):
+        from orchestrator import run
+        from orchestrator.config import RunConfig
+
+        cfg = RunConfig(agent='ownership-fixture', save='test', engine='codex', model='selected-model',
+                        environment='host', runtime='host', study=False)
+        calls = []
+
+        async def request(method, params):
+            calls.append(method)
+            self.assertEqual(params['threadId'], 'existing-thread')
+            raise CodexRPCError({'message': 'thread existing-thread already has an active writer'})
+
+        rpc = SimpleNamespace(start=AsyncMock(return_value={'userAgent': 'Codex Desktop/0.171.0-alpha.13.2 (Windows)'}),
+                              close=AsyncMock(), request=request)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            previous = {'dir': root / 'old', 'state': {'session_id': 'existing-thread'},
+                        'metrics': {'elapsed_s': 91.5}}
+            (root / 'runs').mkdir()
+            latest = root / 'runs/latest.txt'
+            latest.write_text(str(previous['dir']), encoding='utf-8')
+            args = SimpleNamespace(prepared=None, previous=previous, no_agent=False,
+                                   no_hud=True, no_hud_window=True, fresh_session=False, start_paused=False)
+            with patch.object(run, 'REPO_ROOT', root), patch('orchestrator.config.REPO_ROOT', root), \
+                    patch.object(run, 'port_free', return_value=True), patch.object(run.run_log, 'attach'), \
+                    patch('orchestrator.kb_access.prepare_view'), \
+                    patch('orchestrator.codex_agent.CodexRPC', return_value=rpc), \
+                    patch('orchestrator.codex_preflight.verify_model') as probe, \
+                    patch('orchestrator.bridge_requirements.preflight_bridge') as bridge, \
+                    patch.object(run, 'ensure_obs') as obs, patch.object(run, 'enter_save') as enter:
+                game = cfg.workspace_dir / 'game'
+                game.mkdir(parents=True)
+                previous_file = game / 'hud_status.json'
+                previous_file.write_text('original workspace contents', encoding='utf-8')
+                self.assertEqual(run._main(cfg, args), 1)
+                self.assertEqual(previous_file.read_text(encoding='utf-8'), 'original workspace contents')
+                self.assertFalse((game / 'instructions').exists())
+            self.assertEqual(latest.read_text(encoding='utf-8'), str(previous['dir']))
+            refusal = json.loads((root / 'runs/ownership_refusal.json').read_text(encoding='utf-8'))
+            directory = Path(refusal['run'])
+            summary = json.loads((directory / 'summary.json').read_text(encoding='utf-8'))
+            self.assertEqual(summary['elapsed_s'], 91.5)
+            self.assertEqual(summary['turns'], 0)
+            self.assertIn('无法独占', summary['stop_reason'])
+            from orchestrator.control import RunControl
+            self.assertEqual(RunControl(directory).snapshot()['ownership_error'], summary['stop_reason'])
+            self.assertEqual(calls, ['thread/resume'])
+            probe.assert_not_called()
+            bridge.assert_not_called()
+            obs.assert_not_called()
+            enter.assert_not_called()
+            rpc.close.assert_awaited_once()
+
     def test_auth_preflight_failure_happens_before_bridge_recording_and_run_publication(self):
         from orchestrator import run
         from orchestrator.config import RunConfig

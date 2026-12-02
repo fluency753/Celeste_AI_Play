@@ -135,7 +135,7 @@ def _set_aside(base, destination):
     return stale
 
 
-def publish_guide(cfg, *, include_task=True):
+def publish_guide(cfg, *, include_task=True, guide=None):
     """Publish before starting a model; failures propagate instead of exposing a false path.
 
     A version directory whose published files were changed is moved aside and
@@ -143,7 +143,7 @@ def publish_guide(cfg, *, include_task=True):
     """
     if not workspace_capabilities(cfg).workspace_read:
         return None
-    guide = guide_document(cfg, include_task=include_task)
+    guide = guide if guide is not None else guide_document(cfg, include_task=include_task)
     documents = guide['documents']
     workspace = Path(cfg.workspace_dir).absolute()
     base = workspace / 'game' / 'instructions'
@@ -286,7 +286,7 @@ class GuideReading:
                 pass
 
 
-def startup_context(cfg, *, previous=None, include_task=True):
+def startup_context(cfg, *, previous=None, include_task=True, publish=True):
     """Capture local additions once, alongside the exact published shared guide.
 
     previous is this runner's last startup context. On a reconnect an unreadable
@@ -301,5 +301,8 @@ def startup_context(cfg, *, previous=None, include_task=True):
             raise
         personal = previous['personal']
         print(f'[guide] 本机个人追加要求读取失败，沿用本次运行上次送达的版本：{exc}', flush=True)
-    guide = publish_guide(cfg, include_task=include_task)
+    if publish:
+        guide = publish_guide(cfg, include_task=include_task)
+    else:
+        guide = guide_document(cfg, include_task=include_task) if workspace_capabilities(cfg).workspace_read else None
     return {**(guide or {}), 'personal': personal, 'include_task': include_task}

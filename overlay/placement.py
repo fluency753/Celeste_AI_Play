@@ -78,3 +78,22 @@ class PlacementAPI:
                 time.sleep(0.016)
         finally:
             self._dragging = False
+
+
+class PlayerPlacementAPI(PlacementAPI):
+    def __init__(self, url, control):
+        super().__init__()
+        self._page_url = url
+        self._control = control
+
+    def _trusted_page(self):
+        return self._window and self._window.get_current_url() == self._page_url
+
+    def player_ready(self):
+        if self._trusted_page():
+            self._control.announce_ready()
+
+    def player_control(self, run, kind, text):
+        if not self._trusted_page():
+            return {'error': '私有控制只接受本机 HUD 页面。'}
+        return self._control.submit(run, kind, text)

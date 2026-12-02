@@ -292,6 +292,7 @@ const params = new URLSearchParams(location.search);
 const PAGE_VERSION = 83;   // 与 configs/hud.json 的 page_version 一致（calibration/mod_hud_test.py 检查）
 const UNLIMITED_BUDGET_MINUTES = 999999;   // 现实时间上限不小于它时剩余预算显示“不限”（与 overlay/modhud.py 一致）
 const OBS_SURFACE = params.get('surface') === 'obs';
+window.addEventListener('pywebviewready', () => window.pywebview?.api?.player_ready?.());
 document.documentElement.classList.toggle('obs-surface', OBS_SURFACE);
 // 由 HUD 服务提供时用相对地址；作为本地文件打开（OBS 浏览器源的本地文件模式）时连默认端口——
 // 这样 OBS 先于 HUD 服务启动也不要紧，服务起来后页面自动取到数据
@@ -300,6 +301,7 @@ const STATE_URL = params.get("state") ||
 const STATUS = {
   starting:  ["等待", "idle", false],
   paused:    ["用户暂停", "idle", false],
+  stopping:  ["正在结束轮次", "idle", false],
   chat_idle: ["等待聊天", "idle", false],
   studying:  ["读知识库", "studying", true],
   thinking:  ["思考中", "thinking", true],
@@ -742,6 +744,15 @@ let controlData = null, sendingMessage = false, wakingAgent = false, switchingSe
 let goalRevision = null, goalRun = null, goalDirty = false, savingGoal = false, goalPending = null, goalError = '', controlError = '';
 let simRun=null, simEdited=new Set(), simPending=null, simSending=false, simError='', simApplied=false;
 let actLimitRun=null, actLimitEdited=false, actLimitPending=null, actLimitSending=false, actLimitError='', actLimitApplied=false;
+async function playerControlRequest(run, kind, text) {
+  if (controlData?.control?.private_hud_control && !['switch', 'new_session'].includes(kind)) {
+    const submit=window.pywebview?.api?.player_control;
+    const result=submit ? await submit(run,kind,text) : {error:'请在主控打开的专用 HUD 窗口中操作。'};
+    return {ok:!result.error,json:async()=>result};
+  }
+  return fetch(CONTROL_URL,{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({run,kind,text})});
+}
 function renderActLimit(c) {
   if(actLimitRun!==controlData.run){
     actLimitRun=controlData.run;actLimitEdited=false;actLimitPending=null;actLimitError='';actLimitApplied=false;
@@ -771,7 +782,7 @@ async function saveActLimit(){
   if(!Number.isInteger(frames)){actLimitError='请填写整数帧数。';renderActLimit(controlData.control);return;}
   actLimitSending=true;actLimitError='';const run=controlData.run;renderActLimit(controlData.control);
   try{
-    const response=await fetch(CONTROL_URL,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({run,kind:'act_limit',text:JSON.stringify({frames})})});
+    const response=await playerControlRequest(run,'act_limit',JSON.stringify({frames}));
     const result=await response.json();if(!response.ok)throw Error(result.error||'动作帧数设置提交失败');
     if(controlData.run===run)actLimitPending=result.id;
   }catch(error){actLimitError=error.message;}
@@ -820,7 +831,7 @@ async function saveSimulation(){
   if(!Object.keys(payload).length){simError='没有未提交的修改。';renderSimulation(controlData.control);return;}
   simSending=true;simError='';const run=controlData.run;renderSimulation(controlData.control);
   try{
-    const response=await fetch(CONTROL_URL,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({run,kind:'sim_update',text:JSON.stringify(payload)})});
+    const response=await playerControlRequest(run,'sim_update',JSON.stringify(payload));
     const result=await response.json();if(!response.ok)throw Error(result.error||'推演设置提交失败');
     if(controlData.run===run)simPending=result.id;
   }catch(error){simError=error.message;}
@@ -1018,7 +1029,7 @@ async function pollControl() {
     const pending = (c.actions || []).find(a => a.kind !== 'message' && a.status === 'queued');
     const last = (c.messages || []).filter(m => m.role === 'user').at(-1);
     const delivery = last ? ({queued:'提示等待发送',waiting:'提示等待提交',submitted:'提示已提交给 agent',error:'提示发送失败'}[last.status] || '') : '';
-    $('controlStatus').textContent = !c.connected ? (controlData.waking || wakingAgent ? '正在唤起 agent…' : controlData.can_wake ? '试玩已结束，可唤起 agent 聊天' : '主控未连接') :
+    $('controlStatus').textContent = !c.connected ? (c.ownership_error || (controlData.waking || wakingAgent ? '正在唤起 agent…' : controlData.can_wake ? '试玩已结束，可唤起 agent 聊天' : '主控未连接')) :
       c.phase === 'pausing' || pending?.kind === 'pause' ? '暂停中，等待当前动作结束…' :
       (c.chat_only ? (controlData.ready_to_play ? '准备完成 · 可聊天' : '试玩已结束 · 可聊天') : c.paused ? '已暂停，仍可发送提示' : '正在试玩') + (delivery ? ' · ' + delivery : '');
     const primary=primaryControlView(controlData,{wakingAgent,lifecycleBusy,switchingSession});
@@ -1029,7 +1040,7 @@ async function pollControl() {
     if (c.connected && lastPark?.status === 'error' && c.paused) {
       $('controlStatus').textContent = lastPark.detail;
     }
-    $('agentSend').disabled = !c.connected || sendingMessage;
+    $('agentSend').disabled = !c.connected || sendingMessage || (c.private_hud_control && !window.pywebview?.api?.player_control);
     $('toggleFast').title = c.connected && c.fast_pending ? '等待当前模型轮次结束后切换，当前动作不会被中断' : '设置下次模型请求是否使用 Fast';
     $('toggleFast').textContent = `Fast：${c.fast == null ? '—' : c.fast ? '开' : '关'}${c.connected && c.fast_pending ? '（待换轮）' : ''}`;
     $('toggleFast').setAttribute('aria-pressed', String(!!c.fast));
@@ -1139,8 +1150,7 @@ async function sendControl(kind, text='', onAccepted=null) {
   if (!controlData) return false;
   controlError = '';
   try {
-    const response = await fetch(CONTROL_URL, {method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({run:controlData.run,kind,text})});
+    const response = await playerControlRequest(controlData.run,kind,text);
     const result = await response.json();
     if (!response.ok) throw Error(result.error || '提交失败');
     if(onAccepted) onAccepted(result);

@@ -190,7 +190,7 @@ def make_tray_icon():
 
 class TrayControl:
     """任务栏隐藏时，托盘提供恢复、最小化、置顶和关闭入口。"""
-    def __init__(self, window, placement):
+    def __init__(self, window, placement, *, allow_exit=True):
         from System import Action
         from System.Drawing import Color, SystemIcons
         from System.Windows.Forms import NotifyIcon, ContextMenuStrip, ToolStripMenuItem
@@ -209,6 +209,8 @@ class TrayControl:
             self.pin.Click += lambda *_: self.commands.put("pin")
             self.menu.Items.Add(self.pin)
             for label, command in (("恢复默认位置和大小", "reset"), ("退出 HUD", "quit")):
+                if command == 'quit' and not allow_exit:
+                    continue
                 item = ToolStripMenuItem(label)
                 item.Click += lambda *_, command=command: self.commands.put(command)
                 self.menu.Items.Add(item)
@@ -267,7 +269,8 @@ def manage(window, args) -> None:
     user32.SetWindowPos(hwnd, 0, *target, SWP_NOACTIVATE | SWP_NOOWNERZORDER | 0x0004)
     saved_rect = client_rect(user32, hwnd) or target
     layout.save_window(saved_rect, placement._topmost)
-    tray = TrayControl(window, placement)
+    control = getattr(args, 'control', None)
+    tray = TrayControl(window, placement, allow_exit=control is None)
     hidden = False
     saved_at = 0.0
     print("[hud] 独立窗口已就绪：显示、最小化和置顶均由用户控制", flush=True)
@@ -324,6 +327,7 @@ def manage(window, args) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--url", help="显式 HUD 地址；默认自动选择当前会话的服务，已有窗口只恢复且保留原地址")
+    ap.add_argument('--private-control', action='store_true', help=argparse.SUPPRESS)
     ap.add_argument("--game-title", default=None, help=argparse.SUPPRESS)  # 兼容旧命令，不再跟随游戏
     ap.add_argument("--width-ratio", type=float, default=0.182, help=argparse.SUPPRESS)
     ap.add_argument("--margin", type=float, default=0.02, help=argparse.SUPPRESS)
@@ -332,6 +336,16 @@ def main() -> int:
     args = ap.parse_args()
     if sys.platform != "win32":
         raise SystemExit("置顶窗口只支持 Windows；其他系统请在 OBS 或浏览器里打开 HUD 页面")
+    if args.private_control:
+        from .player_control_pipe import HudControlClient
+        if not args.url or sys.stdin.isatty() or sys.stdout.isatty():
+            raise RuntimeError('私有 HUD 必须由主控启动并接入管道。')
+        # Keep the inherited stdout handle for protocol frames only.
+        sys.stdin.reconfigure(encoding='utf-8')
+        sys.stdout.reconfigure(encoding='utf-8')
+        args.control = HudControlClient(sys.stdout, sys.stdin)
+        sys.stdout = sys.stderr
+        return open_window(args)
     with HudInstance() as instance:
         if not instance.is_owner:
             instance.request_restore()
@@ -363,8 +377,14 @@ def open_window(args):
                 waited = True
             time.sleep(1)
 
-    args.placement = PlacementAPI()
-    window = webview.create_window(HUD_TITLE, args.url, width=420, height=DEFAULT_HEIGHT, frameless=True, transparent=True,
+    control = getattr(args, 'control', None)
+    if control:
+        from .placement import PlayerPlacementAPI
+        args.placement = PlayerPlacementAPI(args.url, control)
+    else:
+        args.placement = PlacementAPI()
+    title = HUD_TITLE + ' · 试玩控制' if control else HUD_TITLE
+    window = webview.create_window(title, args.url, width=420, height=DEFAULT_HEIGHT, frameless=True, transparent=True,
                                    js_api=args.placement,
                                    min_size=(200, MIN_HEIGHT),
                                    on_top=Layout().topmost, focus=True, resizable=True, easy_drag=False, shadow=False,

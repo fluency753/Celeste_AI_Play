@@ -12,6 +12,7 @@ import uuid
 
 from .background import LaunchRejected, launch
 from .config import REPO_ROOT
+from .control import RunControl, control_database, private_hud
 from .game_process import GameProcess, controller_lease
 from .launch_options import resume_args
 from .recording import RecordingError
@@ -128,7 +129,7 @@ def require_frozen(status):
 
 
 def interrupt_action(operation):
-    database = Path(operation['before']['run']) / 'control.sqlite3'
+    database = control_database(Path(operation['before']['run']))
     with closing(sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True)) as connection:
         row = connection.execute("SELECT id,status,detail FROM actions WHERE kind='interrupt' AND text=? ORDER BY id DESC LIMIT 1",
                                  (operation['token'],)).fetchone()
@@ -272,7 +273,10 @@ def _restart(path, port, host, bridge_port, timeout, retry):
             if not action and not (old / 'summary.json').exists():
                 require_frozen(now)
                 operation['phase'] = 'interrupting'; write_json(path, operation)
-                control(port, {'run': before['run'], 'kind': 'interrupt', 'text': operation['token']})
+                if private_hud(old):
+                    RunControl(old).enqueue('interrupt', operation['token'])
+                else:
+                    control(port, {'run': before['run'], 'kind': 'interrupt', 'text': operation['token']})
             operation['phase'] = 'waiting_exit'; write_json(path, operation)
         if operation['phase'] == 'waiting_exit':
             def stopped():

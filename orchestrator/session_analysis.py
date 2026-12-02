@@ -12,6 +12,7 @@ from .session_export import SessionSourceRows, timestamp, TIME_FIELDS
 from .session_export_spool import ExportSpool, SpilledDict, SpoolRows
 from .session_export_projection import bounded_tree, canonical_tool, clean_text, finite, iso_epoch, project_tool
 from .tool_facts import native_shell_args
+from .control import control_database
 
 
 class AnalysisReport(dict):
@@ -382,7 +383,7 @@ class Analysis:
                        row['tool_id'] if row else None)
 
     def controls(self, directory):
-        db = directory / 'control.sqlite3'
+        db = control_database(directory)
         if not db.exists():
             return
         try:

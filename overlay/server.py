@@ -28,7 +28,7 @@ from pathlib import Path
 from .history import read_history
 from .layout import Layout
 from .typography import load_font
-from orchestrator.control import RunControl
+from orchestrator.control import RunControl, private_hud
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PAGE = Path(__file__).resolve().parent / "hud.html"
@@ -222,6 +222,13 @@ def make_handler(pinned: Path | None):
                 metrics = read_metrics(directory) or {}
                 payload = {"run": str(directory), "model": metrics.get("model"), "room": metrics.get("room"),
                            "control": RunControl(directory).snapshot() if directory else {"connected": False}}
+                if directory:
+                    state = payload['control']
+                    state['private_hud_control'] = private_hud(directory) and not (state.get('stopped') or state.get('chat_only'))
+                if pinned is None and not payload['control'].get('connected'):
+                    from .console_api import latest_run, player_ownership_refusal
+                    if reason := player_ownership_refusal(latest_run()).get('reason'):
+                        payload['control']['ownership_error'] = reason
                 from orchestrator.chat import can_wake
                 from orchestrator.conversations import catalog, read_json, session_key
                 selected = read_json(directory / "run_state.json") if directory else {}
@@ -388,6 +395,11 @@ def make_handler(pinned: Path | None):
                 if directory is None or data.get("run") != str(directory):
                     raise ValueError("当前运行已变化，请刷新后重试")
                 control = RunControl(directory)
+                if (data.get('kind') not in {'switch', 'new_session'}
+                        and private_hud(directory)):
+                    state = control.snapshot()
+                    if not (state.get('stopped') or state.get('chat_only')):
+                        raise ValueError('本次试玩的控制只接受主控打开的专用 HUD 窗口。')
                 from orchestrator.session_actions import operation_status, BUSY
                 if operation_status(anchor_run(pinned)).get('status') in BUSY:
                     raise ValueError('会话正在准备或接入，请等待完成')

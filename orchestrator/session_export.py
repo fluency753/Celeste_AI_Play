@@ -14,6 +14,7 @@ import subprocess
 import zipfile
 
 from .session_store import load_json
+from .control import control_database
 
 TZ = timezone(timedelta(hours=8), 'Asia/Shanghai')
 DEFAULT_TIME_FORMAT = '%m-%d %H:%M:%S'
@@ -147,7 +148,7 @@ class SessionSourceRows:
             return set()
         if origin not in self.action_keys:
             keys = set()
-            db = origin / 'control.sqlite3'
+            db = control_database(origin)
             if db.exists():
                 try:
                     with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True)) as connection:
@@ -239,7 +240,7 @@ def collect_session(run, *, runs_root=None, native_reader=None, since=None, unti
                          'copied_from': str(source_rows.origins[directory]) if directory in source_rows.origins else None,
                          'metrics_authoritative': state['_export_source_kind'] == 'run',
                          'snapshot_source': str(metrics_file), 'metrics': metrics})
-        for name in ('run_state.json', 'public_events.jsonl', 'decisions.jsonl', 'control.sqlite3',
+        for name in ('run_state.json', 'public_events.jsonl', 'decisions.jsonl', control_database(directory).name,
                      'sim_energy.json', 'decision_timing.jsonl', 'save_name_result.json', 'pause_callbacks.jsonl', metrics_file.name):
             path = directory / name
             if path.exists():
@@ -287,7 +288,7 @@ def collect_session(run, *, runs_root=None, native_reader=None, since=None, unti
                             if isinstance(block, dict) and block.get('type') == 'text':
                                 text_event(directory, {'id': 'claude:' + str(message.get('id')) + ':' + str(index),
                                                       'text': block.get('text'), 'wall': event.get('wall')}, str(directory / 'agent_events.jsonl'))
-        db = directory / 'control.sqlite3'
+        db = control_database(directory)
         if db.exists():
             try:
                 with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True)) as connection:

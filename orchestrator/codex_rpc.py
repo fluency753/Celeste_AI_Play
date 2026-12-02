@@ -88,6 +88,8 @@ class CodexRPC:
         self.environment = environment or {}
         self.owner = uuid.uuid4().hex
         self.closing = False
+        self.transport_lost = False
+        self.exclusive_player = False
         self.disconnect = None       # What was observed when the stream ended unexpectedly.
         self._stderr_start = 0
 
@@ -104,6 +106,9 @@ class CodexRPC:
         if self.before_start:
             await self.before_start()
         command = self.placement.launch_codex(self.container, self.owner, self.environment)
+        if self.exclusive_player:
+            command.extend(['--disable', 'goals'])
+            env.update(self.environment)
         self.proc = await asyncio.create_subprocess_exec(
             *command,
             cwd=str(self.directory.resolve()), env=env, stdin=asyncio.subprocess.PIPE,
@@ -220,6 +225,7 @@ class CodexRPC:
             failure = ConnectionError(f'Codex app-server 协议读取失败：{type(exc).__name__}: {exc}')
             raise
         finally:
+            self.transport_lost = True
             # Our own close() and task cancellation are not disconnects.
             if not self.closing and not isinstance(sys.exception(), asyncio.CancelledError):
                 try:

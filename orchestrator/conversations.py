@@ -9,7 +9,7 @@ import sqlite3
 import time
 
 from .chat import can_wake
-from .control import RunControl
+from .control import RunControl, control_database
 from .runtimes import RUNTIMES, runtime
 from .session_store import load_json, write_json
 
@@ -147,10 +147,10 @@ def prepare_target(anchor, record):
     for name in ("public_events.jsonl", "codex_events.jsonl", "decisions.jsonl", "prepare_summary.json"):
         if (source / name).exists():
             shutil.copy2(source / name, target / name)
-    if (source / "control.sqlite3").exists():
-        with closing(sqlite3.connect(source / "control.sqlite3")) as old, closing(sqlite3.connect(target / "control.sqlite3")) as new:
+    if (control_database(source)).exists():
+        with closing(sqlite3.connect(control_database(source))) as old, closing(sqlite3.connect(control_database(target))) as new:
             old.backup(new)
-        with closing(sqlite3.connect(target / "control.sqlite3")) as db:
+        with closing(sqlite3.connect(control_database(target))) as db:
             db.execute("DELETE FROM state")
             db.execute("UPDATE actions SET status='error',detail='历史运行的未完成指令，不重新执行' WHERE status IN ('queued','waiting')")
             db.commit()

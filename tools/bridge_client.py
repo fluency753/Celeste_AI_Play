@@ -146,6 +146,9 @@ class BridgeClient:
                 self.sock.close()
 
     def _send(self, data: bytes, *, command, request_id, allow_reconnect: bool = True) -> None:
+        if owner_check := getattr(self, 'startup_owner_check', None):
+            if command not in {'deactivate', 'cancel'}:
+                owner_check()
         try:
             self.file.write(data)
             self.file.flush()
