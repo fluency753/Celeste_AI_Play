@@ -23,11 +23,17 @@ import struct
 
 FORMATS = ('celeste_ai', 'celeste_tas')
 TAS_KEYS = frozenset('LRUDJKXCZVGHSQNO')
-SIM_KEYS = {'L':'L', 'R':'R', 'U':'U', 'D':'D', 'J':'J', 'K':'K',
-            'X':'X,T', 'C':'Y', 'Z':'Z', 'V':'V', 'G':'G'}
+# CelesteTAS bindings in this project's letters: J is jump+confirm, X dash+talk+cancel, C dash2+cancel,
+# N journal+talk, S pause, O confirm (Q quick restart is not simulated)
+SIM_KEYS = {'L':'L', 'R':'R', 'U':'U', 'D':'D', 'J':'J,C', 'K':'K',
+            'X':'X,T,B', 'C':'Y,B', 'Z':'Z', 'V':'V', 'G':'G', 'H':'G', 'S':'P', 'O':'C', 'N':'N,T'}
+# the controller's preset simulate tool takes gameplay keys only: menu sides of the bindings are left out there
+GAMEPLAY_SIM_KEYS = {'L':'L', 'R':'R', 'U':'U', 'D':'D', 'J':'J', 'K':'K',
+                     'X':'X,T', 'C':'Y', 'Z':'Z', 'V':'V', 'G':'G'}
 MAX_SOURCE_FRAMES = 1_000_000
 _METADATA = re.compile(r'^(ChapterTime|FileTime):\s*\d[\d:.]*(?:\(\d+\))?\s*$', re.I)
 _ANALOG_MODE = re.compile(r'^Analog(?:ue)?Mode[\s,]+(\w+)\s*$', re.I)
+_COMMAND = re.compile(r'^(StunPause|EndStunPause|StunPauseMode|SkipInput|SkipAutoInput)\b[\s,]*(.*)$', re.I)
 ANALOG_MODES = ('Ignore', 'Circle', 'Square', 'Precise')
 
 # CelesteTAS AnalogHelper constants
@@ -223,25 +229,27 @@ def compress(frames):
     return [str(count) + (',' + keys if keys else '') for count, keys in out]
 
 
-def frames_to_sim(frames):
-    """Per-frame TAS keys (as produced by expand or load) → celeste_ai segments.
-    `F:x:y` becomes the raw stick `A:x:y`; modal keys are refused, never dropped."""
+def frames_to_sim(frames, keys_map=None):
+    """Per-frame TAS keys (as produced by expand or load) → celeste_ai segments with the same game bindings
+    (J also confirms, X also talks and cancels, S pauses, O confirms ...). `F:x:y` becomes the raw stick `A:x:y`;
+    keys the map cannot express (Q quick restart) are refused, never dropped."""
+    keys_map = SIM_KEYS if keys_map is None else keys_map
     converted = []
     for frame in frames:
         keys = frame.split(',') if frame else []
         stick = [key for key in keys if key.startswith('F:')]
         keys = [key for key in keys if not key.startswith('F:')]
-        unsupported = set(keys) - SIM_KEYS.keys()
+        unsupported = set(keys) - keys_map.keys()
         if unsupported:
             raise ValueError(f'Simulator cannot reproduce TAS keys {sorted(unsupported)}; no prediction was run')
-        out = [SIM_KEYS[key] for key in keys]
+        out = list(dict.fromkeys(letter for key in keys for letter in keys_map[key].split(',')))
         converted.append(','.join(out + ['A:' + stick[0][2:]] if stick else out))
     return compress(converted)
 
 
 def to_sim(inputs, max_frames=MAX_SOURCE_FRAMES):
-    """Convert only supported gameplay signals; never silently discard modal inputs."""
-    return frames_to_sim(expand(inputs, max_frames))
+    """For the controller's preset simulate tool: gameplay keys only; menu keys are refused, never silently discarded."""
+    return frames_to_sim(expand(inputs, max_frames), GAMEPLAY_SIM_KEYS)
 
 
 def load(path, start_line=1, end_line=None, analog_mode='Ignore'):
@@ -256,6 +264,17 @@ def load(path, start_line=1, end_line=None, analog_mode='Ignore'):
     frames, lines, metadata = [], [], []
     mode = analog_mode
     if mode not in ANALOG_MODES:raise ValueError(f'analog_mode must be one of {ANALOG_MODES}')
+    stun, stun_mode = None, 'Input'
+
+    def stun_cycle(state):
+        # CelesteTAS StunPause (Input mode): 1,S,N then 10 frames confirming, keeping jump keys held like the previous frame;
+        # the inserted frames are located at the StunPause line, numbered in insertion order
+        last = set(frames[-1].split(',')) if frames else set()
+        hold = 'J,K' if {'J', 'K'} <= last else 'J' if 'J' in last else 'K,O' if 'K' in last else 'O'
+        cycle = ['S,N'] + [hold] * 10
+        frames.extend(cycle)
+        lines.extend((state['line'], state['inserted'] + index) for index in range(len(cycle)))
+        state['inserted'] += len(cycle)
     for line_number, text in enumerate(raw.decode('utf-8-sig').splitlines(), 1):
         if line_number < start_line or (end_line is not None and line_number > end_line):continue
         content = text.split('#', 1)[0].strip()
@@ -267,12 +286,55 @@ def load(path, start_line=1, end_line=None, analog_mode='Ignore'):
             mode = next((name for name in ANALOG_MODES if name.lower() == analog.group(1).lower()), None)
             if mode is None:raise ValueError(f'{path.name}:{line_number}: unknown AnalogMode {analog.group(1)!r}')
             metadata.append({'line':line_number, 'text':content, 'analog_mode':mode});continue
+        command = _COMMAND.fullmatch(content)
+        if command:
+            name, args = command.group(1).lower(), [a.strip() for a in re.split(r'[\s,]+', command.group(2)) if a.strip()]
+            where = f'{path.name}:{line_number}: '
+            if name == 'stunpausemode':
+                if not args or args[0].lower() not in ('input', 'simulate'):raise ValueError(where + 'StunPauseMode must be Input or Simulate')
+                stun_mode = args[0].capitalize()
+            elif name == 'stunpause':
+                local = args[0].capitalize() if args else stun_mode
+                if local == 'Simulate':raise ValueError(where + 'StunPause Simulate mode is not legal in-game input and is not supported')
+                if local != 'Input':raise ValueError(where + 'StunPause mode must be Input or Simulate')
+                if stun is not None:raise ValueError(where + 'nested StunPause is not allowed')
+                stun = {'line':line_number, 'offset':2, 'skip_next':False, 'skip_frames':0, 'skip_wait':0, 'inserted':0}
+                stun_cycle(stun)
+            elif name == 'endstunpause':
+                if stun is None:raise ValueError(where + 'EndStunPause without StunPause')
+                stun = None
+            else:   # SkipInput / SkipAutoInput
+                if stun is None:raise ValueError(where + 'SkipInput outside StunPause is not supported')
+                if not args:
+                    stun.update(skip_next=True, skip_frames=0, skip_wait=0)
+                else:
+                    if not args[0].isdigit() or int(args[0]) <= 0 or (len(args) > 1 and not args[1].isdigit()):
+                        raise ValueError(where + 'SkipInput takes a positive frame count and an optional wait')
+                    stun.update(skip_next=False, skip_frames=int(args[0]), skip_wait=int(args[1]) if len(args) > 1 else 0)
+            continue
         try:part = _expand_source_line(content, mode, MAX_SOURCE_FRAMES - len(frames))
         except ValueError as exc:
             raise ValueError(f'{path.name}:{line_number}: {exc}. Select input lines explicitly; commands are not run.') from exc
-        frames.extend(part)
-        lines.extend((line_number, offset) for offset in range(len(part)))
+        if stun is None or stun['skip_next']:
+            if stun is not None:stun['skip_next'] = False
+            frames.extend(part)
+            lines.extend((line_number, offset) for offset in range(len(part)))
+        else:
+            for offset, keys in enumerate(part):      # CelesteTAS AutoInput cycle of 2 frames
+                if stun['skip_frames'] > 0:
+                    stun['skip_wait'] -= 1
+                    if stun['skip_wait'] == -1:
+                        stun['offset'] += stun['skip_frames']
+                        stun.update(skip_frames=0, skip_wait=0)
+                if stun['offset'] == 0:
+                    stun_cycle(stun)
+                    stun['offset'] = 2
+                frames.append(keys)
+                lines.append((line_number, offset))
+                stun['offset'] -= 1
+        if len(frames) > MAX_SOURCE_FRAMES:raise ValueError(f'TAS input exceeds {MAX_SOURCE_FRAMES} frames')
     if not frames:raise ValueError('Selected TAS region has no input frames')
+    if stun is not None:raise ValueError(f'{path.name}:{stun["line"]}: StunPause without EndStunPause in the selected region')
     return {'frames':frames, 'locations':lines, 'source':str(path),
             'sha256':hashlib.sha256(raw).hexdigest(), 'metadata':metadata,
             'start_line':start_line, 'end_line':end_line, 'analog_mode':mode}
@@ -296,7 +358,7 @@ def window(document, offset=0, count=600, input_format='celeste_tas'):
             'input_source':{'path':document['source'], 'sha256':document['sha256'], 'offset':offset,
                             'total':len(frames), 'start_line':document['start_line'], 'end_line':document['end_line'],
                             'following_location':list(document['locations'][offset+len(selected)]) if offset+len(selected)<len(frames) else None,
-                            'locations':[list(item) for item in document['locations'][offset:offset + count]]}}
+                            'locations':[list(item) for item in document['locations'][offset:offset + len(selected)]]}}
 
 
 def main():

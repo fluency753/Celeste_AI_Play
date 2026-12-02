@@ -344,7 +344,7 @@ def fill(text: str, cfg) -> str:
         '{act_reference_rule}': reference('actions.md') if '{act_reference_rule}' in text else '',
         '{files_reference_rule}': reference('workspace.md') if '{files_reference_rule}' in text else '',
         '{file_tool_names}': '/'.join(dict.fromkeys(tool_name(cfg, name) for name in ('Read','Glob','Grep','Write','Edit'))),
-        "{tas_workspace_rule}": ("`/workspace/game/tas.py` 提供 `load(path,start_line=...,analog_mode=...)`、`window(document,offset,count,input_format=...)`、`frames_to_sim(frames)` 和 `to_sim(inputs)`。前两者只生成计划，不操作游戏；不执行 console/Set/Read 等命令，需显式选取纯输入区（AnalogMode 行会照算）。含 `F` 摇杆行的窗口要用 `input_format='celeste_ai'`，摇杆按 CelesteTAS 的 AnalogMode 换成 `A:x:y` 原值。模拟转换拒绝不能表达的菜单键，不忽略它们。"
+        "{tas_workspace_rule}": ("`/workspace/game/tas.py` 提供 `load(path,start_line=...,analog_mode=...)`、`window(document,offset,count,input_format=...)`、`frames_to_sim(frames)` 和 `to_sim(inputs)`。前两者只生成计划，不操作游戏；不执行 console/Set/Read 等命令，需显式选取纯输入区（AnalogMode 行会照算）。含 `F` 摇杆行的窗口要用 `input_format='celeste_ai'`，摇杆按 CelesteTAS 的 AnalogMode 换成 `A:x:y` 原值。`StunPause`…`EndStunPause`（Input 模式，含 `SkipInput`）按 CelesteTAS 展开成暂停与确认帧，执行含暂停的窗口用 act 的 `transition_input='plan'`。模拟转换拒绝不能表达的菜单键，不忽略它们。"
                                   if workspace.programs else ""),
         "{tas_cursor_rule}": ("`input_cursor.next`是选定输入文档从0开始的帧偏移，不是源文件行号；用同一load文档和window(offset=next)生成下一窗，或把remaining_inputs写入与原计划同格式的JSON（celeste_tas窗口仍声明celeste_tas，转换成celeste_ai的窗口用默认格式）。旧工具不能把剩余数组直接交给默认格式的inputs。"
                                if workspace.programs else "继续TAS输入时保留 input_format=celeste_tas，按返回的input_cursor.next与remaining_inputs核对输入进度；不要把TAS剩余数组当成默认格式的inputs。"),

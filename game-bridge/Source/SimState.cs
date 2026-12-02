@@ -152,6 +152,9 @@ internal static class SimState {
                      ("Talk", Input.Talk), ("Grab", Input.Grab), ("CrouchDash", Input.CrouchDash),
                      // 速通模式能按暂停、返回、日志键：暂停键有 0.1 秒缓冲，模拟器据此判断这一帧会不会打开暂停菜单
                      ("Pause", Input.Pause), ("MenuCancel", Input.MenuCancel), ("MenuJournal", Input.MenuJournal),
+                     // 1.27.0：暂停菜单里的上下左右键（按住 0.4 秒后重复）与确认键，模拟器据此推演暂停菜单
+                     ("MenuLeft", Input.MenuLeft), ("MenuRight", Input.MenuRight), ("MenuUp", Input.MenuUp),
+                     ("MenuDown", Input.MenuDown), ("MenuConfirm", Input.MenuConfirm),
                  }) {
             if (input == null) continue;
             w.WritePropertyName(name);
@@ -206,6 +209,19 @@ internal static class SimState {
         // 刚关掉暂停菜单：之后 0.15 秒关卡不推进（unpauseTimer），这一帧内不能再暂停（wasPaused）
         Num(w, "unpauseTimer", level.unpauseTimer);
         w.WriteBoolean("wasPaused", level.wasPaused);
+        // 1.27.0：暂停菜单。菜单里有哪些项要看存档与设置（模拟器在推演里打开菜单时照此建立）；暂停中另写当前菜单与选择
+        w.WriteBoolean("pauseMainMenuOpen", level.PauseMainMenuOpen);
+        w.WriteStartObject("pauseLayout");
+        SaveData? save = SaveData.Instance;
+        w.WriteBoolean("assist", save?.AssistMode == true);
+        w.WriteBoolean("variant", save?.VariantMode == true);
+        w.WriteBoolean("returnAvailable", save != null && (save.Areas_Safe[0].Modes[0].Completed || save.DebugMode || save.CheatMode));
+        w.WriteBoolean("modOptions", Celeste.Mod.Core.CoreModule.Settings.ShowModOptionsInGame);
+        w.WriteBoolean("eventMode", Celeste.Celeste.PlayMode == Celeste.Celeste.PlayModes.Event);
+        w.WriteBoolean("saveQuitDisabled", level.SaveQuitDisabled);
+        w.WriteEndObject();
+        if (level.Paused && level.Entities.FindFirst<TextMenu>() is TextMenu pauseMenu)
+            StateExtractor.WritePauseMenu(w, pauseMenu);
         // 章节计时（Session.Time，刻度）与计时器状态：模拟器据此给出推演结束时的章节计时，并照游戏判断计时何时开始、停止
         w.WriteNumber("chapterTimeTicks", level.Session.Time);
         w.WriteBoolean("timerStarted", level.TimerStarted);

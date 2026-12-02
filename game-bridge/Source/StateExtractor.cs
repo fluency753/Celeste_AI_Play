@@ -237,10 +237,11 @@ internal static class StateExtractor {
     private static readonly string[] PauseMenuKeys = {
         "menu_pause_resume", "menu_pause_skip_cutscene", "menu_pause_retry", "menu_pause_assist",
         "menu_pause_variant", "menu_pause_options", "menu_pause_restartarea", "menu_pause_savequit",
-        "menu_pause_return", "intro_vignette_resume", "intro_vignette_skip", "intro_vignette_quit",
+        "menu_pause_return", "menu_pause_modoptions", "menu_pause_restartdemo",
+        "intro_vignette_resume", "intro_vignette_skip", "intro_vignette_quit",
     };
 
-    private static void WritePauseMenu(Utf8JsonWriter w, TextMenu menu) {
+    internal static void WritePauseMenu(Utf8JsonWriter w, TextMenu menu) {
         var ids = new Dictionary<string, string>();
         foreach (string key in PauseMenuKeys) {
             if (Dialog.Has(key)) {

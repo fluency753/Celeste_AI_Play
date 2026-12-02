@@ -17,6 +17,10 @@ class TasParsingTests(unittest.TestCase):
         self.assertEqual(tas.to_sim(['1,J','1,J,K','1','1,X,C']),['1,J','1,J,K','1','1,X,T,Y'])
         for keys in ('S','Q','N','O','H'):
             with self.assertRaises(ValueError):tas.to_sim(['1,'+keys])
+        # full game bindings for /sim and act windows: J also confirms, X also talks and cancels, C also cancels, N also talks
+        self.assertEqual(tas.frames_to_sim(tas.expand(['1,J','1,J,K','1','1,X,C'])),['1,J,C','1,J,C,K','1','1,X,T,B,Y'])
+        self.assertEqual(tas.frames_to_sim(tas.expand(['1,S,N','2,O','1,H'])),['1,P,N,T','2,C','1,G'])
+        with self.assertRaises(ValueError):tas.frames_to_sim(tas.expand(['1,Q']))
 
     def test_unknown_formats_commands_and_analog_are_explicit_errors(self):
         for value in ('tas','TAS','',None):
@@ -42,6 +46,30 @@ class TasParsingTests(unittest.TestCase):
             self.assertEqual(parsed.input_format,'celeste_tas')
             self.assertEqual(tas.window(document,offset=4,count=600)['inputs'],['1,C'])
             with self.assertRaises(ValueError):tas.window(document,offset=5)
+
+
+class TasPauseTests(unittest.TestCase):
+    """StunPause (Input mode) expands like CelesteTAS; the simulator gets the same game keys."""
+    def load(self, text, **options):
+        directory = tempfile.TemporaryDirectory();self.addCleanup(directory.cleanup)
+        path = Path(directory.name)/'route.tas';path.write_text(text, encoding='utf-8')
+        return tas.load(path, **options)
+
+    def test_stun_pause_inserts_a_pause_cycle_every_two_frames(self):
+        document = self.load('3,R\nStunPause\n   5,R,J\n   SkipInput\n   2,L\n   3,R\nEndStunPause\n2,J\n')
+        self.assertEqual(tas.compress(document['frames']),
+                         ['3,R','1,S,N','10,O','2,R,J','1,S,N','10,J','2,R,J','1,S,N','10,J','1,R,J','2,L','1,R','1,S,N','10,O','2,R','2,J'])
+        self.assertEqual(document['locations'][3:5], [(2,0),(2,1)])
+        self.assertEqual(document['locations'][14], (3,0))
+        self.assertEqual(tas.frames_to_sim(document['frames'][3:16]), ['1,P,N,T','10,C','2,R,J,C'])
+        later = self.load('StunPause\n4,R\nSkipInput,3,1\n6,R\nEndStunPause\n')
+        # SkipInput,3,1: after one more frame the next pause comes 3 frames later (CelesteTAS AutoInput SkipFrames)
+        self.assertEqual(tas.compress(later['frames']), ['1,S,N','10,O','2,R','1,S,N','10,O','2,R','1,S,N','10,O','5,R','1,S,N','10,O','1,R'])
+
+    def test_stun_pause_errors_are_explicit(self):
+        for text, message in (('StunPause, Simulate\n1,R\nEndStunPause\n','Simulate'),('StunPauseMode, Simulate\nStunPause\n1\nEndStunPause\n','Simulate'),
+                              ('StunPause\nStunPause\n','nested'),('StunPause\n1,R\n','EndStunPause'),('SkipInput\n1\n','outside')):
+            with self.assertRaisesRegex(ValueError,message):self.load(text)
 
 
 class TasAnalogTests(unittest.TestCase):
@@ -88,7 +116,7 @@ class TasAnalogTests(unittest.TestCase):
             self.assertEqual([item.get('analog_mode') for item in document['metadata']],['Precise','Ignore'])
             with self.assertRaisesRegex(ValueError,'celeste_ai'):tas.window(document)
             plan=tas.window(document,input_format='celeste_ai')
-            self.assertEqual(plan['inputs'],['2,R,J','1,X,T,A:'+precise,'2,A:1:0','1,A:0:1'])
+            self.assertEqual(plan['inputs'],['2,R,J,C','1,X,T,B,A:'+precise,'2,A:1:0','1,A:0:1'])
             self.assertEqual(plan['input_source']['locations'][2],[3,0])
             self.assertEqual(parse_plan(json.loads(json.dumps(plan))).input_format,'celeste_ai')
             self.assertEqual(tas.window(document,count=2)['inputs'],['2,R,J'])
@@ -166,6 +194,21 @@ class TasSessionTests(unittest.TestCase):
             self.s.act(['3,A:1:0'],'按摇杆原值推进',None)
         self.assertEqual(self.s.client.call.call_args_list[0].args[0],'hello')
         self.assertFalse(any(call.args[0]=='step' for call in self.s.client.call.call_args_list))
+
+    def test_tas_plan_mode_runs_through_pause_without_forced_stop(self):
+        self.s.cfg.thought_lead_s=0;self.s.cfg.min_frames_per_act=1
+        self.s._input_formats=['celeste_ai','celeste_tas']
+        self.s.last_obs={'scene':'Level','controllable':True,'level':{}}
+        stops=[]
+        def call(command,**args):
+            if command=='deactivate':return {}
+            stops.append(args['stop_on'])
+            return {'obs':{'scene':'Level','controllable':True,'level':{}},'result':{'stop':'done','consumed':13,'planned':13,'events':[]}}
+        self.s.client=Mock(call=call)
+        self.s.act(['1,S,N','10,O','2,R'],'StunPause 一周期',None,input_format='celeste_tas',transition_input='plan')
+        self.assertNotIn('uncontrollable',stops[0])
+        self.s.act(['1,S,N','10,O','2,R'],'StunPause 一周期',None,input_format='celeste_tas')
+        self.assertIn('uncontrollable',stops[1])
 
     def test_older_bridge_rejects_tas_before_any_step(self):
         self.s.client=Mock(call=Mock(return_value={}))

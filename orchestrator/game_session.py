@@ -1665,8 +1665,9 @@ class GameSession:
             if plan_file and isinstance(json.loads(plan.text), dict) and 'input_format' in json.loads(plan.text) and plan.input_format != input_format:
                 raise ActError('input_format 与计划文件声明不一致')
             plan = replace(plan, input_format=input_format)
-        # plan：换房转场期间也按这次的按键执行，按键在转场中途用完时交回，不由主控按住出房那一帧的键推进
-        plan_transitions = transition_input == 'plan' and plan.input_format == 'celeste_ai'
+        # plan：换房转场与暂停菜单期间也按这次的按键执行（不在失去控制的那一帧强制停下），按键在转场中途用完时交回，
+        # 不由主控按住出房那一帧的键推进；TAS 格式本来就不代按转场，plan 只去掉强制的失控截断
+        plan_transitions = transition_input == 'plan'
         thought = (thought or "").strip()
         if not thought:
             raise ActError("thought 不能为空：用一两句话说明这段操作的意图")
