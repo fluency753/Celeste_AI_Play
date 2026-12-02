@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from orchestrator.config import RunConfig
-from orchestrator.codex_native import finish_native_tools, native_tool_hook
+from orchestrator.codex_native import finish_native_tools, native_tool_hook, time_native_item
 from orchestrator.metrics import Metrics
 from orchestrator.planning_budget import PlanningBudget
 from orchestrator.program_sandbox import bwrap_args
@@ -55,6 +55,7 @@ class NativeHookTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['timeout_s'], 3)
         self.assertEqual(self.budget.bank, 0)
         self.assertEqual(self.budget.rounds_used, 0)
+
         self.assertTrue(self.metrics.tools_running)
         self.assertEqual(await native_tool_hook(self.runner, data), result)
         self.assertEqual(self.budget.bank, 0)
@@ -67,6 +68,22 @@ class NativeHookTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await native_tool_hook(self.runner, data))['decision'], 'deny')
         self.assertEqual(self.budget.bank, 0)
         self.assertEqual(self.budget.rounds_used, 0)
+
+    async def test_host_hook_and_events_do_not_count_the_same_call_twice(self):
+        self.metrics.turn_begin()
+        self.runner._native_event_timing = True
+        self.runner._native_timed_items = {}
+        event = {'threadId': 'thread-a', 'turnId': 'turn-a',
+                 'item': {'id': 'call-a', 'type': 'commandExecution'}}
+        self.assertEqual((await native_tool_hook(self.runner, self.data()))['decision'], 'allow')
+        self.assertFalse(self.metrics.tools_running)
+        time_native_item(self.runner, 'item/started', event)
+        await native_tool_hook(self.runner, self.data(hook_event_name='PostToolUse'))
+        self.assertTrue(self.metrics.tools_running)
+        time_native_item(self.runner, 'item/completed', event)
+        time_native_item(self.runner, 'item/completed', event)
+        self.assertFalse(self.metrics.tools_running)
+        self.assertEqual(self.metrics.state.tool_calls, 1)
 
     async def test_omitted_timeout_uses_claude_default_and_explicit_timeout_is_capped(self):
         from orchestrator.agent import bash_limits_ms

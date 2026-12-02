@@ -72,6 +72,8 @@ class CodexRunner(ModelRecovery, SessionControls):
                  include_task=True, announce_goal=True):
         self.cfg, self.run_dir, self.session, self.metrics = cfg, run_dir, session, metrics
         self.execution = execution_environment(cfg, engine='codex')
+        self._native_event_timing = self.execution.local_files
+        self._native_timed_items = {}
         self.container, self.study, self.game_server = container, study, game_server
         self.session_id, self.resume, self.resume_note = session_id, resume, resume_note
         self.playback, self.prepare_only = playback, prepare_only
@@ -259,14 +261,17 @@ class CodexRunner(ModelRecovery, SessionControls):
             return  # Raw messages may include analysis; never publish them.
         if self.session_id and params.get('threadId') not in (None, self.session_id):
             return
-        if (method == 'turn/started' and self.require_exclusive and self.turn_active and not self.turn_id
+        if (method == 'turn/started' and (self.require_exclusive or self._native_event_timing)
+                and self.turn_active and not (self.turn_id or self._starting_turn_id)
                 and params.get('threadId') == self.session_id):
             self._starting_turn_id = (params.get('turn') or {}).get('id')
-        if method == 'turn/completed' and self.turn_id:
+        expected_turn = self.turn_id or self._starting_turn_id
+        if method == 'turn/completed':
             completed = (params.get('turn') or {}).get('id') or params.get('turnId')
-            if self.require_exclusive and (params.get('threadId') != self.session_id or completed != self.turn_id):
+            if (self.require_exclusive or self._native_event_timing) and (
+                    not expected_turn or params.get('threadId') != self.session_id or completed != expected_turn):
                 return
-            if completed and completed != self.turn_id:
+            if expected_turn and completed and completed != expected_turn:
                 return
         self._network_event(method, params)
         # 不记录 reasoning 正文或摘要；公开消息和结构化用量可以用于 HUD。
@@ -301,6 +306,9 @@ class CodexRunner(ModelRecovery, SessionControls):
                     self.metrics.set_thought(latest)
                 self._last_public = time.monotonic()
         elif method in ("item/started", "item/completed"):
+            if self._native_event_timing:
+                from .codex_native import time_native_item
+                time_native_item(self, method, params)
             if method == "item/completed":
                 from .codex_native import complete_native_item
                 if complete_native_item(self, item):
@@ -1305,6 +1313,7 @@ class CodexRunner(ModelRecovery, SessionControls):
             raise
         finally:
             primary = sys.exception()
+            self.turn_active = False
             cleanup_errors = []
             try:
                 self.metrics.finish_wall_budget()

@@ -76,7 +76,9 @@ async def native_tool_hook(runner, data):
                 return _denied('本次只开放受限时控制的前台程序，不支持 PTY；本次未执行。')
             if arguments.get('login') not in (None, False):
                 return _denied('原生程序使用非登录 shell，请省略 login 或设为 false；本次未执行。')
-        runner.metrics.add(tool_calls=1)
+        event_timing = getattr(runner, '_native_event_timing', False)
+        if not event_timing:
+            runner.metrics.add(tool_calls=1)
         from .tool_gate import decide_tool
         canonical = {'Bash': 'Bash', 'apply_patch': 'Write', 'view_image': 'Read'}[name]
         # PreToolUse additionalContext 是否进入模型无法确认：提醒不在这里确认送达，
@@ -89,8 +91,9 @@ async def native_tool_hook(runner, data):
                 offer(turn)
             decision = {**decision, 'timeout_s': _timeout(runner.cfg, arguments)}
             detail = arguments.get('description') or arguments.get('command') or arguments.get('path') or ''
-            runner.metrics.tool_begin(ident, game_tool=False,
-                                      label=name + (' · ' + ' '.join(str(detail).split())[:120] if detail else ''))
+            if not event_timing:
+                runner.metrics.tool_begin(ident, game_tool=False,
+                                          label=name + (' · ' + ' '.join(str(detail).split())[:120] if detail else ''))
             if runner.playback and canonical == 'Bash':
                 runner.playback.note_tool_use(ident, ident, 'Bash', arguments)
         calls[ident] = {'name': name, 'turn': turn, 'decision': decision,
@@ -113,7 +116,8 @@ def finish_native_call(runner, ident, *, observe_file=True):
     if not call or not call['running']:
         return False
     call['running'] = False
-    runner.metrics.tool_end(ident)
+    if not getattr(runner, '_native_event_timing', False):
+        runner.metrics.tool_end(ident)
     if runner.playback and call.get('canonical', call['name']) == 'Bash':
         runner.playback.note_tool_result(ident)
     notes = getattr(getattr(runner, 'native_session', runner.session), 'note_reminders', None)
@@ -123,6 +127,34 @@ def finish_native_call(runner, ident, *, observe_file=True):
 
 
 NATIVE_ITEMS = {'commandExecution': 'Bash', 'fileChange': 'apply_patch', 'imageView': 'view_image'}
+HOST_TOOLS = {**NATIVE_ITEMS, 'commandExecution': 'Shell', 'mcpToolCall': 'MCP', 'webSearch': 'web_search',
+              'imageGeneration': 'image_generation', 'collabToolCall': '子代理',
+              'collabAgentToolCall': '子代理', 'sleep': 'sleep'}
+
+
+def time_native_item(runner, method, params):
+    """Host app-server events own timing; these tools need not use our hooks."""
+    turn = runner.turn_id or runner._starting_turn_id
+    if not (runner.turn_active and turn and params.get('threadId') == runner.session_id
+            and params.get('turnId') == turn and not runner.turn_done.is_set()):
+        return
+    item = params.get('item') or {}
+    ident, name = item.get('id'), HOST_TOOLS.get(item.get('type'))
+    if not isinstance(ident, str) or not ident or not name:
+        return
+    calls = runner._native_timed_items
+    timing_id = f'native:{turn}:{ident}'
+    if ident not in calls:
+        if not runner.metrics.count_tool_in_turn():
+            return
+        if method == 'item/started':
+            runner.metrics.tool_begin(timing_id, label=name, only_in_turn=True)
+            calls[ident] = timing_id
+            return
+    if method == 'item/completed':
+        if active := calls.get(ident):
+            runner.metrics.tool_end(active)
+        calls[ident] = None  # Ignore duplicate delivery and a late start.
 
 
 def complete_native_item(runner, item):
@@ -140,9 +172,15 @@ def complete_native_item(runner, item):
 
 def finish_native_tools(runner):
     """Balance timing if interruption/shutdown prevents native PostToolUse delivery."""
+    if getattr(runner, '_native_event_timing', False):
+        for call in runner._native_timed_items.values():
+            if call:
+                runner.metrics.tool_end(call)
+        runner._native_timed_items.clear()
     for ident, call in runner.__dict__.get('_native_tool_calls', {}).items():
         if call['running']:
             call['running'] = False
-            runner.metrics.tool_end(ident)
+            if not getattr(runner, '_native_event_timing', False):
+                runner.metrics.tool_end(ident)
             if runner.playback and call.get('canonical', call['name']) == 'Bash':
                 runner.playback.note_tool_result(ident)

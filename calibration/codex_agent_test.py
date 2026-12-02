@@ -98,6 +98,85 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.runner.fatal)
         self.assertFalse(self.runner.turn_done.is_set())
 
+    def test_host_native_stream_times_overlapping_tools_once(self):
+        self.cfg.environment = 'host'
+        with (patch('orchestrator.metrics.time.monotonic', return_value=100) as clock,
+              patch('orchestrator.metrics.time.time', side_effect=lambda: clock.return_value + 1000)):
+            metrics = Metrics(self.root / 'host-metrics.json', 'native-test', 'test-model', 'medium', 600)
+            runner = CodexRunner(self.cfg, self.root, None, metrics, None)
+            runner.session_id, runner.turn_active = 'session', True
+            metrics.update(status='thinking', tool_calls=0)
+            metrics.turn_begin()
+            runner._event('turn/completed', {'threadId': 'session', 'turn': {'id': 'old-turn', 'status': 'completed'}})
+            self.assertFalse(runner.turn_done.is_set())
+            runner._event('turn/started', {'threadId': 'session', 'turn': {'id': 'turn'}})
+
+            def event(phase, ident, kind='commandExecution', turn='turn'):
+                runner._event(f'item/{phase}', {'threadId': 'session', 'turnId': turn,
+                                                'item': {'id': ident, 'type': kind}})
+
+            clock.return_value = 102
+            event('started', 'shell')  # Identity already available from the start event, before the RPC reply.
+            runner._event('turn/completed', {'threadId': 'session', 'turn': {'id': 'old-turn', 'status': 'completed'}})
+            self.assertFalse(runner.turn_done.is_set())
+            runner.turn_id = 'turn'
+            event('started', 'shell')
+            event('started', 'previous', turn='old-turn')
+            event('started', 'manual', kind='dynamicToolCall')
+            self.assertEqual(metrics.state.tool_call, 'Shell')
+            self.assertEqual(metrics.state.status, 'tool')
+            clock.return_value = 104
+            event('started', 'patch', kind='fileChange')
+            clock.return_value = 106
+            event('completed', 'shell')
+            event('started', 'shell')  # A stale repeat cannot reopen or increase the count.
+            self.assertEqual(metrics.state.tool_call, 'apply_patch')
+            clock.return_value = 109
+            runner._event('turn/completed', {'threadId': 'session', 'turn': {'id': 'turn', 'status': 'interrupted'}})
+            self.assertEqual(metrics.state.thinking_s, 2)
+            self.assertEqual(metrics.state.tool_s, 7)
+            self.assertEqual(metrics.state.tool_calls, 2)
+            self.assertFalse(metrics.tools_running)
+            self.assertEqual(metrics.state.tool_call, '')
+
+            metrics.turn_end()
+            metrics.turn_begin()
+            runner.turn_id = 'other'
+            runner.turn_done.clear()
+            metrics.tool_begin('game', game_tool=True)
+            event('started', 'shell', turn='other')
+            clock.return_value = 111
+            event('completed', 'shell', turn='other')
+            clock.return_value = 114
+            metrics.add(play_game_s=4)
+            metrics.tool_end('game')
+            self.assertEqual(metrics.state.tool_s, 8)  # 5 seconds total, including 4 seconds of game advance.
+
+            metrics.tool_begin('game', game_tool=True)
+            event('started', 'parallel', kind='collabAgentToolCall', turn='other')
+            clock.return_value = 119
+            metrics.add(play_game_s=4)
+            metrics.update(status='thinking')  # An act returned while the native tool is still running.
+            metrics.tool_end('game')
+            hud = json.loads((self.root / 'host-metrics.json').read_text(encoding='utf-8'))
+            self.assertEqual(hud['activity_status'], 'tool')
+            self.assertEqual(hud['tool_call'], '子代理')
+            self.assertEqual(hud['tool_s'] + 1119 - hud['thinking_since_wall'], 9)
+            metrics.pause(status='paused')
+            self.assertEqual(metrics.state.tool_call, '')
+            previous_count = metrics.state.tool_calls
+            event('completed', 'parallel', kind='collabAgentToolCall', turn='other')
+            event('started', 'late-start', turn='other')
+            event('completed', 'late-only', turn='other')
+            self.assertEqual(metrics.state.tool_calls, previous_count)
+            self.assertEqual(metrics.state.tool_call, '')
+            self.assertFalse(metrics.tools_running)
+            self.assertEqual(metrics.state.tool_s, 9)
+            metrics.turn_begin()  # A user message may start a turn while play remains paused.
+            event('started', 'paused-chat-tool', turn='other')
+            self.assertEqual(metrics.state.tool_calls, previous_count)
+            self.assertEqual(metrics.state.tool_call, '')
+
     def file_result(self, offset=1, *, path='/kb/README.md', text=None, images=None):
         return {'kind': 'text', 'path': path,
                 'text': ('one' if offset == 1 else 'two') if text is None else text,

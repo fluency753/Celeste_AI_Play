@@ -366,13 +366,22 @@ class Metrics:
         head = f"{name} ×{len(labels)}" if len(names) == 1 else f"{name} 等 {len(labels)} 个"
         return f"{head} · {detail}" if detail else head
 
-    def tool_begin(self, tool_id: str, game_tool: bool = False, label: str = "") -> None:
+    def count_tool_in_turn(self) -> bool:
+        with self._lock:
+            if not self._in_turn or self._pause_start is not None:
+                return False
+            self.state.tool_calls = (self.state.tool_calls or 0) + 1
+            self._write_locked()
+            return True
+
+    def tool_begin(self, tool_id: str, game_tool: bool = False, label: str = "", *, only_in_turn=False) -> None:
         """输出流里出现一次工具调用。容器工具（Bash 等）把状态切成"运行工具"；游戏工具的状态由游戏会话设置。
         label 是给 HUD 看的"调用工具"一栏（工具名与说明）。"""
         with self._lock:
-            if tool_id in self._tools:
+            if tool_id in self._tools or (only_in_turn and (not self._in_turn or self._pause_start is not None)):
                 return
-            self._flush_locked()
+            if not self._tools:
+                self._flush_locked()
             self.timing.tool_begin(tool_id, label, game_tool, self.timing.clock(),
                                    self.state.thinking_s, self.playing)
             self._tools.add(tool_id)
@@ -389,7 +398,8 @@ class Metrics:
         with self._lock:
             if tool_id not in self._tools:
                 return
-            self._flush_locked()
+            if len(self._tools) == 1:
+                self._flush_locked()
             self.timing.tool_end(tool_id, self.timing.clock(), self.state.thinking_s)
             self._tools.discard(tool_id)
             self._tool_labels.pop(tool_id, None)
@@ -459,6 +469,8 @@ class Metrics:
                 self._pause_start = start
             self._in_turn = False
             self._tools.clear()
+            self._tool_labels.clear()
+            self.state.tool_call = self.state.tool_status = ''
             now = time.time()
             if self.state.status != status:
                 self.state.phase_since_wall = now
@@ -644,6 +656,13 @@ class Metrics:
     def _snapshot_locked(self):
         data = asdict(self.state)
         data['activity_status'] = self.state.status
+        if self._in_turn and self._tools and self._pause_start is None and self.state.status == 'thinking':
+            data['activity_status'] = data['status'] = 'tool'
+        if data['activity_status'] == 'tool' and self._in_turn and self._tools:
+            # HUDs extrapolate this segment from the wall anchor. Game movement
+            # already reported since that anchor belongs to the separate clock.
+            game = self.state.play_game_s + self.state.auto_game_s + self.state.replay_act_s
+            data['thinking_since_wall'] += max(0.0, game - self._seg_game)
         if (self.state.network_retrying and self._in_turn and self._pause_start is None
                 and self.state.status not in ('done', 'stopped', 'paused', 'chat_idle')):
             data['status'] = 'net_wait'
