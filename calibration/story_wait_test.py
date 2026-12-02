@@ -1296,6 +1296,40 @@ class StoryWaitTests(unittest.TestCase):
         with self.assertRaisesRegex(ActError, 'transition_input'):
             self.session.act(['40,R'], '无效取值', None, transition_input='auto')
 
+    def test_plan_transition_input_hands_back_during_the_entry_animation(self):
+        """转场走完后的入场、落地动画（不可操作、不在剧情里）：plan 不代为推进，hold 照旧推进到可操作。"""
+        def after(client, inputs):
+            # 桥接把 IntroJump 等入场动画报告成剧情播放中（player_intro_animation），智能体模式的自动推进会一直看到可操作。
+            if 40 <= client.frames < 75:
+                client.obs['controllable'] = False
+                client.obs['level'].update(room='next', transitioning=False)
+                client.obs['player'].update(state='IntroJump', inControl=False)
+                client.obs['storyPlaybackState'] = {'state': 'playing', 'source': 'player_intro_animation'}
+            elif client.frames >= 75:
+                client.obs['controllable'] = True
+                client.obs['player'].update(state='Normal', inControl=True)
+                client.obs.pop('storyPlaybackState', None)
+
+        bridge = StoryBridge(observation(controllable=True, cutscene=False), after)
+        self.session.client = bridge
+        self.session.last_obs = copy.deepcopy(bridge.obs)
+        result = self.session.act(['40,R'], '落地动画里按暂停', None, transition_input='plan')
+        self.assertEqual(bridge.steps, [['40,R']])
+        self.assertEqual(result.auto_frames, 0)
+        self.assertFalse(self.session.last_obs['controllable'])
+        self.assertIn('落地动画', '\n'.join(result.auto_notes))
+
+        # 下一次 act 从不可操作的这几帧接着走，计划里的按键原样执行。
+        result = self.session.act(['1,P'], '暂停', None, transition_input='plan')
+        self.assertEqual(bridge.steps, [['40,R'], ['1,P']])
+
+        held = StoryBridge(observation(controllable=True, cutscene=False), after)
+        self.session.client = held
+        self.session.last_obs = copy.deepcopy(held.obs)
+        self.session.act(['40,R'], '默认交给主控', None)
+        self.assertTrue(held.obs['controllable'])
+        self.assertGreater(len(held.steps), 1)
+
     def test_plan_transition_input_reaches_the_tool(self):
         def after(client, inputs):
             if client.frames >= 40:

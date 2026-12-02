@@ -123,6 +123,33 @@ class TasTargetTests(unittest.TestCase):
         self.assertEqual(state['navigation_remaining'], [[1, 0, None]])
         self.assertFalse(state['piece_pending'])
 
+    def test_goto_room_explains_a_pending_switch_and_core_numbering_is_spelled_out(self):
+        session, _, _ = self.tas_session()
+        session.switch_target(3)
+        with self.assertRaisesRegex(ActError, '还没从选章界面进入'):
+            session.goto_room('a-00')
+        session.switch_target(1)
+        session._pending_complete = True
+        with self.assertRaisesRegex(ActError, '等主控核验'):
+            session.goto_room('1')
+        session._pending_complete = False
+        with self.assertRaisesRegex(ActError, '核心 9'):
+            session.switch_target(8)
+
+    def test_verified_completion_tells_the_agent_what_was_recorded(self):
+        session, _, _ = self.tas_session()
+        panel = {'scene': 'Overworld', 'menu': {'current': 'OuiChapterPanel', 'panelReady': False}}
+        session._pending_complete = True
+        note = session._completion_panel_note(panel)
+        self.assertIn('等主控核验', note)
+        self.assertNotIn('已登记', note)
+        session._pending_complete = False
+        session.metrics.update(chapter=CITY)
+        session._chapter_complete(timed_ticks=335750000)
+        notes = session._take_detour_notes()
+        self.assertTrue(any('主控已核验这次通关并写进分段成绩' in n and '1975 帧' in n and '共' not in n for n in notes), notes)
+        self.assertEqual(session.metrics.state.splits[-1]['ticks'], 335750000)
+
     def test_invalid_or_disabled_switches_change_nothing(self):
         session, _, _ = self.tas_session()
         for chapter, side in ((0, 'B'), (10, 'B'), (8, 'A'), (11, 'A'), ('不存在', 'A'), (2, 'D')):

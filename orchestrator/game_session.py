@@ -24,7 +24,7 @@ from .detour import OFFICIAL_MAPS, enabled as detour_enabled, map_label
 from .execution import execution_environment, workspace_capabilities, workspace_reference
 from .collision_snapshot import current_collision, collision_summary
 from .collision_view import render_collision_view
-from .observation import enrich_obs, fmt_ticks, skip_opportunity_hint
+from .observation import chapter_label, enrich_obs, fmt_ticks, skip_opportunity_hint
 from .goals import GoalManager
 from .modes import act_frame_cap, act_frame_min, is_explore
 from .token_menu import TokenMenu, TokenMenuBoundary
@@ -177,6 +177,7 @@ def room_transition_pending(obs: dict) -> bool:
             and not story_pending(obs) and not story_decision(obs))
 
 PROGRESS_EVERY = 6                   # 执行中每 6 帧（0.1 秒）推送一次进度给 HUD
+TICKS_PER_FRAME = 170_000              # 游戏每帧按 TimeSpan.FromSeconds(1/60) 计时，取整到 17 毫秒
 
 # 自动重试：计划文件里声明重算程序，死亡或偏离预期时由主控在零网络沙箱里运行它，不唤醒大模型
 RETRY_REASONS = {"death", "deviate", "done"}
@@ -2045,6 +2046,12 @@ class GameSession:
                 handed = True
                 notes.append('换房转场还没走完，本次按键已用完。按 transition_input="plan" 的约定，主控没有按住出房那一帧的键代为推进；'
                              '请继续用 act 提供转场剩余帧的按键。')
+            elif plan_transitions and idle_uncontrolled(obs):
+                # 换房后的入场、落地动画（IntroJump 等）这类"不可操作又不在剧情里"的状态：计划自己决定这几帧怎么走
+                # （例如在落地动画里按暂停），主控不代为推进到可操作。
+                handed = True
+                notes.append('Madeline 还不能操作（例如换房后的入场或落地动画），本次按键已用完。按 transition_input="plan" 的约定，'
+                             '主控没有代为推进到可操作；这几帧可以按暂停，也可以继续用 act 提供空帧走完。')
             if not handed and not respawn_handover and not result.get('map_task_fault') and result['stop'] not in BLOCK_STOPS | {'native_transition', 'map_task_boundary'} and plan.input_format != 'celeste_tas' and not self.done and (self.cfg.cutscene_mode == 'agent' or not self.chapter_finished) and not self.goals.stop_motion.is_set() and (not self._agent_controls(obs)
                     or story_pending(obs)):
                 obs, image, auto_frames, more = self._auto_advance(obs, image)
@@ -3125,8 +3132,16 @@ class GameSession:
         with self.lock:
             if self.speedrun_recording_uncertain:
                 raise ActError('开录状态待核验，未发送换房操作。')
-            if self.done or self.goals.stop_motion.is_set() or self._pending_complete or self.chapter_finished:
-                raise ActError('任务已停止或正在确认有效通关，未发送操作。')
+            if self.done or self.goals.stop_motion.is_set():
+                raise ActError('任务已停止，未发送操作。')
+            if self._pending_complete:
+                raise ActError('这次有效通关还在等主控核验（回到选章地图后核验并写进分段成绩），未发送操作。')
+            if self.chapter_finished:
+                target = self.navigation.target
+                if getattr(self, '_target_switch_pending', False) and target is not None:
+                    raise ActError(f'目标已切换为{self._piece_place(target)}，还没从选章界面进入：先进入新目标的章首，'
+                                   '主控确认入场后才能用 goto_room，未发送操作。')
+                raise ActError('这一截已完成，进入下一截后才能用 goto_room，未发送操作。')
             if not self._requires_single_run() or not permissions_for(self.cfg).restart_chapter:
                 raise ActError('此工具需要整章速通和重启章节权限，未发送操作。')
             self._require_reload_observation()
@@ -3222,7 +3237,8 @@ class GameSession:
             raise ActError(f'章节无效：{exc}') from exc
         side = str(side or 'A').strip().upper()
         if number not in CHAPTER_SIDS or number == 8:
-            raise ActError('章节须为官方章节编号 0～7、9、10（终章只有剧情，不能作为速通目标），未切换。')
+            raise ActError('章节须为本项目的官方章节编号：序章 0，第一至第七章 1～7，核心 9，告别 10；'
+                          '8 是只有剧情的尾声，不能作为速通目标（人类 TAS 文件里的 8A/8B/8C 是核心，对应这里的 9），未切换。')
         if side not in SIDES or (side != 'A' and number not in SIDE_CHAPTERS):
             raise ActError(f'{chapter_name_by_id(number)}没有 {side} 面，未切换。')
         target = Piece(number, side=side)
@@ -3837,10 +3853,10 @@ class GameSession:
         if (self.cfg.cutscene_mode == 'agent' and self._pending_complete and not self.done
                 and self._at_chapter_menu(obs) and not self._at_chapter_select(obs)):
             if obs.get('saving'):
-                return '章节成绩已登记，当前在章节面板，游戏仍在保存。保存结束后用 observe 核对结算状态。'
+                return '通关已记下，等主控核验（回到选章地图后核验并写进分段成绩）；当前在章节面板，游戏仍在保存。保存结束后用 observe 核对结算状态。'
             if obs['menu'].get('panelReady') is False:
-                return '章节成绩已登记。章节面板还在播放动画，请用 act 推进空帧，面板就绪后再返回选章地图。'
-            return ('章节成绩已登记，当前仍在章节面板，主控正在等待结算核验。'
+                return '通关已记下，等主控核验（回到选章地图后核验并写进分段成绩）。章节面板还在播放动画，请用 act 推进空帧，面板就绪后再返回选章地图。'
+            return ('通关已记下，等主控核验：当前仍在章节面板，还没写进分段成绩。'
                     '请用 act 短按 B 返回上一层并核对菜单。回到选章地图后由主控核验，再按本次任务范围收尾或换章。')
         return None
 
@@ -3869,6 +3885,8 @@ class GameSession:
                          else {'side': self.piece.side} if self.piece is not None and self.piece.side != 'A' else {})
         self.metrics.add_split(st.chapter, timed_ticks if timed_ticks is not None else self._plan_ticks(),
                                **self._split_range(), **split_options)
+        if self.cfg.cutscene_mode == 'agent' and getattr(self.cfg, 'completion_policy', 'stop') == 'continue':
+            self._add_detour_note(self._registered_split_note())
         if getattr(self.cfg, 'play_scope', 'chapter') == 'visited':
             if self.user_stopped or self.goals.immediate:
                 self._mark_done('目标达成')
@@ -3883,6 +3901,19 @@ class GameSession:
             self._ending_pending = True     # 用户的停止目标触发时照旧立即结束，片尾由 finish_at_results 收尾
         else:
             self._mark_done("章节完成")
+
+    def _registered_split_note(self) -> str:
+        """智能体自理结算、通关后继续时：告诉它主控已核验并写进分段成绩的这一条，以及本次运行已登记的全部分段。"""
+        def text(split: dict) -> str:
+            ticks = int(split.get('ticks') or 0)
+            label = chapter_label({'sid': split.get('chapter'), 'side': split.get('side') or 'A'})
+            clock = fmt_ticks(ticks).removeprefix('0:')
+            return f'{label} {clock}（{round(ticks / TICKS_PER_FRAME)} 帧）'
+        splits = list(self.metrics.state.splits or [])
+        if not splits:
+            return '主控已核验这次通关。'
+        return (f'主控已核验这次通关并写进分段成绩：{text(splits[-1])}。本次运行已登记 {len(splits)} 条：'
+                + '；'.join(text(split) for split in splits) + '。')
 
     def _finish_ending(self) -> tuple[dict, str | None, list[str]]:
         """（调用方持有连接锁）主控托管模式的最终章刚通关：在这次动作里跳过片尾剧情、确认结算并回到选章地图，
