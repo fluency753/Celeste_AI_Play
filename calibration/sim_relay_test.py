@@ -279,7 +279,7 @@ class RelayWorkerPreviewTests(unittest.TestCase):
         reader = io.BytesIO(json.dumps({'tree': {'keys': ['', 'R'], 'depth': 3, 'max_seconds': 300}}).encode() + b'\n')
         writer = io.BytesIO()
         printed = io.StringIO()
-        with patch.object(self.worker.signal, 'alarm'), patch('sys.stdout', printed):
+        with patch.object(self.worker.signal, 'alarm', create=True), patch('sys.stdout', printed):
             self.worker.simulate(process, reader, writer, threading.Lock(), [0, 0], None, 4096, show, 40)
         self.assertEqual(json.loads(sent[0]), {'tree': {'keys': ['', 'R'], 'depth': 3, 'max_seconds': 75}})
         self.assertEqual(json.loads(writer.getvalue()), reply)

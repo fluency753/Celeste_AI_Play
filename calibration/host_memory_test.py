@@ -89,6 +89,11 @@ class MonitorTests(unittest.TestCase):
 
 
 class ControllerTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)          # 后进先出：事件日志先关，再删目录（Windows 不能删打开着的文件）
+        self.root = Path(folder.name)
+
     def runner(self, root, limit):
         cfg = RunConfig(agent='test', save='test', model='sonnet', runtime='container',
                         knowledge_profile='full', sim=False)
@@ -102,9 +107,8 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         return runner, session
 
     async def test_heartbeat_publishes_and_reminds_without_pausing(self):
-        with tempfile.TemporaryDirectory() as folder, \
-             patch('orchestrator.host_memory.read_host_memory', return_value=reading(43.5)):
-            root = Path(folder)
+        root = self.root
+        with patch('orchestrator.host_memory.read_host_memory', return_value=reading(43.5)):
             runner, session = self.runner(root, 42)
             task = asyncio.create_task(runner._heartbeat())
             path = root / 'workspace' / 'game' / 'host_memory.json'
@@ -123,12 +127,10 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn('43.5 GB', (await decide_tool('Bash', session=session))['context'])
 
     async def test_no_limit_publishes_nothing(self):
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            runner, _ = self.runner(root, None)
-            self.assertIsNone(runner.host_memory)
-            runner._host_memory_tick()
-            self.assertFalse((root / 'workspace' / 'game' / 'host_memory.json').exists())
+        runner, _ = self.runner(self.root, None)
+        self.assertIsNone(runner.host_memory)
+        runner._host_memory_tick()
+        self.assertFalse((self.root / 'workspace' / 'game' / 'host_memory.json').exists())
 
 
 class SettingTests(unittest.TestCase):
