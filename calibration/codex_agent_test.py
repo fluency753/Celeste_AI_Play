@@ -154,9 +154,9 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
 
             metrics.tool_begin('game', game_tool=True)
             event('started', 'parallel', kind='collabAgentToolCall', turn='other')
+            metrics.update(status='executing')
             clock.return_value = 119
             metrics.add(play_game_s=4)
-            metrics.update(status='thinking')  # An act returned while the native tool is still running.
             metrics.tool_end('game')
             hud = json.loads((self.root / 'host-metrics.json').read_text(encoding='utf-8'))
             self.assertEqual(hud['activity_status'], 'tool')
@@ -176,6 +176,14 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
             event('started', 'paused-chat-tool', turn='other')
             self.assertEqual(metrics.state.tool_calls, previous_count)
             self.assertEqual(metrics.state.tool_call, '')
+            previous_thinking = metrics.state.thinking_s
+            clock.return_value = 149
+            metrics.resume(quota=False)
+            clock.return_value = 151
+            event('completed', 'paused-chat-tool', turn='other')
+            self.assertEqual(metrics.state.tool_calls, previous_count)
+            event('started', 'after-resume', turn='other')
+            self.assertEqual(metrics.state.thinking_s, previous_thinking + 2)
 
     def file_result(self, offset=1, *, path='/kb/README.md', text=None, images=None):
         return {'kind': 'text', 'path': path,

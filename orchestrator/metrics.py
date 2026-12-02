@@ -184,7 +184,7 @@ class Metrics:
         self._effort_reason = ""
         self._in_turn = False           # 智能体正在进行一轮（主控发出消息之后、这一轮结束之前）
         self.compacting = False
-        self._tools: set[str] = set()   # 正在运行的工具调用（tool_use 的编号）
+        self._tools: dict[str, bool] = {}   # 活动工具编号 → 是否为游戏工具
         self._tool_labels: dict[str, str] = {}   # 正在运行的工具调用 → HUD 上的说明
         self._seg_mark = time.monotonic()  # 上一次把时间结算进思考或工具的时刻
         self._seg_game = 0.0            # 那一刻的游戏推进时间累计
@@ -384,7 +384,7 @@ class Metrics:
                 self._flush_locked()
             self.timing.tool_begin(tool_id, label, game_tool, self.timing.clock(),
                                    self.state.thinking_s, self.playing)
-            self._tools.add(tool_id)
+            self._tools[tool_id] = game_tool
             if label:
                 self._tool_labels[tool_id] = label
             self.state.tool_call = self._tool_summary()
@@ -401,13 +401,17 @@ class Metrics:
             if len(self._tools) == 1:
                 self._flush_locked()
             self.timing.tool_end(tool_id, self.timing.clock(), self.state.thinking_s)
-            self._tools.discard(tool_id)
+            game_tool = self._tools.pop(tool_id)
             self._tool_labels.pop(tool_id, None)
             self.state.tool_call = self._tool_summary()
             if not self._tools:
                 self.state.tool_status = ""
             if not self._tools and (self.playing or self.kb_done) and self.state.status in ("tool", "executing", "auto", "retrying"):
                 self.state.status = "thinking"
+                self.state.phase_since_wall = time.time()
+            elif (game_tool and self._tools and not any(self._tools.values()) and (self.playing or self.kb_done)
+                  and self.state.status in ("executing", "auto", "retrying")):
+                self.state.status = "tool"
                 self.state.phase_since_wall = time.time()
             self._write_locked()
 
@@ -485,6 +489,7 @@ class Metrics:
                 return 0.0
             self.timing.resume()
             waited = time.monotonic() - self._pause_start
+            self._flush_locked()
             self._paused += waited
             self._pause_start = None
             if net:

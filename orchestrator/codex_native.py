@@ -146,6 +146,7 @@ def time_native_item(runner, method, params):
     timing_id = f'native:{turn}:{ident}'
     if ident not in calls:
         if not runner.metrics.count_tool_in_turn():
+            calls[ident] = None
             return
         if method == 'item/started':
             runner.metrics.tool_begin(timing_id, label=name, only_in_turn=True)
