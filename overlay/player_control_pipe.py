@@ -6,13 +6,16 @@ import threading
 from orchestrator.control import RunControl
 
 
-def serve(run_dir, requests, replies, ready=None):
+def serve(run_dir, requests, replies, ready=None, restored=None):
     control = RunControl(run_dir)
     for line in requests:
         try:
             request = json.loads(line)
             if request == {'ready': True} and ready is not None:
                 ready.set()
+                continue
+            if request == {'restored': True} and restored is not None:
+                restored.set()
                 continue
             run, kind, text = request
             if run != str(run_dir) or not control.snapshot()['connected']:
@@ -33,8 +36,14 @@ class HudControlClient:
         self.lock = threading.Lock()
 
     def announce_ready(self):
+        self._announce('ready')
+
+    def announce_restored(self):
+        self._announce('restored')
+
+    def _announce(self, key):
         with self.lock:
-            self.requests.write('{"ready":true}\n')
+            self.requests.write(json.dumps({key: True}) + '\n')
             self.requests.flush()
 
     def submit(self, run, kind, text):

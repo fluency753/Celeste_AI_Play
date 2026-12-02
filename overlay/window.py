@@ -1,4 +1,4 @@
-"""独立 HUD 窗口（Windows）：无边框，可拖动、缩放、最小化、关闭和切换置顶。
+"""独立 HUD 窗口（Windows）：无边框，可拖动、缩放、隐藏和切换置顶。
 位置与大小独立保存；不根据游戏窗口的位置或可见性改变显示。
 
 用法（仓库根目录；未指定地址时自动选择当前会话的 HUD 服务）：
@@ -7,7 +7,7 @@
 
 窗口未开且服务不存在时只启动 HUD 服务；已有窗口则恢复并保留原地址。
 
-主控运行时会自动启动它（--no-hud-window 关闭）。最小化和关闭窗口都隐藏到托盘，任务栏保持隐藏；双击红色 AI 图标恢复窗口。彻底退出请用托盘菜单“退出 HUD”。
+主控运行时会自动启动它（--no-hud-window 关闭）。关闭窗口会隐藏到托盘，双击红色 AI 图标恢复。彻底退出请用托盘菜单“退出 HUD”。
 
 需要 pywebview（pip install pywebview，使用系统自带的 WebView2）。
 """
@@ -21,7 +21,8 @@ import threading
 import time
 from .layout import Layout
 from .placement import PlacementAPI, MIN_HEIGHT, DEFAULT_HEIGHT
-from .hud_startup import HUD_TITLE, HudInstance, current_hud_url, find_hud_window
+from .hud_startup import (HUD_TITLE, PRIVATE_HUD_LAUNCH, PRIVATE_HUD_WINDOW, HudInstance, current_hud_url,
+                          find_hud_window, request_existing_hud)
 
 GWL_EXSTYLE = -20
 WS_EX_TOPMOST = 0x00000008
@@ -189,8 +190,8 @@ def make_tray_icon():
 
 
 class TrayControl:
-    """任务栏隐藏时，托盘提供恢复、最小化、置顶和关闭入口。"""
-    def __init__(self, window, placement, *, allow_exit=True):
+    """托盘提供显示、隐藏、置顶和退出。"""
+    def __init__(self, window, placement):
         from System import Action
         from System.Drawing import Color, SystemIcons
         from System.Windows.Forms import NotifyIcon, ContextMenuStrip, ToolStripMenuItem
@@ -202,15 +203,13 @@ class TrayControl:
             self.menu.ForeColor = Color.White
             self.pin = ToolStripMenuItem("置顶")
             self.pin.Checked = placement._topmost
-            for label, command in (("显示 HUD", "restore"), ("最小化", "minimize")):
+            for label, command in (("显示 HUD", "restore"), ("隐藏 HUD", "close")):
                 item = ToolStripMenuItem(label)
                 item.Click += lambda *_, command=command: self.commands.put(command)
                 self.menu.Items.Add(item)
             self.pin.Click += lambda *_: self.commands.put("pin")
             self.menu.Items.Add(self.pin)
             for label, command in (("恢复默认位置和大小", "reset"), ("退出 HUD", "quit")):
-                if command == 'quit' and not allow_exit:
-                    continue
                 item = ToolStripMenuItem(label)
                 item.Click += lambda *_, command=command: self.commands.put(command)
                 self.menu.Items.Add(item)
@@ -269,14 +268,13 @@ def manage(window, args) -> None:
     user32.SetWindowPos(hwnd, 0, *target, SWP_NOACTIVATE | SWP_NOOWNERZORDER | 0x0004)
     saved_rect = client_rect(user32, hwnd) or target
     layout.save_window(saved_rect, placement._topmost)
-    control = getattr(args, 'control', None)
-    tray = TrayControl(window, placement, allow_exit=control is None)
+    tray = TrayControl(window, placement)
     hidden = False
     saved_at = 0.0
-    print("[hud] 独立窗口已就绪：显示、最小化和置顶均由用户控制", flush=True)
+    print("[hud] 独立窗口已就绪：显示、隐藏和置顶均由用户控制", flush=True)
     while user32.IsWindow(hwnd):
         if getattr(args, 'instance', None) and args.instance.wake_requested():
-            placement._commands.put('restore')
+            placement._commands.put('wake')
         while not placement._commands.empty():
             command = placement._commands.get_nowait()
             if command == 'quit':
@@ -287,7 +285,7 @@ def manage(window, args) -> None:
                 placement._quitting = True
                 window.destroy()
                 return
-            elif command in ('minimize', 'close'):
+            elif command == 'close':
                 if not hidden and not user32.IsIconic(hwnd):
                     current = client_rect(user32, hwnd)
                     if current:
@@ -296,10 +294,12 @@ def manage(window, args) -> None:
                 # the desktop when minimized. Keep its normal geometry and hide it.
                 window.hide()
                 hidden = True
-            elif command == 'restore':
+            elif command in ('restore', 'wake'):
                 window.show()
                 window.restore()
                 hidden = False
+                if command == 'wake' and (control := getattr(args, 'control', None)) is not None:
+                    control.announce_restored()
             elif command == 'pin':
                 placement._topmost = not placement._topmost
                 window.on_top = placement._topmost
@@ -345,7 +345,13 @@ def main() -> int:
         sys.stdout.reconfigure(encoding='utf-8')
         args.control = HudControlClient(sys.stdout, sys.stdin)
         sys.stdout = sys.stderr
-        return open_window(args)
+        with HudInstance(scope=PRIVATE_HUD_WINDOW) as instance:
+            if not instance.is_owner:
+                raise RuntimeError('已有专用 HUD 窗口。')
+            args.instance = instance
+            return open_window(args)
+    if not args.url and request_existing_hud(PRIVATE_HUD_LAUNCH):
+        return 0
     with HudInstance() as instance:
         if not instance.is_owner:
             instance.request_restore()

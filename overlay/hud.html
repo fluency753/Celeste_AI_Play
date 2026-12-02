@@ -184,7 +184,7 @@
 </head>
 <body>
 <div class="card hidden" id="card">
-  <div class="window-bar"><span class="caption">HUD</span><button id="windowPin" type="button" aria-label="切换窗口置顶" aria-pressed="true" title="取消置顶">置顶</button><button id="windowMinimize" type="button" aria-label="最小化到托盘" title="最小化到托盘；双击右下角红色 AI 图标恢复">−</button><button id="windowClose" type="button" aria-label="隐藏到托盘" title="隐藏到托盘；双击红色 AI 图标重新打开">×</button></div>
+  <div class="window-bar"><span class="caption">HUD</span><button id="windowPin" type="button" aria-label="切换窗口置顶" aria-pressed="true" title="取消置顶">置顶</button><button id="windowClose" type="button" aria-label="隐藏到托盘" title="隐藏到托盘；双击红色 AI 图标重新打开">×</button></div>
   <div class="bar-left" id="theme"></div>
   <div class="head">
     <span class="name" id="name">—</span>
@@ -289,7 +289,7 @@
 <script>
 "use strict";
 const params = new URLSearchParams(location.search);
-const PAGE_VERSION = 83;   // 与 configs/hud.json 的 page_version 一致（calibration/mod_hud_test.py 检查）
+const PAGE_VERSION = 84;   // 与 configs/hud.json 的 page_version 一致（calibration/mod_hud_test.py 检查）
 const UNLIMITED_BUDGET_MINUTES = 999999;   // 现实时间上限不小于它时剩余预算显示“不限”（与 overlay/modhud.py 一致）
 const OBS_SURFACE = params.get('surface') === 'obs';
 window.addEventListener('pywebviewready', () => window.pywebview?.api?.player_ready?.());
@@ -1204,7 +1204,7 @@ function initInteractiveHud() {
     $('windowPin').setAttribute('aria-pressed',String(pinned));
     $('windowPin').title=pinned?'取消置顶':'将 HUD 保持在最前';
   });
-  for (const [id,action] of [['windowPin','pin'],['windowMinimize','minimize'],['windowClose','close']]) {
+  for (const [id,action] of [['windowPin','pin'],['windowClose','close']]) {
     $(id).onclick=()=>window.pywebview?.api.window_action(action);
   }
   for (const handle of document.querySelectorAll('[data-resize]')) {

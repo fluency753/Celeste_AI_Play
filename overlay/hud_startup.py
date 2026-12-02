@@ -14,6 +14,36 @@ from orchestrator.session_store import load_json
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PORTS = (47790, 47792)
 HUD_TITLE = 'Celeste AI HUD'
+PRIVATE_HUD_LAUNCH = 'private-launch'
+PRIVATE_HUD_WINDOW = 'private-window'
+
+
+def _instance_name(root, scope):
+    digest = hashlib.sha256(str(root.resolve()).casefold().encode('utf-8')).hexdigest()[:20]
+    return f'Local\\CelesteAIHud-{digest}' + (f'-{scope}' if scope else '')
+
+
+def request_existing_hud(scope, *, root=ROOT):
+    """Signal a same-checkout HUD owner without creating a new one."""
+    factory = getattr(ctypes, 'WinDLL', None)
+    if factory is None:
+        return False
+    kernel = factory('kernel32', use_last_error=True)
+    kernel.OpenEventW.argtypes = [wt.DWORD, wt.BOOL, wt.LPCWSTR]
+    kernel.OpenEventW.restype = wt.HANDLE
+    kernel.SetEvent.argtypes = [wt.HANDLE]
+    kernel.CloseHandle.argtypes = [wt.HANDLE]
+    event = kernel.OpenEventW(0x0002, False, _instance_name(root, scope) + '-restore')  # EVENT_MODIFY_STATE
+    if not event:
+        if ctypes.get_last_error() == 2:  # ERROR_FILE_NOT_FOUND
+            return False
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        if not kernel.SetEvent(event):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return True
+    finally:
+        kernel.CloseHandle(event)
 
 
 def find_hud_window(title=None):
@@ -118,8 +148,8 @@ def current_hud_url(root=ROOT):
 
 class HudInstance:
     """The owner keeps both handles; a second opener only signals its restore queue."""
-    def __init__(self, *, root=ROOT):
-        scope = hashlib.sha256(str(root.resolve()).casefold().encode('utf-8')).hexdigest()[:20]
+    def __init__(self, *, root=ROOT, scope=''):
+        name = _instance_name(root, scope)
         self.kernel = ctypes.WinDLL('kernel32', use_last_error=True)
         self.kernel.CreateEventW.argtypes = [ctypes.c_void_p, wt.BOOL, wt.BOOL, wt.LPCWSTR]
         self.kernel.CreateEventW.restype = wt.HANDLE
@@ -132,11 +162,11 @@ class HudInstance:
         self.kernel.CloseHandle.argtypes = [wt.HANDLE]
         self.event = self.mutex = None
         try:
-            self.event = self.kernel.CreateEventW(None, False, False, f'Local\\CelesteAIHud-{scope}-restore')
+            self.event = self.kernel.CreateEventW(None, False, False, name + '-restore')
             if not self.event:
                 raise ctypes.WinError(ctypes.get_last_error())
             ctypes.set_last_error(0)
-            self.mutex = self.kernel.CreateMutexW(None, False, f'Local\\CelesteAIHud-{scope}')
+            self.mutex = self.kernel.CreateMutexW(None, False, name)
             already_exists = ctypes.get_last_error() == 183
             if not self.mutex:
                 raise ctypes.WinError(ctypes.get_last_error())

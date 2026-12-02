@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from overlay.window import main, manage, retain_tray_on_close
 from overlay.placement import PlacementAPI
 from overlay.layout import Layout
@@ -33,12 +33,12 @@ class WindowTests(unittest.TestCase):
         before_load.__iadd__.assert_called_once()
         webview.start.assert_called_once()
 
-    def run_window(self, commands=(), minimized=False, visible_again=False, layout=None, on_sleep=None):
+    def run_window(self, commands=(), minimized=False, visible_again=False, layout=None, on_sleep=None, control=None):
         user=MagicMock();user.IsWindow.side_effect=[True,True,False];user.IsIconic.return_value=minimized
         user.IsWindowVisible.side_effect=[False,visible_again]
         window=MagicMock();placement=PlacementAPI();placement._window=window
         for command in commands:placement._commands.put(command)
-        args=SimpleNamespace(placement=placement,interval=.25)
+        args=SimpleNamespace(placement=placement,interval=.25,control=control)
         rect=(500,100,420,760)
         if layout is None:
             layout=MagicMock();layout.topmost=True;layout.window_target.return_value=rect
@@ -60,7 +60,7 @@ class WindowTests(unittest.TestCase):
             with patch('pathlib.Path.replace', side_effect=PermissionError('locked layout')), \
                  self.assertLogs('overlay.layout', level='WARNING') as logs:
                 _, window, placement, _, _ = self.run_window(
-                    ['pin', 'minimize', 'restore', 'reset'], layout=layout,
+                    ['pin', 'close', 'restore', 'reset'], layout=layout,
                     on_sleep=lambda p: p._commands.put('quit'))
             self.assertGreaterEqual(len(logs.output), 6)
             window.hide.assert_called_once()
@@ -82,8 +82,8 @@ class WindowTests(unittest.TestCase):
         window.minimize.assert_not_called()
         window.restore.assert_not_called()
 
-    def test_user_controls_pin_minimize_restore_and_quit(self):
-        user,window,placement,layout,tray=self.run_window(['pin','minimize','restore','quit'])
+    def test_user_controls_pin_hide_restore_and_quit(self):
+        user,window,placement,layout,tray=self.run_window(['pin','close','restore','quit'])
         self.assertFalse(window.on_top)
         self.assertFalse(placement._topmost)
         tray.return_value.set_topmost.assert_called_once_with(False)
@@ -100,7 +100,7 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(layout.save_window.call_count,1)
 
     def test_hidden_window_does_not_resave_geometry_on_close(self):
-        _,window,_,layout,_=self.run_window(['minimize','close'])
+        _,window,_,layout,_=self.run_window(['close','close'])
         self.assertEqual(window.hide.call_count,2)
         window.minimize.assert_not_called()
         self.assertEqual(layout.save_window.call_count,2) # initial restore and explicit hide
@@ -113,7 +113,7 @@ class WindowTests(unittest.TestCase):
         window.destroy.assert_not_called()
 
     def test_repeated_hide_commands_do_not_trust_cached_visibility(self):
-        _,window,_,_,_=self.run_window(['minimize','close'])
+        _,window,_,_,_=self.run_window(['close','close'])
         self.assertEqual(window.hide.call_count,2)
         window.show.assert_not_called()
 
@@ -162,7 +162,135 @@ class WindowTests(unittest.TestCase):
         placement._enabled=True
         self.assertFalse(placement.window_action('unknown'))
         self.assertTrue(placement.window_action('minimize'))
-        self.assertEqual(placement._commands.get_nowait(),'minimize')
+        self.assertEqual(placement._commands.get_nowait(),'close')
+
+    def test_private_window_uses_the_same_tray_and_can_quit_without_submitting_a_game_command(self):
+        control = MagicMock()
+        _, window, placement, _, tray = self.run_window(['quit'], control=control)
+        tray.assert_called_once_with(window, placement)
+        window.destroy.assert_called_once()
+        control.submit.assert_not_called()
+
+    def test_default_launcher_prefers_private_hud_owner(self):
+        with patch('sys.argv', ['overlay.window']), patch('overlay.window.sys.platform', 'win32'), \
+             patch('overlay.window.request_existing_hud', return_value=True) as wake, \
+             patch('overlay.window.HudInstance') as public, patch('overlay.window.open_window') as open_window:
+            self.assertEqual(main(), 0)
+        from overlay.hud_startup import PRIVATE_HUD_LAUNCH
+        wake.assert_called_once_with(PRIVATE_HUD_LAUNCH)
+        public.assert_not_called()
+        open_window.assert_not_called()
+
+
+class PrivateWindowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unacknowledged_wake_survives_delayed_exit_and_reopens_with_original_private_binding(self):
+        from asyncio import CancelledError, create_task
+        from orchestrator.run import PrivateHudWindow
+        from overlay.hud_startup import PRIVATE_HUD_WINDOW
+        launcher = MagicMock()
+        first, replacement = MagicMock(), MagicMock()
+        first.poll.side_effect = [None, None, 0]
+        replacement.poll.return_value = None
+        for process in (first, replacement):
+            process.control_ready.is_set.return_value = True
+            process.control_restored.is_set.return_value = False
+        launcher.wake_requested.side_effect = [True, False, CancelledError()]
+        run_dir = Path('fixture-run')
+        window = PrivateHudWindow(12345, run_dir, launcher)
+        window.process = first
+        with patch('orchestrator.run.asyncio.sleep', new_callable=AsyncMock), \
+             patch('overlay.hud_startup.request_existing_hud', return_value=True) as restore, \
+             patch('orchestrator.run.start_hud_window', return_value=replacement) as start, \
+             patch('orchestrator.run.stop_hud_window') as stop:
+            with self.assertRaises(CancelledError):
+                await create_task(window.watch())
+            self.assertIs(window.process, replacement)
+            window.close()
+        restore.assert_called_once_with(PRIVATE_HUD_WINDOW)
+        start.assert_called_once_with(12345, run_dir, private=True)
+        self.assertEqual([call.args[0] for call in stop.call_args_list], [first, replacement])
+
+    async def test_acknowledged_wake_does_not_reopen_a_window_later_exited_from_the_tray(self):
+        from asyncio import CancelledError
+        from orchestrator.run import PrivateHudWindow
+        from threading import Event
+        launcher = MagicMock()
+        launcher.wake_requested.side_effect = [True, False, CancelledError()]
+        process = MagicMock()
+        process.poll.side_effect = [None, 0]
+        process.control_restored = Event()
+        window = PrivateHudWindow(12345, Path('fixture-run'), launcher)
+        window.process = process
+        with patch('orchestrator.run.asyncio.sleep', new_callable=AsyncMock), \
+             patch('overlay.hud_startup.request_existing_hud', return_value=True), \
+             patch('orchestrator.run.start_hud_window') as start, \
+             patch('orchestrator.run.stop_hud_window', side_effect=lambda child: child.control_restored.set()) as stop:
+            with self.assertRaises(CancelledError):
+                await window.watch()
+        start.assert_not_called()
+        stop.assert_called_once_with(process)
+
+    async def test_later_wake_retries_a_failed_window_signal_without_closing_the_window(self):
+        from asyncio import CancelledError
+        from orchestrator.run import PrivateHudWindow
+        launcher = MagicMock()
+        launcher.wake_requested.side_effect = [True, True, CancelledError()]
+        process = MagicMock()
+        process.poll.return_value = None
+        process.control_restored.is_set.side_effect = [False, False, True]
+        window = PrivateHudWindow(12345, Path('fixture-run'), launcher)
+        window.process = process
+        with patch('orchestrator.run.asyncio.sleep', new_callable=AsyncMock), \
+             patch('overlay.hud_startup.request_existing_hud', side_effect=[OSError('signal'), True]) as restore, \
+             patch('orchestrator.run.start_hud_window') as start, patch('orchestrator.run.stop_hud_window') as stop:
+            with self.assertRaises(CancelledError):
+                await window.watch()
+        self.assertEqual(restore.call_count, 2)
+        start.assert_not_called()
+        stop.assert_not_called()
+
+    async def test_second_wake_remains_pending_if_first_restore_ack_arrives_during_exit(self):
+        from asyncio import CancelledError
+        from orchestrator.run import PrivateHudWindow
+        from threading import Event
+        launcher = MagicMock()
+        launcher.wake_requested.side_effect = [True, True, False, CancelledError()]
+        first, replacement = MagicMock(), MagicMock()
+        first.poll.side_effect = [None, None, 0]
+        first.control_restored = Event()
+        replacement.poll.return_value = None
+        replacement.control_ready.is_set.return_value = True
+        replacement.control_restored.is_set.return_value = False
+        window = PrivateHudWindow(12345, Path('fixture-run'), launcher)
+        window.process = first
+        with patch('orchestrator.run.asyncio.sleep', new_callable=AsyncMock), \
+             patch('overlay.hud_startup.request_existing_hud', return_value=True) as restore, \
+             patch('orchestrator.run.start_hud_window', return_value=replacement) as start, \
+             patch('orchestrator.run.stop_hud_window', side_effect=lambda child: child.control_restored.set()):
+            with self.assertRaises(CancelledError):
+                await window.watch()
+        restore.assert_called_once()
+        start.assert_called_once_with(12345, Path('fixture-run'), private=True)
+
+    async def test_shutdown_cancels_an_unready_replacement_without_leaving_a_waiting_thread(self):
+        import asyncio
+        from orchestrator.run import PrivateHudWindow
+        launcher = MagicMock()
+        process = MagicMock()
+        process.poll.return_value = None
+        process.control_ready.is_set.return_value = False
+        window = PrivateHudWindow(12345, Path('fixture-run'), launcher)
+        with patch('orchestrator.run.start_hud_window', return_value=process), \
+             patch('orchestrator.run.stop_hud_window') as stop, patch('orchestrator.run.asyncio.to_thread') as worker:
+            waiting = asyncio.create_task(window.open())
+            await asyncio.sleep(0)
+            self.assertIs(window.process, process)
+            waiting.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await waiting
+            window.close()
+        worker.assert_not_called()
+        stop.assert_called_once_with(process)
 
 
 if __name__=='__main__':unittest.main()

@@ -11,7 +11,8 @@ import subprocess
 import unittest
 from unittest.mock import MagicMock, patch
 
-from overlay.hud_startup import HudInstance, current_hud_url, find_hud_window
+from overlay.hud_startup import (PRIVATE_HUD_LAUNCH, PRIVATE_HUD_WINDOW, HudInstance, current_hud_url,
+                                 find_hud_window, request_existing_hud)
 from overlay.window import main, open_window
 
 
@@ -142,6 +143,7 @@ class HudStartupTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == 'win32', 'Native named handles require Windows')
     def test_legacy_window_rejection_releases_instance_before_showing_error_and_retry(self):
         with patch('sys.argv', ['overlay.window']), \
+             patch('overlay.window.request_existing_hud', return_value=False), \
              patch('overlay.window.HudInstance', side_effect=lambda: HudInstance(root=self.root)), \
              patch('overlay.window.find_hud_window', return_value=42), \
              patch('overlay.window.current_hud_url') as select:
@@ -157,6 +159,21 @@ class HudStartupTests(unittest.TestCase):
              patch('overlay.window.open_window', return_value=0) as start:
             self.assertEqual(main(), 0)
         start.assert_called_once()
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Native named handles require Windows')
+    def test_private_launcher_and_private_window_use_distinct_restore_events(self):
+        self.assertFalse(request_existing_hud(PRIVATE_HUD_LAUNCH, root=self.root))
+        with (HudInstance(root=self.root) as public,
+              HudInstance(root=self.root, scope=PRIVATE_HUD_LAUNCH) as launcher,
+              HudInstance(root=self.root, scope=PRIVATE_HUD_WINDOW) as window):
+            self.assertTrue(all(instance.is_owner for instance in (public, launcher, window)))
+            self.assertTrue(request_existing_hud(PRIVATE_HUD_LAUNCH, root=self.root))
+            self.assertTrue(launcher.wake_requested())
+            self.assertFalse(public.wake_requested())
+            self.assertFalse(window.wake_requested())
+            self.assertTrue(request_existing_hud(PRIVATE_HUD_WINDOW, root=self.root))
+            self.assertTrue(window.wake_requested())
+        self.assertFalse(request_existing_hud(PRIVATE_HUD_LAUNCH, root=self.root))
 
     def test_automatic_start_uses_shared_window_identity_and_only_owns_its_new_process(self):
         from orchestrator.run import start_hud_window

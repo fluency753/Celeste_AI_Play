@@ -1351,7 +1351,9 @@ def start_hud_window(port: int, run_dir: Path, *, private=False) -> subprocess.P
     if private:
         from overlay.player_control_pipe import serve
         proc.control_ready = threading.Event()
-        proc.control_reader = threading.Thread(target=serve, args=(run_dir, proc.stdout, proc.stdin, proc.control_ready),
+        proc.control_restored = threading.Event()
+        proc.control_reader = threading.Thread(target=serve, args=(run_dir, proc.stdout, proc.stdin,
+                                                                  proc.control_ready, proc.control_restored),
                                                name='private-player-hud', daemon=True)
         proc.control_reader.start()
     print("[run] 已打开 HUD 窗口（--no-hud-window 关闭）", flush=True)
@@ -1372,6 +1374,61 @@ def stop_hud_window(proc: subprocess.Popen | None) -> None:
         worker.join(timeout=6)
         proc.stdin.close()
         proc.stdout.close()
+
+
+class PrivateHudWindow:
+    """Keep the private service and launcher address across window exits."""
+
+    def __init__(self, port, run_dir, launcher):
+        self.port, self.run_dir, self.launcher = port, run_dir, launcher
+        self.process = None
+
+    async def open(self):
+        self.process = start_hud_window(self.port, self.run_dir, private=True)
+        process = self.process
+        deadline = time.monotonic() + 18
+        while process is not None and process.poll() is None:
+            if process.control_ready.is_set():
+                return
+            if time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(.05)
+        raise RuntimeError('专用 HUD 未就绪，详见 hud_window.log。')
+
+    def close(self):
+        process, self.process = self.process, None
+        stop_hud_window(process)
+
+    async def watch(self):
+        from overlay.hud_startup import PRIVATE_HUD_WINDOW, request_existing_hud
+        pending = signalled = False
+        while True:
+            await asyncio.sleep(.25)
+            try:
+                process = self.process
+                if process is not None:
+                    if process.poll() is not None:
+                        self.close()
+                    # A final acknowledgement can arrive while the reader is being joined.
+                    if process.control_restored.is_set():
+                        pending = False
+                if (not pending or not signalled) and self.launcher.wake_requested():
+                    pending = True
+                    signalled = False
+                    if self.process is not None:
+                        self.process.control_restored.clear()
+                        signalled = request_existing_hud(PRIVATE_HUD_WINDOW)
+                if pending and self.process is None:
+                    pending = False
+                    # Opening a new window also serves any clicks already waiting.
+                    self.launcher.wake_requested()
+                    try:
+                        await self.open()
+                    except (OSError, RuntimeError):
+                        self.close()
+                        raise
+            except (OSError, RuntimeError) as error:
+                print(f'[run] 专用 HUD 启动或恢复失败：{error}', flush=True)
 
 
 def port_free(port: int) -> bool:
@@ -1419,23 +1476,36 @@ async def run_async(cfg: RunConfig, args: argparse.Namespace, run_dir: Path, tok
               + ("" if hud else "（已在运行，沿用）"), flush=True)
     hud_window = None
     private_hud = None
+    private_window = private_launcher = private_watch = None
     try:
         if not (args.no_hud or args.no_hud_window):
             if getattr(cfg, '_private_player_control', False):
+                from overlay.hud_startup import PRIVATE_HUD_LAUNCH, HudInstance
                 private_hud = start_in_thread(0, pinned=run_dir)
                 if private_hud is None:
                     raise RuntimeError('无法启动本次试玩的专用 HUD。')
-                hud_window = start_hud_window(private_hud.server_port, run_dir, private=True)
-                if hud_window is None or not await asyncio.to_thread(hud_window.control_ready.wait, 18) or hud_window.poll() is not None:
-                    raise RuntimeError('专用 HUD 未就绪。未开始模型轮次、计时或游戏，详见 hud_window.log。')
+                private_launcher = HudInstance(scope=PRIVATE_HUD_LAUNCH)
+                if not private_launcher.is_owner:
+                    raise RuntimeError('已有主控占用专用 HUD，未开始模型轮次、计时或游戏。')
+                private_window = PrivateHudWindow(private_hud.server_port, run_dir, private_launcher)
+                await private_window.open()
+                private_watch = asyncio.create_task(private_window.watch())
             elif not cfg.hud_mod:
                 hud_window = start_hud_window(args.hud_port, run_dir)
         return await _run_session(cfg, args, run_dir, token, previous, study, metrics, recorder, prepared,
                                   **({'open_game': open_game} if open_game is not None else {}))
     finally:
         try:
-            stop_hud_window(hud_window)
+            if private_watch is not None:
+                private_watch.cancel()
+                await asyncio.gather(private_watch, return_exceptions=True)
+            if private_window is not None:
+                private_window.close()
+            else:
+                stop_hud_window(hud_window)
         finally:
+            if private_launcher is not None:
+                private_launcher.close()
             if private_hud is not None:
                 private_hud.shutdown()
                 private_hud.server_close()

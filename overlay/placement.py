@@ -57,7 +57,9 @@ class PlacementAPI:
         return change_font(direction)
 
     def window_action(self, action):
-        if not self._enabled or action not in {'minimize','close','pin'}:
+        if action == 'minimize':  # Compatibility with pages already loaded before this update.
+            action = 'close'
+        if not self._enabled or action not in {'close', 'pin'}:
             return False
         self._commands.put(action)
         return True
