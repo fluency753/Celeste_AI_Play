@@ -1,5 +1,6 @@
 """本次运行的用户消息、控制指令和确认状态，SQLite 支持页面与主控跨进程交互。"""
 import json
+import math
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -12,6 +13,21 @@ def private_hud(directory):
 
 def control_database(directory):
     return directory / ('private_control.sqlite3' if private_hud(directory) else 'control.sqlite3')
+
+
+def control_database_busy(error):
+    code = getattr(error, 'sqlite_errorcode', 0)
+    return code & 0xff in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
+def remaining_budget_minutes(text):
+    try:
+        value = float(text)
+    except (TypeError, ValueError):
+        value = math.nan
+    if isinstance(text, bool) or not 1 <= value <= 9_999_999:
+        raise ValueError('剩余现实预算须在 1–9999999 分钟之间')
+    return value
 
 
 class RunControl:
@@ -29,21 +45,29 @@ class RunControl:
             """)
 
     @contextmanager
-    def _db(self):
-        db = sqlite3.connect(self.path, timeout=5)
+    def _db(self, *, timeout=5, skip_busy=False):
+        db = sqlite3.connect(self.path, timeout=0 if skip_busy else timeout)
         db.row_factory = sqlite3.Row
         try:
             with db:
                 yield db
+        except sqlite3.OperationalError as error:
+            if not skip_busy or not control_database_busy(error):
+                raise
         finally:
             db.close()
 
     def enqueue(self, kind, text=""):
         if kind not in {"message", "note", "pause", "resume", "fast", "effort", "detach", "goal", "goal_clear", "stop", "cutscene_mode",
                         "interrupt", "park", "chapters", "sim_update", "act_limit", "chapter_reset", "action_permissions", "bridge_reload",
-                        "detour", "playback", "map_task_entry"}:
+                        "detour", "playback", "map_task_entry", "wall_budget"}:
             raise ValueError("未知控制指令")
         text = str(text).strip()
+        if kind == 'wall_budget':
+            remaining_budget_minutes(text)
+            state = self.snapshot()
+            if not state['connected'] or not state.get('wall_budget_control'):
+                raise ValueError('当前主控暂不能调整现实预算')
         if kind == 'map_task_entry':
             data = json.loads(text)
             if (not isinstance(data, dict) or set(data) != {'id', 'approve'}
@@ -96,6 +120,26 @@ class RunControl:
             cursor = db.execute("INSERT INTO actions VALUES(NULL,?,?,?,?,?)", (kind, text, "queued", "等待主控接收", time.time()))
             return cursor.lastrowid
 
+    def apply_wall_budget(self, action_id, total_minutes, detail):
+        # The game cutoff shares the caller's lock. Never wait for a SQLite writer or reader here.
+        with self._db(timeout=0) as db:
+            applied = db.execute("UPDATE actions SET status='submitted', detail=? WHERE id=? AND kind='wall_budget' AND status='queued'",
+                                 (detail, action_id))
+            if applied.rowcount != 1:
+                return False
+            db.execute("INSERT OR REPLACE INTO preferences VALUES('wall_budget',?)", (json.dumps(total_minutes),))
+            return True
+
+    def wall_budget_preference(self):
+        with self._db() as db:
+            row = db.execute("SELECT data FROM preferences WHERE key='wall_budget'").fetchone()
+        if row is None:
+            return None
+        value = json.loads(row[0])
+        if type(value) not in (int, float) or not 0 < value < math.inf:
+            raise ValueError('原运行保存的预算上限无效')
+        return value
+
     def fast_preference(self):
         with self._db() as db:
             row = db.execute("SELECT data FROM preferences WHERE key='fast'").fetchone()
@@ -145,9 +189,10 @@ class RunControl:
         with self._db() as db:
             db.execute("INSERT OR REPLACE INTO preferences VALUES('effort',?)",(json.dumps(level),))
 
-    def pending(self):
-        with self._db() as db:
+    def pending(self, *, skip_busy=False):
+        with self._db(skip_busy=skip_busy) as db:
             return [dict(row) for row in db.execute("SELECT * FROM actions WHERE status='queued' ORDER BY id")]
+        return []
 
     def cutscene_preference(self):
         with self._db() as db:
@@ -159,8 +204,8 @@ class RunControl:
         with self._db() as db:
             db.execute("INSERT OR REPLACE INTO preferences VALUES('cutscene_mode',?)",(json.dumps(value),))
 
-    def mark(self, ident, status, detail):
-        with self._db() as db:
+    def mark(self, ident, status, detail, *, timeout=5):
+        with self._db(timeout=timeout) as db:
             db.execute("UPDATE actions SET status=?,detail=? WHERE id=?", (status, detail, ident))
 
     def reply(self, ident, text):
@@ -168,8 +213,8 @@ class RunControl:
             with self._db() as db:
                 db.execute("INSERT OR REPLACE INTO replies VALUES(?,?,?)", (ident, text, time.time()))
 
-    def heartbeat(self, **state):
-        with self._db() as db:
+    def heartbeat(self, *, skip_busy=False, **state):
+        with self._db(skip_busy=skip_busy) as db:
             db.execute("INSERT OR REPLACE INTO state VALUES(1,?)", (json.dumps({**state, "wall": time.time()}),))
 
     def snapshot(self):

@@ -176,6 +176,7 @@ class Metrics:
         self.timing = DecisionTiming(path.parent / "decision_timing.jsonl")
         self._lock = threading.Lock()
         self._read_wall_budget: Callable[[], float] | None = None
+        self._wall_budget_snapshot_pending = False
         self.pause_serial = 0  # Detect even pause/resume windows with no usage notification.
         self._t0 = time.monotonic()
         self._offset = 0.0              # 续跑时上一段运行已用的现实用时
@@ -218,7 +219,16 @@ class Metrics:
                 remaining = max(0.0, self._read_wall_budget())
                 if remaining != self.state.wall_budget_remaining_s:
                     self.state.wall_budget_remaining_s = remaining
-                    self._write_locked()
+                    self._wall_budget_snapshot_pending = True
+            if self._wall_budget_snapshot_pending:
+                self._write_locked()
+
+    def update_wall_budget(self, total_seconds: float) -> None:
+        with self._lock:
+            self.state.budget_s = total_seconds
+            self.state.wall_budget_remaining_s = max(0.0, total_seconds - self.elapsed())
+            self._wall_budget_snapshot_pending = True
+            self._write_locked()
 
     def finish_wall_budget(self) -> None:
         with self._lock:
@@ -694,6 +704,7 @@ class Metrics:
         for _ in range(40):
             try:
                 os.replace(tmp, self._path)
+                self._wall_budget_snapshot_pending = False
                 return
             except PermissionError:
                 time.sleep(0.005)

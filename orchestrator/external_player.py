@@ -42,9 +42,10 @@ class ExternalPlayer(SessionControls):
         session.wall_budget_expired = self._deadline_reached
 
     def _deadline_reached(self):
-        if not self.budget_reached and self._play_budget_remaining() <= 0:
-            self.budget_reached = True
-        return self.budget_reached
+        with self._wall_budget_lock:
+            if not self.budget_reached and self._play_budget_remaining() <= 0:
+                self.budget_reached = True
+            return self.budget_reached
 
     def _tool_guard(self, name, arguments=None):
         if not self.ready:

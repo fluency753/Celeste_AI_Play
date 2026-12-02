@@ -2743,14 +2743,15 @@ class GameSession:
             values = self.goal_values()
             frame = values['frame']          # 没有观测也没有进度时为 None
             ticks = values.get('chapter_time_ticks')
+            total_budget_s = self.cfg.budget_seconds
             result = {'version':1, 'game':{
                 'sample':'cached_observation_or_progress', 'frame':frame,
                 'game_process_id':values.get('game_epoch'),
                 'bridge_elapsed_seconds':frame/60 if frame is not None else None,
                 'chapter_elapsed_seconds':ticks/10_000_000 if ticks is not None else None},
                 'real':{'elapsed_seconds':values['elapsed'], 'playing':self.metrics.playing,
-                        'budget_seconds':self.cfg.budget_seconds,
-                        'remaining_seconds':max(0.0, self.cfg.budget_seconds - values['elapsed'])},
+                        'budget_seconds':total_budget_s,
+                        'remaining_seconds':max(0.0, total_budget_s - values['elapsed'])},
                 'goal':self.goals.time_status(values)}
             target_ticks = self.speedrun_target_ticks
             summit_epilogue = getattr(self.cfg, 'speedrun_summit_epilogue', False)

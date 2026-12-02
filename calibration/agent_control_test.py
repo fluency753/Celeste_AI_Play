@@ -5,6 +5,7 @@ import json
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.request
 from pathlib import Path
@@ -62,6 +63,106 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         self.runner._record_turn_effort('high','high')
         self.assertEqual(self.metrics.state.effort,'high')
         self.assertIsNone(self.metrics.state.effort_pending)
+
+    async def test_budget_reset_while_paused_keeps_elapsed_and_is_inherited_on_resume(self):
+        from orchestrator.run import load_previous
+        from orchestrator.session_store import write_json
+        self.metrics.restore({'elapsed_s': 1800}, 'fixture')
+        self.metrics.pause(status='paused')
+        self.runner.paused = True
+        elapsed = self.metrics.elapsed()
+        write_json(self.root/'run_state.json', {'max_minutes': self.cfg.max_minutes})
+        self.metrics.track_wall_budget(self.runner._play_budget_remaining)
+        self.runner.control.heartbeat(wall_budget_control=True)
+        ident = self.runner.control.enqueue('wall_budget', '600')
+        original = self.runner.control.pending()[0]
+        self.task = asyncio.create_task(self.runner._controls())
+        await self.wait_for(lambda: not self.runner.control.pending())
+        state = self.runner.control.snapshot()
+        receipt = next(row for row in state['actions'] if row['id'] == ident)
+        self.assertEqual(receipt['status'], 'submitted')
+        self.assertTrue(state['wall_budget_control'])
+        self.assertTrue(state['paused'])
+        self.assertEqual(self.metrics.elapsed(), elapsed)
+        self.assertAlmostEqual(self.metrics.snapshot()['wall_budget_remaining_s'], 36000)
+        self.assertAlmostEqual(self.cfg.budget_seconds, elapsed + 36000)
+        self.runner._adjust_wall_budget(original)
+        self.assertAlmostEqual(load_previous(str(self.root))['state']['max_minutes'], self.cfg.max_minutes)
+        self.runner.rpc.request.assert_not_called()
+
+    async def test_active_budget_can_shrink_but_expired_run_rejects_further_changes(self):
+        self.runner.control.heartbeat(wall_budget_control=True)
+        ident = self.runner.control.enqueue('wall_budget', '2.5')
+        self.task = asyncio.create_task(self.runner._controls())
+        await self.wait_for(lambda: not self.runner.control.pending())
+        self.assertAlmostEqual(self.runner._play_budget_remaining(), 150, delta=1)
+        old_limit = self.cfg.max_minutes
+        self.runner._budget_expired = True
+        refused = self.runner.control.enqueue('wall_budget', '600')
+        await self.wait_for(lambda: not self.runner.control.pending())
+        statuses = {row['id']: row['status'] for row in self.runner.control.snapshot()['actions']}
+        self.assertEqual(statuses, {ident: 'submitted', refused: 'error'})
+        self.assertEqual(self.runner.control.wall_budget_preference(), old_limit)
+        self.assertEqual(self.cfg.max_minutes, old_limit)
+        self.runner.rpc.request.assert_not_called()
+
+    def test_paused_budget_snapshot_is_retried_after_a_sharing_violation(self):
+        self.metrics.pause(status='paused')
+        self.runner.paused = True
+        self.metrics.track_wall_budget(self.runner._play_budget_remaining)
+        self.runner.control.heartbeat(wall_budget_control=True)
+        self.runner.control.enqueue('wall_budget', '600')
+        action = self.runner.control.pending()[0]
+        path = self.root/'metrics.json'
+        before = json.loads(path.read_text(encoding='utf-8'))['wall_budget_remaining_s']
+        with patch('orchestrator.metrics.os.replace', side_effect=PermissionError), patch('orchestrator.metrics.time.sleep'):
+            self.runner._adjust_wall_budget(action)
+        self.assertAlmostEqual(self.runner._play_budget_remaining(), 36000)
+        self.assertEqual(json.loads(path.read_text(encoding='utf-8'))['wall_budget_remaining_s'], before)
+        self.metrics.refresh_wall_budget()
+        self.assertAlmostEqual(json.loads(path.read_text(encoding='utf-8'))['wall_budget_remaining_s'], 36000)
+
+    def test_explicit_resume_budget_bypasses_an_unreadable_preference(self):
+        from orchestrator.run import parse_args
+        from orchestrator.session_store import write_json
+
+        write_json(self.root/'run_state.json', {'agent': self.cfg.agent, 'save': self.cfg.save,
+                                               'max_minutes': self.cfg.max_minutes, 'sim': False,
+                                               'all_chapters': [1], 'recording_mode': self.cfg.recording_mode})
+        with self.runner.control._db() as db:
+            db.execute("INSERT INTO preferences VALUES('wall_budget', 'null')")
+        argv = ['run', '--agent', 'control-test', '--save', 'test', '--runtime', 'host', '--resume', str(self.root)]
+        with patch('sys.argv', argv), self.assertRaisesRegex(SystemExit, '--max-minutes'):
+            parse_args()
+        with patch('sys.argv', [*argv, '--max-minutes=123']):
+            resumed, _ = parse_args()
+        self.assertEqual(resumed.max_minutes, 123)
+
+    def test_wall_budget_rejects_invalid_minutes_before_enqueue(self):
+        for value in ('0', '-5', 'nan', 'inf', '10000000', '', True, '1e-30'):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, '分钟'):
+                self.runner.control.enqueue('wall_budget', value)
+        self.assertEqual(self.runner.control.pending(), [])
+
+    async def test_wall_budget_retries_a_busy_sqlite_writer_without_blocking_the_controller(self):
+        control = self.runner.control
+        control.heartbeat()
+        with self.assertRaisesRegex(ValueError, '当前主控'):
+            control.enqueue('wall_budget', '600')
+        control.heartbeat(wall_budget_control=True)
+        ident = control.enqueue('wall_budget', '600')
+        with control._db() as other:
+            other.execute('BEGIN IMMEDIATE')
+            before = time.monotonic()
+            self.task = asyncio.create_task(self.runner._controls())
+            await asyncio.sleep(.15)
+            self.assertLess(time.monotonic() - before, 2)
+            self.assertEqual(control.pending()[0]['id'], ident)
+            self.assertIsNone(control.wall_budget_preference())
+        await self.wait_for(lambda: not control.pending())
+        self.assertEqual(control.snapshot()['actions'][0]['status'], 'submitted')
+        self.assertEqual(control.wall_budget_preference(), self.cfg.max_minutes)
+        self.assertAlmostEqual(self.runner._play_budget_remaining(), 36000, delta=1)
 
     async def test_free_roam_rejects_auto_mode_without_changing_config_or_preferences(self):
         self.cfg.play_scope = 'visited'
@@ -307,7 +408,7 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         legacy_control = RunControl(self.root)
         (self.root / 'private_hud_control').touch()
         control = RunControl(self.root)
-        control.heartbeat(paused=True)
+        control.heartbeat(paused=True, wall_budget_control=True)
         with ThreadingHTTPServer(('127.0.0.1', 0), make_handler(self.root)) as http:
             thread = threading.Thread(target=http.serve_forever, daemon=True)
             thread.start()
@@ -323,13 +424,16 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
                 http.shutdown()
                 thread.join()
         requests = io.StringIO(json.dumps(['old-run', 'message', 'wrong']) + '\n' +
-                               json.dumps([str(self.root), 'message', 'from HUD']) + '\n')
+                               json.dumps([str(self.root), 'message', 'from HUD']) + '\n' +
+                               json.dumps([str(self.root), 'wall_budget', '600']) + '\n')
         replies = io.StringIO()
         serve(self.root, requests, replies)
-        refused, accepted = map(json.loads, replies.getvalue().splitlines())
+        refused, accepted, budget = map(json.loads, replies.getvalue().splitlines())
         self.assertIn('error', refused)
-        pending, = control.pending()
+        pending, budget_change = control.pending()
         self.assertEqual((pending['id'], pending['text']), (accepted['id'], 'from HUD'))
+        self.assertEqual((budget_change['id'], budget_change['kind'], budget_change['text']),
+                         (budget['id'], 'wall_budget', '600'))
         self.assertFalse(legacy_control.snapshot()['connected'])
         self.assertEqual(legacy_control.pending(), [])
 

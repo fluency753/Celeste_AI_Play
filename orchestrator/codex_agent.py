@@ -860,8 +860,9 @@ class CodexRunner(ModelRecovery, SessionControls):
             self.metrics.pause(status='stopping', since=time.monotonic() - overrun)
 
     def wall_budget_expired(self):
-        return self._budget_expired or (self._has_play_budget()
-                                        and self._play_budget_remaining() <= 0)
+        with self._wall_budget_lock:
+            return self._budget_expired or (self._has_play_budget()
+                                            and self._play_budget_remaining() <= 0)
 
     async def _budget_stop_reason(self):
         if self.stop_requested:

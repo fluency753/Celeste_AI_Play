@@ -7,11 +7,12 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
+import sqlite3
 import threading
+import time
 from dataclasses import dataclass
 
-from .control import RunControl
+from .control import RunControl, control_database_busy, remaining_budget_minutes
 from .button_prompts import notification
 from .play_lifecycle import PlayLifecycle
 from .token_drift import TOKEN_CHANGES, token_observe_notice
@@ -114,6 +115,7 @@ class SessionControls(PlayLifecycle):
         self.pending_messages = []
         self.resume_notice = ''
         self.action_lock = asyncio.Lock()
+        self._wall_budget_lock = threading.Lock()
         self.pause_at, self.paused_seconds = None, 0.0
         self.control_task = None
         self.heartbeat_task, self.pausing = None, False
@@ -550,9 +552,10 @@ class SessionControls(PlayLifecycle):
         while True:
             self._host_memory_tick()
             self.metrics.refresh_wall_budget()
-            self.control.heartbeat(paused=self.paused and not self.pausing,
+            self.control.heartbeat(skip_busy=True, paused=self.paused and not self.pausing,
                 phase="pausing" if self.pausing else "chatting" if self.turn_active else "idle",
                 session_id=self.session_id, chat_only=self.chat_only, note_control=not self.external_transport,
+                wall_budget_control=self._can_adjust_wall_budget(),
                 **self._fast_status(),
                 **self._effort_status(), **self._goal_status(), **self._cutscene_status(), **self._chapter_status(), **self._sim_status(), **self._act_limit_status(), **self._chapter_reset_status(), **self._detour_status(), **self._bridge_reload_status(), **self._playback_status())
             await asyncio.sleep(.5)
@@ -581,15 +584,35 @@ class SessionControls(PlayLifecycle):
         self._resume_play()
         self.control.mark(row['id'], 'submitted', '已继续试玩')
 
+    def _can_adjust_wall_budget(self):
+        return (self.session is not None and not self._play_stop_requested() and not self.chat_only
+                and not getattr(self, 'prepare_only', False) and not getattr(self, 'naming_only', False)
+                and not getattr(self, '_budget_expired', False)
+                and not getattr(self, 'budget_reached', False) and self._play_budget_remaining() > 0)
+
+    def _adjust_wall_budget(self, row):
+        remaining = remaining_budget_minutes(row['text'])
+        detail = f'剩余现实预算已设为 {remaining:g} 分钟'
+        with self._wall_budget_lock:
+            if not self._can_adjust_wall_budget():
+                raise ValueError('当前试玩不能调整现实预算')
+            total_minutes = self.metrics.elapsed() / 60 + remaining
+            if not self.control.apply_wall_budget(row['id'], total_minutes, detail):
+                return
+            self.cfg.max_minutes = total_minutes
+        self.metrics.update_wall_budget(self.cfg.budget_seconds)
+
     async def _controls(self):
         try:
             while True:
                 await self._check_goal()
-                for row in self.control.pending():
+                for row in self.control.pending(skip_busy=True):
                     try:
                         if self.external_transport and row['kind'] in {'message', 'note', 'effort'}:
                             raise ValueError('请在已绑定的桌面会话中发送消息或调整推理强度')
-                        if row["kind"] in {"goal", "goal_clear", "stop"}:
+                        if row['kind'] == 'wall_budget':
+                            self._adjust_wall_budget(row)
+                        elif row["kind"] in {"goal", "goal_clear", "stop"}:
                             if self.session is None or self.session.done:
                                 raise ValueError("当前未在试玩，不能修改停止目标")
                             if row["kind"] == "stop":
@@ -829,7 +852,15 @@ class SessionControls(PlayLifecycle):
                                     raise ValueError(reason)
                             await self._resume_control(row)
                     except Exception as exc:
-                        self.control.mark(row["id"], "error", str(exc))
+                        budget_action = row['kind'] == 'wall_budget'
+                        if budget_action and control_database_busy(exc):
+                            break   # Keep the request queued and retry on the next control tick.
+                        try:
+                            self.control.mark(row['id'], 'error', str(exc), timeout=0 if budget_action else 5)
+                        except sqlite3.OperationalError as error:
+                            if not budget_action or not control_database_busy(error):
+                                raise
+                            break
                     finally:
                         if row["kind"] == "pause":
                             self.pausing = False
@@ -855,8 +886,9 @@ class SessionControls(PlayLifecycle):
                             # 当前轮次刚结束或暂不能追加输入：下一轮带入，不丢消息。
                             self.control.mark(row["id"], "waiting", "等待下一轮提交")
                             await self._interrupt_user()
-                self.control.heartbeat(paused=self.paused, phase="chatting" if self.turn_active else "idle",
+                self.control.heartbeat(skip_busy=True, paused=self.paused, phase="chatting" if self.turn_active else "idle",
                     session_id=self.session_id, chat_only=self.chat_only, note_control=not self.external_transport,
+                    wall_budget_control=self._can_adjust_wall_budget(),
                     **self._fast_status(),
                     **self._effort_status(), **self._goal_status(), **self._cutscene_status(), **self._chapter_status(), **self._sim_status(), **self._act_limit_status(), **self._chapter_reset_status(), **self._detour_status(), **self._bridge_reload_status(), **self._playback_status())
                 await asyncio.sleep(.1)

@@ -156,6 +156,8 @@
   .sim-field input { box-sizing:border-box; width:100%; min-width:0; font:inherit; color:var(--text); background:#1b2436; border:1px solid #52678e; border-radius:4px; padding:calc(4 * var(--px)); }
   #simStatus, #simCurrent { color:var(--label); font-size:calc(11 * var(--px)); margin:calc(5 * var(--px)) 0; }
   .control-buttons { display:flex; align-items:center; gap:calc(5 * var(--px)); margin-top:calc(5 * var(--px)); }
+  #wallBudgetMinutes { width:8em; padding:.25em; font:inherit; color:var(--text); background:#1b2436; border:1px solid #52678e; border-radius:4px; }
+  #wallBudgetControls[hidden] { display:none; }
   .control-buttons button { font:inherit; font-size:calc(12 * var(--px)); border:1px solid #52678e; border-radius:5px; color:#dce8ff; background:#263652; padding:calc(4 * var(--px)) calc(8 * var(--px)); cursor:pointer; }
   .control-buttons button:disabled { opacity:.4; cursor:default; }
   #agentSend { margin-left:auto; }
@@ -279,6 +281,10 @@
     </details>
     <textarea id="agentInput" aria-label="给独立 agent 的提示" placeholder="给 agent 发提示… Enter 发送，Shift+Enter 换行" maxlength="4000"></textarea>
     <div class="control-buttons" style="flex-wrap:wrap"><button id="togglePlay" type="button" disabled>暂停</button><button id="playbackToggle" type="button" aria-pressed="false" hidden disabled>规划回放：关</button><button id="toggleFast" type="button" aria-pressed="false" title="切换独立 agent 的 Fast 模式，下一轮生效" disabled>Fast：—</button><select id="liveEffort" aria-label="当前会话推理强度" title="手动固定推理强度，下一轮生效；自动表示由 agent 调整" disabled><option value="auto">推理：自动</option></select><select id="cutsceneMode" aria-label="导航与剧情" title="选关、剧情和结算由主控托管或由智能体自理" disabled><option value="auto">主控托管</option><option value="agent">智能体自理</option></select><select id="permissionRestartChapter" aria-label="重启章节权限" disabled><option value="deny">重启章节：禁止</option><option value="allow">重启章节：允许</option></select><select id="permissionReturnToMap" aria-label="返回地图权限" disabled><option value="deny">返回地图：禁止</option><option value="allow">返回地图：允许</option></select><select id="permissionSaveQuit" aria-label="保存退出权限" disabled><option value="deny">保存退出：禁止</option><option value="allow">保存退出：允许</option></select><select id="permissionDetour" aria-label="计划外地图许可" title="允许 agent 自行返回地图去其他已解锁的官方章节、面与检查点，计划不变；开启时一并允许返回地图" disabled><option value="deny">计划外地图：禁止</option><option value="allow">计划外地图：允许</option></select><button id="agentSend" type="submit" disabled>发送</button></div>
+    <div id="wallBudgetControls" class="control-buttons" hidden>
+      <label for="wallBudgetMinutes">剩余预算（分钟）</label><input id="wallBudgetMinutes" type="number" min="1" max="9999999" step="any" required disabled>
+      <button id="wallBudgetApply" type="button" disabled>设置</button><span id="wallBudgetStatus" role="status"></span>
+    </div>
     <div id="controlStatus" role="status">正在连接主控…</div>
   </form>
 </div>
@@ -289,7 +295,7 @@
 <script>
 "use strict";
 const params = new URLSearchParams(location.search);
-const PAGE_VERSION = 84;   // 与 configs/hud.json 的 page_version 一致（calibration/mod_hud_test.py 检查）
+const PAGE_VERSION = 85;   // 与 configs/hud.json 的 page_version 一致（calibration/mod_hud_test.py 检查）
 const UNLIMITED_BUDGET_MINUTES = 999999;   // 现实时间上限不小于它时剩余预算显示“不限”（与 overlay/modhud.py 一致）
 const OBS_SURFACE = params.get('surface') === 'obs';
 window.addEventListener('pywebviewready', () => window.pywebview?.api?.player_ready?.());
@@ -1041,6 +1047,12 @@ async function pollControl() {
       $('controlStatus').textContent = lastPark.detail;
     }
     $('agentSend').disabled = !c.connected || sendingMessage || (c.private_hud_control && !window.pywebview?.api?.player_control);
+    const lastBudget = (c.actions || []).find(a => a.kind === 'wall_budget');
+    const budgetDisabled = !c.connected || !c.wall_budget_control || lifecycleBusy || switchingSession ||
+      (c.private_hud_control && !window.pywebview?.api?.player_control) || lastBudget?.status === 'queued';
+    $('wallBudgetControls').hidden = !c.wall_budget_control && !lastBudget;
+    $('wallBudgetMinutes').disabled = $('wallBudgetApply').disabled = budgetDisabled;
+    $('wallBudgetStatus').textContent = lastBudget?.detail || '';
     $('toggleFast').title = c.connected && c.fast_pending ? '等待当前模型轮次结束后切换，当前动作不会被中断' : '设置下次模型请求是否使用 Fast';
     $('toggleFast').textContent = `Fast：${c.fast == null ? '—' : c.fast ? '开' : '关'}${c.connected && c.fast_pending ? '（待换轮）' : ''}`;
     $('toggleFast').setAttribute('aria-pressed', String(!!c.fast));
@@ -1270,6 +1282,16 @@ function initInteractiveHud() {
     await sendControl('fast', controlData?.control.fast ? 'off' : 'on');
   };
   $('cutsceneMode').onchange=async()=>{await sendControl('cutscene_mode',$('cutsceneMode').value);};
+  $('wallBudgetApply').onclick = async () => {
+    const input = $('wallBudgetMinutes'), apply = $('wallBudgetApply');
+    if (apply.disabled || !input.reportValidity()) return;
+    apply.disabled = true;
+    if (await sendControl('wall_budget', input.value)) input.value = '';
+    else apply.disabled = false;
+  };
+  $('wallBudgetMinutes').onkeydown = event => {
+    if (event.key === 'Enter') { event.preventDefault(); $('wallBudgetApply').click(); }
+  };
   $('playbackToggle').onclick=async()=>{
     $('playbackToggle').disabled=true;
     if (!await sendControl('playback',controlData?.control.playback_enabled ? 'off' : 'on')) await pollControl();

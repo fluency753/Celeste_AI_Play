@@ -692,6 +692,11 @@
         <select id="liveDetour" aria-label="计划外地图许可" title="允许智能体自行返回地图去其他已解锁的官方章节、面与检查点，计划不变；开启时一并允许返回地图"><option value="deny">计划外地图：禁止</option><option value="allow">计划外地图：允许</option></select>
         <button class="btn" type="button" id="fastToggle" hidden>Fast：关</button>
       </div>
+      <div class="controls" id="liveBudgetControls" hidden>
+        <label for="liveBudgetMinutes">剩余预算（分钟）</label>
+        <input id="liveBudgetMinutes" type="number" min="1" max="9999999" step="any" required disabled style="width:8em">
+        <button class="btn" id="liveBudgetApply" type="button" disabled>设置</button>
+      </div>
       <div class="controls" style="margin-top:10px">
         <button class="btn danger" type="button" id="stopRun" title="结束这次运行、保存录像并交还游戏控制">停止并保存录像</button>
         <button class="btn" type="button" id="interruptRun" title="结束这次运行、保存录像，游戏保持冻结，之后可以续跑">中断（保持冻结，可续跑）</button>
@@ -2554,6 +2559,10 @@ function renderRun(m) {
 
 function renderControls() {
   const c = ui.control || {}, connected = !!c.connected && running();
+  const budgetDisabled = !connected || !c.wall_budget_control || c.private_hud_control ||
+    (c.actions || []).some(action => action.kind === 'wall_budget' && action.status === 'queued');
+  $("liveBudgetControls").hidden = !c.wall_budget_control || !!c.private_hud_control;
+  $("liveBudgetMinutes").disabled = $("liveBudgetApply").disabled = budgetDisabled;
   $("pauseToggle").disabled = !connected;
   $("pauseToggle").textContent = c.paused ? "继续" : "暂停";
   $("pauseToggle").classList.toggle("primary", !!c.paused);
@@ -2731,8 +2740,8 @@ function renderChapterPlan(c, plan) {
 
 async function sendControl(kind, text = "") {
   if (!ui.controlRun) return toast("还没有连上这次运行", true);
-  try { await postJSON("/api/control", { run: ui.controlRun, kind, text }); await refreshRun(); }
-  catch (e) { toast(e.message, true); }
+  try { await postJSON("/api/control", { run: ui.controlRun, kind, text }); await refreshRun(); return true; }
+  catch (e) { toast(e.message, true); return false; }
 }
 
 async function refreshFeed() {
@@ -4106,6 +4115,16 @@ $("promptRevert").addEventListener("click", () => { if (ui.promptFile) { $("prom
 $("promptReset").addEventListener("click", () => { if (ui.promptFile && confirmTwice("promptReset", "再点一次：删掉本机修改")) resetPromptFile(ui.promptFile.name); });
 $("promptBack").addEventListener("click", closePromptEditor);
 $("pauseToggle").addEventListener("click", () => sendControl(ui.control && ui.control.paused ? "resume" : "pause"));
+$("liveBudgetApply").addEventListener("click", async () => {
+  const input = $("liveBudgetMinutes"), apply = $("liveBudgetApply");
+  if (apply.disabled || !input.reportValidity()) return;
+  apply.disabled = true;
+  if (await sendControl("wall_budget", input.value)) input.value = "";
+  else apply.disabled = false;
+});
+$("liveBudgetMinutes").addEventListener("keydown", event => {
+  if (event.key === "Enter") { event.preventDefault(); $("liveBudgetApply").click(); }
+});
 $("playbackToggle").addEventListener("click", async () => {
   $("playbackToggle").disabled = true;
   try { await sendControl("playback", ui.control?.playback_enabled ? "off" : "on"); }

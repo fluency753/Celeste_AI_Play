@@ -284,7 +284,8 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
             args.initial_goal = validate_goal(goal)
         except (OSError, ValueError) as exc:
             ap.error(f"启动目标无效：{exc}")
-    previous = args.previous = load_previous(args.resume) if args.resume else None
+    explicit_budget = any(arg == '--max-minutes' or arg.startswith('--max-minutes=') for arg in sys.argv[1:])
+    previous = args.previous = load_previous(args.resume, inherit_wall_budget=not explicit_budget) if args.resume else None
     saved_player = previous['state'].get('external_player') if previous else None
     if args.take_over_player:
         if not saved_player or args.external_player or args.prepared or args.no_agent:
@@ -859,7 +860,7 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
     return cfg, args
 
 
-def load_previous(path: str) -> dict:
+def load_previous(path: str, *, inherit_wall_budget=True) -> dict:
     """读出要续跑的那次运行：run_state.json（设置与会话）和 metrics.json（统计）。"""
     run_dir = Path(path)
     if not run_dir.is_absolute():
@@ -869,6 +870,18 @@ def load_previous(path: str) -> dict:
         metrics = json.loads((run_dir / "metrics.json").read_text(encoding="utf-8"))
     except FileNotFoundError as exc:
         raise SystemExit(f"--resume：{run_dir} 里找不到 {Path(exc.filename).name}（只能续跑带 run_state.json 的运行）")
+    if inherit_wall_budget:
+        import sqlite3
+        from .control import RunControl, control_database
+        if control_database(run_dir).is_file():
+            try:
+                budget = RunControl(run_dir).wall_budget_preference()
+            except (sqlite3.Error, OSError) as exc:
+                raise SystemExit(f'无法读取原运行的控制数据库：{exc}') from exc
+            except ValueError as exc:
+                raise SystemExit(f'无法读取原运行的实时预算：{exc}。可显式指定 --max-minutes 续跑。') from exc
+            if budget is not None:
+                state['max_minutes'] = budget
     return {"dir": run_dir, "state": state, "metrics": metrics}
 
 
