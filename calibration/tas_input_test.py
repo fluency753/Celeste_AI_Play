@@ -22,6 +22,35 @@ class TasParsingTests(unittest.TestCase):
         self.assertEqual(tas.frames_to_sim(tas.expand(['1,S,N','2,O','1,H'])),['1,P,N,T','2,C','1,G'])
         with self.assertRaises(ValueError):tas.frames_to_sim(tas.expand(['1,Q']))
 
+    def test_a_button_bound_to_two_tas_keys_presses_on_the_same_frames_as_celestetas(self):
+        # 4C 01: up dash (X also talks), then N (journal, also talks) at the lookout. CelesteTAS binds Talk to both
+        # buttons, so N presses Talk while X is still held; the single T must be released on the frame before
+        self.assertEqual(tas.frames_to_sim(tas.expand(['20,L,U,X','1,L,N','4,L'])),
+                         ['19,L,U,X,T,B','1,L,U,X,B','1,L,N,T','4,L'])
+        # cancel (X and C) and confirm (J and O) the same way
+        self.assertEqual(tas.frames_to_sim(tas.expand(['2,R,X','1,L,C'])), ['1,R,X,T,B','1,R,X,T','1,L,Y,B'])
+        self.assertEqual(tas.frames_to_sim(tas.expand(['2,O','1,J'])), ['1,C','1','1,J,C'])
+        # keys held on or let go: no new press, nothing released
+        self.assertEqual(tas.frames_to_sim(tas.expand(['2,X,N','1,X','1,X,J'])), ['2,X,T,B,N','1,X,T,B','1,X,T,B,J,C'])
+        # two presses on consecutive frames from different keys cannot both be expressed: the later one is reported
+        lost = []
+        self.assertEqual(tas.frames_to_sim(tas.expand(['1,X','1,N']), lost=lost), ['1,X,T,B','1,N,T'])
+        self.assertEqual(lost, [1])
+
+    def test_windows_release_a_button_for_a_press_in_the_next_window(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'route.tas'
+            path.write_text('3,X\n1,N\n1,X\n1,N\n', encoding='utf-8')
+            document = tas.load(path)
+        first = tas.window(document, 0, 3, input_format='celeste_ai')
+        self.assertEqual(first['inputs'], ['2,X,T,B','1,X,B'])
+        self.assertNotIn('lost_presses', first['input_source'])
+        self.assertEqual(tas.window(document, 3, 1, input_format='celeste_ai')['inputs'], ['1,N,T'])
+        rest = tas.window(document, 3, 3, input_format='celeste_ai')
+        self.assertEqual(rest['inputs'], ['1,N,T','1,X,T,B','1,N,T'])
+        self.assertEqual(rest['input_source']['lost_presses'], [[3,0],[4,0]])
+        self.assertEqual(parse_plan(json.loads(json.dumps(rest))).input_source['lost_presses'], [[3,0],[4,0]])
+
     def test_unknown_formats_commands_and_analog_are_explicit_errors(self):
         for value in ('tas','TAS','',None):
             with self.assertRaises(ValueError):tas.check_format(value)
@@ -61,7 +90,9 @@ class TasPauseTests(unittest.TestCase):
                          ['3,R','1,S,N','10,O','2,R,J','1,S,N','10,J','2,R,J','1,S,N','10,J','1,R,J','2,L','1,R','1,S,N','10,O','2,R','2,J'])
         self.assertEqual(document['locations'][3:5], [(2,0),(2,1)])
         self.assertEqual(document['locations'][14], (3,0))
-        self.assertEqual(tas.frames_to_sim(document['frames'][3:16]), ['1,P,N,T','10,C','2,R,J,C'])
+        # O confirms the menu, then J (also confirm) goes down while O is held: CelesteTAS sees a confirm press there,
+        # so the single C is released on the last O frame
+        self.assertEqual(tas.frames_to_sim(document['frames'][3:16]), ['1,P,N,T','9,C','1','2,R,J,C'])
         later = self.load('StunPause\n4,R\nSkipInput,3,1\n6,R\nEndStunPause\n')
         # SkipInput,3,1: after one more frame the next pause comes 3 frames later (CelesteTAS AutoInput SkipFrames)
         self.assertEqual(tas.compress(later['frames']), ['1,S,N','10,O','2,R','1,S,N','10,O','2,R','1,S,N','10,O','5,R','1,S,N','10,O','1,R'])

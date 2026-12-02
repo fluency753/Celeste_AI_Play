@@ -230,12 +230,46 @@ def compress(frames):
     return [str(count) + (',' + keys if keys else '') for count, keys in out]
 
 
-def frames_to_sim(frames, keys_map=None):
+def _restore_press_edges(keys_per_frame, letters_per_frame, keys_map):
+    """CelesteTAS binds Talk to two buttons (X and N), Confirm to two (J and O) and Cancel to two (X and C); the
+    game sees a press whenever one of a virtual button's own buttons goes down, even while another one is held.
+    celeste_ai has a single T, C and B, which only press when they go down. Where one TAS key goes down while
+    another key of the same game button was held the frame before, release the letter on that previous frame so
+    the press lands on the same frame as in CelesteTAS (only whether that game button is held on that one frame
+    differs). If the previous frame is itself such a press, both cannot be expressed: that frame keeps its press
+    and the later one is lost. Returns the frames (window-relative) whose press could not be expressed."""
+    sources = {}
+    for key, letters in keys_map.items():
+        for letter in letters.split(','):
+            sources.setdefault(letter, set()).add(key)
+    lost = []
+    for letter, nodes in sources.items():
+        if len(nodes) < 2:
+            continue
+        previous, previous_pressed = set(), False
+        for index, keys in enumerate(keys_per_frame):
+            pressed = bool((keys & nodes) - previous)
+            if pressed and index and letter in letters_per_frame[index - 1]:
+                if previous_pressed:
+                    lost.append(index)
+                else:
+                    letters_per_frame[index - 1].remove(letter)
+            previous, previous_pressed = keys, pressed
+    return sorted(set(lost))
+
+
+def frames_to_sim(frames, keys_map=None, lost=None):
     """Per-frame TAS keys (as produced by expand or load) → celeste_ai segments with the same game bindings
     (J also confirms, X also talks and cancels, S pauses, O confirms ...). `F:x:y` becomes the raw stick `A:x:y`;
-    keys the map cannot express (Q quick restart) are refused, never dropped."""
+    keys the map cannot express (Q quick restart) are refused, never dropped. Presses of a game button bound to
+    two TAS keys land on the same frames as in CelesteTAS (see _restore_press_edges); a list passed as `lost`
+    receives the frames whose press could not be expressed."""
+    return compress(_sim_frames(frames, keys_map, lost))
+
+
+def _sim_frames(frames, keys_map=None, lost=None):
     keys_map = SIM_KEYS if keys_map is None else keys_map
-    converted = []
+    keys_per_frame, letters_per_frame, sticks = [], [], []
     for frame in frames:
         keys = frame.split(',') if frame else []
         stick = [key for key in keys if key.startswith('F:')]
@@ -243,9 +277,13 @@ def frames_to_sim(frames, keys_map=None):
         unsupported = set(keys) - keys_map.keys()
         if unsupported:
             raise ValueError(f'Simulator cannot reproduce TAS keys {sorted(unsupported)}; no prediction was run')
-        out = list(dict.fromkeys(letter for key in keys for letter in keys_map[key].split(',')))
-        converted.append(','.join(out + ['A:' + stick[0][2:]] if stick else out))
-    return compress(converted)
+        keys_per_frame.append(set(keys))
+        letters_per_frame.append(list(dict.fromkeys(letter for key in keys for letter in keys_map[key].split(','))))
+        sticks.append(['A:' + stick[0][2:]] if stick else [])
+    missed = _restore_press_edges(keys_per_frame, letters_per_frame, keys_map)
+    if lost is not None:
+        lost.extend(missed)
+    return [','.join(letters + stick) for letters, stick in zip(letters_per_frame, sticks)]
 
 
 def to_sim(inputs, max_frames=MAX_SOURCE_FRAMES):
@@ -359,13 +397,23 @@ def window(document, offset=0, count=600, input_format='celeste_tas'):
                      if item.get('save_quit_reenter') is not None and offset < item['save_quit_reenter'] < offset + len(selected)), None)
     if boundary is not None:
         selected = frames[offset:boundary]
+    lost = []
     if input_format == 'celeste_ai':
-        inputs = frames_to_sim(selected)
+        # convert with the frames around the window: a press on the first frame of the next window releases its
+        # button on this window's last frame, and whether this window's first frame can press depends on the two
+        # frames before it (see _restore_press_edges)
+        before = min(offset, 2)
+        context = frames[offset - before:offset + len(selected) + 1]
+        converted = _sim_frames(context, lost=lost)
+        lost = [index - before for index in lost if before <= index < before + len(selected)]
+        inputs = compress(converted[before:before + len(selected)])
     elif any('F:' in frame for frame in selected):
         raise ValueError('This window contains feather/analog frames; use input_format="celeste_ai" (raw stick A:x:y)')
     else:
         inputs = compress(selected)
     source_extra = {'save_quit_reenter':True} if boundary is not None else {}
+    if lost:   # two presses of one game button on consecutive frames from different TAS keys: the later one is lost
+        source_extra['lost_presses'] = [list(document['locations'][offset + index]) for index in lost]
     return {'input_format':input_format, 'inputs':inputs,
             'input_source':{**source_extra, 'path':document['source'], 'sha256':document['sha256'], 'offset':offset,
                             'total':len(frames), 'start_line':document['start_line'], 'end_line':document['end_line'],
