@@ -26,7 +26,7 @@ except ImportError:                                  # 测试从仓库直接载�
 MAX_REQUEST = 32 * 1024 * 1024
 MAX_RESPONSE = 48 * 1024 * 1024
 NAME = re.compile(r'[a-f0-9]{32}')
-INPUT_KEYS = {'inputs', 'stop_on_death', 'stop_on_room', 'track', 'rows', 'time', 'digest', 'player'}
+INPUT_KEYS = {'inputs', 'stop_on_death', 'stop_on_room', 'stop_on_cutscene', 'track', 'rows', 'time', 'digest', 'player'}
 PREVIEW_RERUN = 24      # 精简回复（rows）的一批里，最多挑这么多条补全逐帧轨迹给规划回放
 
 

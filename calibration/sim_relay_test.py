@@ -266,6 +266,23 @@ class RelayWorkerPreviewTests(unittest.TestCase):
         self.assertTrue(self.worker.prediction({'inputs': [], 'player': True}))
         self.assertTrue(self.worker.prediction({'batch': [{'inputs': ['3,R'], 'player': True, 'rows': 'last'}, {'inputs': ['1']}]}))
 
+    def test_through_cutscene_requests_are_forwarded_to_the_simulator(self):
+        # 模拟器 serve 认 stop_on_cutscene（移植了的剧情开始不停、照游戏推演）：代跑通道要原样转发，不能回 unsupported
+        self.assertTrue(self.worker.prediction({'inputs': ['1'], 'stop_on_cutscene': False}))
+        self.assertTrue(self.worker.prediction({'batch': [{'inputs': ['3,R'], 'stop_on_cutscene': False, 'stop_on_death': False,
+                                                           'time': True}, {'inputs': ['1']}]}))
+        request = {'inputs': ['1'], 'stop_on_cutscene': False}
+        reply = {'ok': True, 'stop': 'done', 'detail': None, 'frames': [], 'events': []}
+        sent = []
+        process = SimpleNamespace(stdin=SimpleNamespace(write=sent.append, flush=lambda: None),
+                                  stdout=io.BytesIO(json.dumps(reply).encode() + b'\n'))
+        reader = io.BytesIO(json.dumps(request).encode() + b'\n')
+        writer = io.BytesIO()
+        with patch.object(self.worker.signal, 'alarm', create=True), patch('sys.stdout', io.StringIO()):
+            self.worker.simulate(process, reader, writer, threading.Lock(), [0, 0], None, 4096, show, 40)
+        self.assertEqual([json.loads(line) for line in sent], [request])
+        self.assertEqual(json.loads(writer.getvalue()), reply)
+
     def test_tree_search_is_forwarded_with_bounded_time_and_counted(self):
         # 服务端树搜索：转发给模拟器（用时上限压到通道超时以内），只按回复的路线条数计数，不画回放
         self.assertIsNone(self.worker.tree_request({'tree': [], 'inputs': []}))
@@ -327,6 +344,16 @@ class RelayClientCliTests(unittest.TestCase):
         self.assertEqual(client.run_request(args), {'inputs': ['12,R'], 'stop_on_room': False})
         args.through_deaths = True
         self.assertEqual(client.run_request(args), {'inputs': ['12,R'], 'stop_on_room': False, 'stop_on_death': False})
+
+    def test_through_cutscenes_turns_off_stop_on_cutscene(self):
+        # 原命令行 run --through-cutscenes：移植了的剧情开始不停，照游戏推演
+        client = self.client()
+        args = SimpleNamespace(inputs=['1,P', '1,D,C', '34'], inputs_file=None, through_cutscenes=True)
+        self.assertEqual(client.run_request(args), {'inputs': ['1,P', '1,D,C', '34'], 'stop_on_cutscene': False})
+        with patch('sys.argv', ['celeste-sim', 'run', '--state', 's.json', '--inputs', '1', '--through-cutscenes']), \
+                patch.object(client, 'Relay', side_effect=RuntimeError('stop before connecting')):
+            with self.assertRaisesRegex(RuntimeError, 'stop before connecting'):
+                client.main()
 
     def test_inputs_file_is_accepted_like_native_cli(self):
         client = self.client()
