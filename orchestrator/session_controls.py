@@ -476,6 +476,9 @@ class SessionControls(PlayLifecycle):
             parts = [supplied or fallback]
         return '\n\n'.join(part for part in [context, *parts, held_notes(self), token_observe_notice(self.session)] if part)
 
+    def _can_steer_controls(self):
+        return True
+
     def _mark_delivered_notes(self):
         notes = getattr(self, 'note_reminders', None)
         for ident in (notes.take_delivered() if notes is not None else ()):
@@ -865,7 +868,7 @@ class SessionControls(PlayLifecycle):
                         if row["kind"] == "pause":
                             self.pausing = False
                 self._mark_delivered_notes()
-                if self.turn_active and self.turn_id and not self.turn_done.is_set():
+                if self.turn_active and self.turn_id and not self.turn_done.is_set() and self._can_steer_controls():
                     await self._yield_for_fast_change()
                     for row in list(self.pending_messages):
                         if row.get("attempted_turn") == self.turn_id:

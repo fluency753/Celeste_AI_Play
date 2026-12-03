@@ -33,6 +33,17 @@
     "ENABLE_CLAUDEAI_MCP_SERVERS": "false"
   },
   "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /usr/local/lib/celeste/stop.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": "*",

@@ -252,6 +252,17 @@ class ClaudeRunner(SessionControls):
         self.turn_done = self._turn_done
         self.turn_id = None
         self._interrupt_responses = {}
+        self._native_stop_enabled = bool(cfg.native_continuation and container and session is not None
+                                         and not (prepare_only or chat_only or naming_only))
+        self._native_stop_epoch = None
+        self._native_stop_hook_id = None
+        self._native_stop_hook_started = asyncio.Event()
+        self._native_stop_claimed = False
+        self._native_stop_offer = None
+        self._native_stop_turn_allowed = True
+        self._native_stop_seen = self._native_stop_pending = False
+        from collections import deque
+        self._native_stop_requests = deque(maxlen=128)
         self._init_controls(disabled=prepare_only, start_paused=start_paused)
         self.action_lock = getattr(session, 'tool_lock', self.action_lock)
         from .output_usage import ClaudeUsage
@@ -259,6 +270,81 @@ class ClaudeRunner(SessionControls):
                                         self._record_output_usage)
         if session is not None:
             session.workspace_hook_guard = self._workspace_hook_guard
+            if self._native_stop_enabled:
+                session.workspace_stop_hook = self._workspace_stop_hook
+                session.wall_budget_expired = self._native_wall_budget_expired
+
+    def _native_wall_budget_expired(self):
+        with self._wall_budget_lock:
+            if self._play_budget_remaining() <= 0:
+                self._budget_expired = True
+            return getattr(self, '_budget_expired', False)
+
+    async def _workspace_stop_hook(self, request):
+        denied = {'continue': False}
+        epoch, request_id = request.get('epoch'), request.get('request_id')
+        if (not self._native_stop_epoch or epoch != self._native_stop_epoch
+                or not isinstance(request_id, str) or len(request_id) != 32
+                or request_id in self._native_stop_requests
+                or request.get('session_id') != self.session_id):
+            return denied
+        try:
+            await asyncio.wait_for(self._native_stop_hook_started.wait(), .75)
+        except asyncio.TimeoutError:
+            return denied
+        if (epoch != self._native_stop_epoch or not self._native_stop_hook_id
+                or self._native_stop_claimed or request_id in self._native_stop_requests):
+            return denied
+        self._native_stop_claimed = True
+        self._native_stop_seen = True
+        self._native_stop_requests.append(request_id)
+        if (not self.turn_active or self.turn_done.is_set() or self._native_stop_pending
+                or self.paused or self.user_interrupted or self._command_active or not self.metrics.playing
+                or self.model_mismatch or self.net_outage or self.quota_until is not None
+                or self.pending_messages or self.resume_notice or self.metrics.state.effort_pending
+                or not self._play_can_start_turn() or self._native_wall_budget_expired()):
+            return denied
+        idle = 0 if self._tool_calls_this_turn else self.idle_turns + 1
+        if idle >= MAX_IDLE_TURNS:
+            return denied  # The final result takes the existing idle-turn path.
+        reason = self._continue_turn_prompt()
+        self._native_stop_offer = (idle, reason)
+        return {'continue': True, 'reason': reason}
+
+    def _native_stop_event(self, event):
+        subtype, hook_id = event.get('subtype'), event.get('hook_id')
+        if not self._native_stop_epoch or event.get('hook_event') != 'Stop' or not isinstance(hook_id, str):
+            return
+        if event.get('session_id') != self.session_id:
+            return
+        if subtype == 'hook_started':
+            self._native_stop_hook_id = hook_id
+            self._native_stop_claimed = False
+            self._native_stop_offer = None
+            self._native_stop_hook_started.set()
+        elif subtype == 'hook_response' and hook_id == self._native_stop_hook_id:
+            self._native_stop_hook_id = None
+            self._native_stop_hook_started.clear()
+            offer, self._native_stop_offer = self._native_stop_offer, None
+            if offer is None or event.get('outcome') != 'success':
+                return
+            try:
+                reply = json.loads(event.get('stdout') or '')
+            except (ValueError, TypeError):
+                return
+            idle, reason = offer
+            if reply == {'decision':'block', 'reason':reason}:
+                self.idle_turns = idle
+                self._native_stop_pending = True
+                self.metrics.turn_end()
+                # The Stop reply is the admission of the next native request.
+                # message_start acknowledges it and keeps the full first-token wait.
+                self.metrics.turn_begin(runtime='claude')
+
+    def _tool_guard(self, name, arguments=None):
+        if not self._native_stop_turn_allowed:
+            return '原生续轮正在把控制权交回主控，本次工具未执行。'
+        return super()._tool_guard(name, arguments)
 
     def _workspace_hook_guard(self, request):
         if request.get('session_id') != self.session_id:
@@ -268,6 +354,9 @@ class ClaudeRunner(SessionControls):
                     "主控已拦下，本次工具未执行。")
         if self.stop_requested or not self.turn_active or self.turn_done.is_set():
             return '发起工具请求的执行器正在退出或轮次已结束，本次未执行；等待当前会话的新指令。'
+        if self._native_stop_enabled and (self._native_stop_pending or not self._native_stop_turn_allowed
+                                          or self._native_wall_budget_expired()):
+            return '主控未确认新的 Claude 轮次或现实预算已耗尽，本次未执行。'
         return None
 
     async def _validate_effort(self, value):
@@ -305,6 +394,9 @@ class ClaudeRunner(SessionControls):
                 await self.control_task
             await asyncio.sleep(.1)
         if self.session.done or self.stop_requested:
+            return False
+        if self._native_stop_enabled and self._native_wall_budget_expired():
+            self.stop_reason = '时间预算用完'
             return False
         rows, self.pending_messages = self.pending_messages, []
         retain_fallback = self._net_force_first
@@ -467,7 +559,10 @@ class ClaudeRunner(SessionControls):
         return env
 
     def _credential_names(self) -> list[str]:
-        return list(self._provider_env()) if self.cfg.third_party else ["CLAUDE_CODE_OAUTH_TOKEN"]
+        names = list(self._provider_env()) if self.cfg.third_party else ["CLAUDE_CODE_OAUTH_TOKEN"]
+        if self._native_stop_epoch:
+            names.append('CELESTE_CLAUDE_STOP_EPOCH')
+        return names
 
     def _common_args(self) -> list[str]:
         permission = self.execution.claude_permission_mode
@@ -475,6 +570,8 @@ class ClaudeRunner(SessionControls):
                 "--model", self._model_name(), "--effort", self.effort,
                 "--strict-mcp-config", "--permission-mode", permission,
                 *(["--resume", self.session_id] if self.resume else ["--session-id", self.session_id])]
+        if self._native_stop_enabled:
+            args.append('--include-hook-events')
         autocompact = autocompact_window(self.cfg)
         if autocompact:
             args += ["--autocompact", autocompact]
@@ -563,13 +660,16 @@ class ClaudeRunner(SessionControls):
         # 去掉所有 Claude / Anthropic / MCP 相关的继承变量（例如外层 Claude Code 会话留下的推理强度、
         # 入口标记、API 密钥），只保留系统变量，再设置本项目需要的那几项。
         drop_prefixes = ("CLAUDE", "ANTHROPIC", "MCP_", "MAX_THINKING", "MAX_MCP", "DISABLE_", "OTEL_")
-        env = {k: v for k, v in os.environ.items() if not k.upper().startswith(drop_prefixes)}
+        env = {k: v for k, v in os.environ.items()
+               if not k.upper().startswith(drop_prefixes) and k.upper() != 'CELESTE_CLAUDE_STOP_EPOCH'}
         if workspace_capabilities(self.cfg).agent_location == "container":
             # docker exec -e 名字 从这里取值传进容器，令牌与密钥不会出现在命令行里
             if self.cfg.third_party:
                 env.update(self._provider_env())
             else:
                 env["CLAUDE_CODE_OAUTH_TOKEN"] = self.token
+            if self._native_stop_epoch:
+                env['CELESTE_CLAUDE_STOP_EPOCH'] = self._native_stop_epoch
             return env
         config_dir = REPO_ROOT / "agent-home" / self.cfg.agent
         config_dir.mkdir(parents=True, exist_ok=True)
@@ -683,6 +783,11 @@ class ClaudeRunner(SessionControls):
 
     async def _run_process(self, workdir: Path, first: str) -> bool:
         """启动一个 Claude Code 进程并驱动到结束。返回 True 表示本次运行结束；False 表示因额度暂停，稍后续上。"""
+        if self._native_stop_enabled:
+            self._native_stop_epoch = str(uuid.uuid4())
+            self._native_stop_seen = self._native_stop_pending = False
+            self._native_stop_requests.clear()
+            self._native_stop_hook_started.clear()
         command = self._command()
         stderr_log = None
         reader = None
@@ -788,6 +893,9 @@ class ClaudeRunner(SessionControls):
         finally:
             primary = sys.exception()
             failure = primary
+            self._native_stop_epoch = None
+            if self._native_stop_enabled:
+                self._native_stop_turn_allowed = False
             try:
                 await self._shutdown(reader)
             except BaseException as error:
@@ -1035,6 +1143,8 @@ class ClaudeRunner(SessionControls):
         self.turn_active = True
         self.turn_done.clear()
         self._tool_calls_this_turn = 0
+        self._native_stop_seen = False
+        self._native_stop_turn_allowed = True
         self._rules_inflight = None
         digest = self._startup_rules_digest
         if digest and (self._force_rules or digest != self._rules_digest):
@@ -1141,6 +1251,9 @@ class ClaudeRunner(SessionControls):
                 event = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            if event.get('type') == 'system' and event.get('subtype') in {'hook_started', 'hook_progress', 'hook_response'}:
+                self._native_stop_event(event)
+                continue
             if event.get('type') == 'stream_event':
                 from .output_usage import partial_usage_event
                 event = partial_usage_event(event)
@@ -1190,6 +1303,18 @@ class ClaudeRunner(SessionControls):
             if not self._command_active:
                 raw = event.get('event') or {}
                 if raw.get('type') == 'message_start':
+                    if self._native_stop_pending:
+                        self._native_stop_pending = False
+                        self._native_stop_turn_allowed = (
+                            not self.paused and not self.user_interrupted
+                            and not any(not row.get('next_turn') for row in self.pending_messages)
+                            and not self.resume_notice and not self.metrics.state.effort_pending
+                            and self._play_can_start_turn() and not self._native_wall_budget_expired())
+                        self.turns += 1
+                        self.turn_id = str(self.turns)
+                        self._tool_calls_this_turn = 0
+                        # The aggregate result still belongs to this original stdin input.
+                        self.metrics.turn_acknowledged(self.turn_id)
                     self._check_reply_model(event, raw.get('message') or {})
                     if (raw.get('message') or {}).get('model') != '<synthetic>':
                         self._net_ok()
@@ -1346,6 +1471,12 @@ class ClaudeRunner(SessionControls):
             if self._command_active:
                 self._turn_done.set()
         elif etype == "result":
+            self._native_stop_pending = False
+            if (self._native_stop_enabled and not self._native_stop_seen and not self.paused
+                    and self.metrics.playing and subtype == 'success' and not event.get('is_error')
+                    and self._play_can_start_turn()):
+                self._agent_pause('Claude 托管 Stop 钩子没有连上主控，请核对分支容器镜像后继续。',
+                                  kind='error', category='external_dependency')
             if self._guide_reading is not None and subtype == 'success' and not event.get('is_error'):
                 self._confirm_current_rules()
                 self._guide_reading.confirm_scope()

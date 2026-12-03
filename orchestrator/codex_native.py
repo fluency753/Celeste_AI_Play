@@ -54,6 +54,9 @@ async def native_tool_hook(runner, data):
         def turn_guard():
             if getattr(runner, 'wall_budget_expired', lambda: False)():
                 return '现实时间预算已用完，本次原生工具未执行。'
+            goal = getattr(runner, 'native_goal', None)
+            if goal is not None and not goal.allows_turn_tools():
+                return '主控已暂停或停止原生续轮，本次原生工具未执行。'
             if getattr(runner, 'stop_requested', False) or not owns_active_turn(runner, data.get('session_id'), turn):
                 return '发起此请求的轮次已结束，本次未执行；等待当前轮次的新指令。'
             return None

@@ -77,6 +77,9 @@ def add_gate_route(app, metrics=None, live_remind_s: float | None = None, sessio
             if callback is None:
                 return JSONResponse({'decision': 'deny', 'reason': '没有正在接管的 Codex 会话', 'context': ''}), tool
             return JSONResponse(await callback(data)), tool
+        if data.get('engine') == 'claude' and data.get('hook_event_name') == 'Stop':
+            callback = getattr(session, 'workspace_stop_hook', None)
+            return JSONResponse(await callback(data) if callback else {'continue': False}), None
         owner_guard = getattr(session, 'workspace_hook_guard', None)
         if owner_guard is None and session is not None:
             return JSONResponse({'decision': 'deny', 'reason': '没有正在接管的 Claude 工具会话，本次未执行。', 'context': ''}), tool

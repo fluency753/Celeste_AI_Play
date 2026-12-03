@@ -39,6 +39,21 @@ def container_name(agent: str) -> str:
     return f"celeste-agent-{slug(agent)}"
 
 
+def _run_container_name(cfg: RunConfig) -> str:
+    tag = cfg.agent + ('-explore' if cfg.knowledge_profile == 'explore' else '')
+    normal = container_name(tag)
+    if cfg.engine != 'claude' or not cfg.native_continuation:
+        return normal
+    running = docker('ps', '--filter', 'name=^/' + re.escape(normal) + '$', '--format', '{{.Names}}')
+    if normal in running.stdout.splitlines():
+        processes = docker('top', normal, '-eo', 'pid,uid,comm').stdout.splitlines()
+        if not processes or not any('UID' == heading for heading in processes[0].split()):
+            raise RuntimeError(f'无法核对 {normal} 是否仍在使用原试玩会话。')
+        if any(row.split()[1] == '1500' for row in processes[1:] if len(row.split()) >= 2):
+            raise RuntimeError(f'{normal} 仍有试玩进程。请停下原会话后续跑，或为试验使用独立的智能体标签。')
+    return f'celeste-native-goal-trial-{slug(tag)}'
+
+
 def docker(*args: str, check: bool = True, timeout: float = 120) -> subprocess.CompletedProcess:
     result = subprocess.run([find_docker_exe(), *args], capture_output=True, text=True,
                             encoding="utf-8", errors="replace", timeout=timeout)
@@ -348,7 +363,7 @@ def ensure_container(cfg: RunConfig, log=print) -> str:
     image_id = image.stdout.strip()
     # Reject an unsafe pre-existing layout before backing up/removing a container.
     _workspace_git(cfg)
-    name = container_name(cfg.agent + ("-explore" if cfg.knowledge_profile == "explore" else ""))
+    name = _run_container_name(cfg)
     inspect = docker("inspect", "-f", "{{.State.Running}}|{{.Image}}|{{json .Config.Labels}}|{{json .Mounts}}", name, check=False)
     if inspect.returncode == 0:
         running, container_image, labels, mounts = inspect.stdout.strip().split("|", 3)

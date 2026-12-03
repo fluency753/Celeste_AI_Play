@@ -91,6 +91,7 @@ class CodexRPC:
         self.closing = False
         self.transport_lost = False
         self.exclusive_player = False
+        self.native_goals = False
         self.disconnect = None       # What was observed when the stream ended unexpectedly.
         self._stderr_start = 0
 
@@ -108,8 +109,14 @@ class CodexRPC:
             await self.before_start()
         command = self.placement.launch_codex(self.container, self.owner, self.environment)
         if self.exclusive_player:
-            command.extend(['--disable', 'goals'])
             env.update(self.environment)
+        if self.native_goals:
+            for index in range(len(command) - 2, -1, -1):
+                if command[index:index + 2] == ['--disable', 'goals']:
+                    del command[index:index + 2]
+            command.extend(['--enable', 'goals'])
+        elif self.exclusive_player:
+            command.extend(['--disable', 'goals'])
         self.proc = await asyncio.create_subprocess_exec(
             *command,
             cwd=str(self.directory.resolve()), env=env, stdin=asyncio.subprocess.PIPE,
@@ -135,7 +142,7 @@ class CodexRPC:
         payload = (json.dumps(data, ensure_ascii=False) + "\n").encode("utf-8")
         async with self.write_lock:
             if self.before_send and 'method' in data:
-                self.before_send(data['method'])
+                self.before_send(data['method'], data.get('params') or {})
             self.proc.stdin.write(payload)
             await self.proc.stdin.drain()
 
@@ -240,13 +247,17 @@ class CodexRPC:
                 if not future.done():
                     future.set_exception(failure or ConnectionError(self.disconnect_message()))
 
-    async def close(self):
+    def begin_close(self):
         self.closing = True   # The stream ending from here on is our own shutdown.
+        if self.proc and self.proc.returncode is None and not self.proc.stdin.is_closing():
+            self.proc.stdin.close()
+
+    async def close(self):
         failure = None
         released = False
         try:
+            self.begin_close()
             if self.proc and self.proc.returncode is None:
-                self.proc.stdin.close()
                 try:
                     await asyncio.wait_for(self.proc.wait(), 5)
                 except asyncio.TimeoutError:

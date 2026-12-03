@@ -91,6 +91,7 @@ class CodexRunner(ModelRecovery, SessionControls):
         self.thread_ready = False
         self.require_exclusive = False
         self._budget_expired = False
+        self.native_goal = None
         self._turn_start_sent = False
         self._observation_delivery_lock = asyncio.Lock()
         self.fatal = None
@@ -267,6 +268,12 @@ class CodexRunner(ModelRecovery, SessionControls):
             return  # Raw messages may include analysis; never publish them.
         if self.session_id and params.get('threadId') not in (None, self.session_id):
             return
+        if self.native_goal and self.session_id and params.get('threadId') == self.session_id:
+            self.native_goal.notice(method, params)
+            if self.native_goal.running and method == 'turn/started':
+                started = (params.get('turn') or {}).get('id')
+                if isinstance(started, str) and started:
+                    self.native_goal.started(started)
         if (method == 'turn/started'
                 and self.turn_active and self.turn_id is None
                 and self.session_id and params.get('threadId') == self.session_id):
@@ -345,6 +352,8 @@ class CodexRunner(ModelRecovery, SessionControls):
             if self._guide_reading is not None and self.turn_result.get('status') == 'completed':
                 self._guide_reading.confirm_scope()
             self.turn_done.set()
+            if self.native_goal and self.native_goal.running:
+                self.native_goal.completed()
 
     # ---------------- 经 turn/steer 送达的内容回执
 
@@ -521,6 +530,11 @@ class CodexRunner(ModelRecovery, SessionControls):
             return {'contentItems': [{'type': 'inputText',
                                       'text': '工具请求不属于当前 Player 线程与轮次，未执行。'}],
                     'success': False}
+        if (method == 'item/tool/call' and self.native_goal
+                and not self.native_goal.allows_turn_tools()):
+            return {'contentItems': [{'type': 'inputText',
+                                      'text': '主控已暂停或停止原生续轮，本次工具未执行。'}],
+                    'success': False}
         return await self._request(method, params)
 
     async def _request(self, method, params):
@@ -554,6 +568,8 @@ class CodexRunner(ModelRecovery, SessionControls):
                 return '发起此请求的轮次已结束，动作未执行；等待当前轮次的新指令。'
             if self._sampling_epoch != origin_epoch:
                 return '模型连接中断后已重新生成，这次请求作废，动作未执行；如仍需要请重新发起。'
+            if self.native_goal and not self.native_goal.allows_turn_tools():
+                return '主控没有放行当前原生轮次，本次动作未执行。'
             return None
         if name in {'celeste_bash', 'celeste_write'}:
             return await self._notes_response({'contentItems': [{'type': 'inputText', 'text':
@@ -785,8 +801,15 @@ class CodexRunner(ModelRecovery, SessionControls):
     async def _steer_user(self, text):
         if self.wall_budget_expired():
             raise RuntimeError('现实时间预算已用完，消息未提交。')
+        if self.native_goal and not self.native_goal.allows_turn_tools():
+            raise RuntimeError('原生续轮正在把控制权交回主控，等待下一轮提交。')
         await self.rpc.request("turn/steer", {"threadId": self.session_id,
             "expectedTurnId": self.turn_id, "input": [{"type": "text", "text": text}]})
+
+    def _can_steer_controls(self):
+        # User-controlled input can take the next explicit turn after the
+        # native scheduler yields, without a steered input stuck in an ending turn.
+        return self.native_goal is None or not self.native_goal.running
 
     def _offer_token_change(self, origin_turn, epoch):
         if self._steerable(origin_turn) and not self.paused:
@@ -815,6 +838,10 @@ class CodexRunner(ModelRecovery, SessionControls):
         return effort
 
     async def _interrupt_user(self):
+        if self.native_goal and self.native_goal.running:
+            await self.native_goal.pause()
+            if self.user_interrupted:
+                return
         if self.turn_active and self.turn_id and not self.turn_done.is_set():
             self.user_interrupted = True
             turn = self.turn_id
@@ -823,9 +850,12 @@ class CodexRunner(ModelRecovery, SessionControls):
             except (RuntimeError, OSError, TimeoutError):
                 # A simultaneous budget interrupt may already have ended this turn.
                 if not self._terminal_turn(turn):
+                    self.user_interrupted = False
                     raise
 
     def _terminal_turn(self, turn):
+        if self.native_goal and turn in self.native_goal.terminal_turns:
+            return True
         result = self.turn_result or {}
         return bool(turn and result.get('id') == turn and result.get('status') in ('interrupted', 'completed', 'failed'))
 
@@ -869,11 +899,30 @@ class CodexRunner(ModelRecovery, SessionControls):
             return await self._stopped_reason()
         return self.session.done_reason if self.session is not None and self.session.done else '现实时间预算用完'
 
-    def _before_rpc_send(self, method):
+    def _before_rpc_send(self, method, params=None):
+        if method == 'thread/goal/set' and (params or {}).get('status') == 'active' and self.native_goal:
+            self.native_goal.before_activate()
         if method == 'turn/start' and self._has_play_budget():
             if self.wall_budget_expired():
                 raise TurnStartNotSent('现实时间预算已用完，本次轮次未启动。')
             self._turn_start_sent = True
+
+    def _begin_codex_turn(self, effort, fast):
+        self.turn_done.clear()
+        self.turn_result = None
+        self.turns += 1
+        self.message_text.clear()
+        self.turn_active, self.turn_id = True, None
+        self.turn_fast = fast
+        tier = 'priority' if fast else 'default'
+        self._begin_model_turn(fast=fast, service_tier=tier, effort=effort, runtime='codex')
+        return tier
+
+    def _controller_turn_params(self, text, effort):
+        tier = self._begin_codex_turn(effort, self.fast_mode)
+        tier_field = 'serviceTier' if self.native_goal else 'serviceTierForTurn'
+        return {'threadId': self.session_id, 'effort': effort, tier_field: tier,
+                'input': [{'type': 'text', 'text': text}]}
 
     async def _request_turn_start(self, params):
         if not self._has_play_budget():
@@ -940,6 +989,8 @@ class CodexRunner(ModelRecovery, SessionControls):
         # one JSON-RPC response. Long play sessions exceed the transport line limit.
         params = {**params, 'excludeTurns': True}
         try:
+            if self.native_goal:
+                await self.native_goal.read_before_resume(params['threadId'])
             result = await self.rpc.request("thread/resume", params)
         except RuntimeError as exc:
             if 'not found' in str(exc).lower() or 'no rollout' in str(exc).lower():
@@ -1035,6 +1086,10 @@ class CodexRunner(ModelRecovery, SessionControls):
                        "不连接游戏，不调用游戏观察、动作或在线模拟工具，不自行开始下一章。用户没有发消息时安静等待。")
             prompt += '\n' + notification('wake_chat', cfg=self.cfg)
         (self.run_dir / ("chat_system_prompt.md" if self.chat_only else "system_prompt.md")).write_text(prompt, encoding="utf-8")
+        if self.cfg.native_continuation and self._has_play_budget():
+            from .codex_goal_continuation import CodexGoalContinuation
+            self.native_goal = CodexGoalContinuation(self)
+            self.rpc.native_goals = True
         hello = await self.rpc.start()
         if self.require_exclusive:
             # The lock is held by Codex, not by a repo-local advisory lock.
@@ -1122,6 +1177,8 @@ class CodexRunner(ModelRecovery, SessionControls):
         self._thread_state = {'session_id': self.session_id, 'engine': 'codex', 'model': result['model'],
                               'session_storage': self.execution.codex_storage, 'session_container': self.container,
                               **resolved_profile}
+        if self.native_goal:
+            await self.native_goal.prepare()
         print(f"[codex] 独立会话 {self.session_id} · {result['model']} · {self.metrics.state.effort}", flush=True)
         self.thread_ready = True
 
@@ -1173,6 +1230,8 @@ class CodexRunner(ModelRecovery, SessionControls):
             opening = not self.chat_only
             retry_rows, retry_input = [], False
             while True:
+                if self.fatal:
+                    raise RuntimeError(self.fatal)
                 self._open_play_at_study_deadline()
                 if self._budget_remaining(started) <= 0:
                     self._stop_budget_clock()
@@ -1200,6 +1259,21 @@ class CodexRunner(ModelRecovery, SessionControls):
                 if self._budget_remaining(started) <= 0:
                     self._stop_budget_clock()
                     break
+                if self.native_goal and not opening and not retry_input and self.metrics.playing and not self.paused:
+                    if not self._play_can_start_turn():
+                        if gone := self.session.game_exit_notice():
+                            self._agent_pause(gone, category='external_dependency')
+                        await asyncio.sleep(.05)
+                        continue
+                    if not self.native_goal.needs_controller_turn():
+                        try:
+                            await self.native_goal.run()
+                        except CodexRPCError as error:
+                            if not is_model_unavailable(error.error):
+                                raise
+                            await self._wait_for_model(error.error)
+                            message, retry_input = self._model_recovery_prompt(), True
+                        continue
                 fresh = list(self.pending_messages)
                 assigned = retry_rows + fresh
                 self.pending_messages.clear()
@@ -1209,22 +1283,12 @@ class CodexRunner(ModelRecovery, SessionControls):
                 self.tool_notice = ''
                 if self.paused and not self.chat_only:
                     message += '\n' + self._paused_notice()
-                self.turn_done.clear()
-                self.turn_result = None
-                self.turns += 1
-                self.message_text.clear()
-                self.turn_active, self.turn_id = True, None
                 pending = self.metrics.state.effort_pending
                 effort = pending or self.metrics.state.effort
-                self.turn_fast = self.fast_mode
-                tier = "priority" if self.turn_fast else "default"
-                self._begin_model_turn(fast=self.turn_fast, service_tier=tier, effort=effort, runtime="codex")
                 offered_notes = self._fresh_notes()
                 turn_input = message + ('\n\n' + '\n'.join(text for _, text in offered_notes) if offered_notes else '')
                 try:
-                    response = await self._request_turn_start({"threadId": self.session_id, "effort": effort,
-                        "serviceTierForTurn": tier,
-                        "input": [{"type": "text", "text": turn_input}]})
+                    response = await self._request_turn_start(self._controller_turn_params(turn_input, effort))
                     if response is None:
                         return await self._budget_stop_reason()
                 except TimeoutError as error:

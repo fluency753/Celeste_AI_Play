@@ -292,6 +292,7 @@ class RunConfig:
     room_scale: float = 2.0          # 房间的长、高每变成这么多倍，存入的轮次乘这么多（2 = 与面积成正比），向上取整
     death_bonus: int = 1             # 在游戏里死亡一次补的规划轮次
     playback: bool = True            # 执行前把这次规划里模拟器推演过的路线画进游戏（规划回放，见 playback.py）
+    native_continuation: bool = False
     playback_ratio: int = 100        # 每多少条推演画一条路线（线条数随推演条数等比增长）
     playback_min_tracks: int = 40    # 每一轮至少画几条（推演少于这个数时全画）
     playback_stream_interval_s: float = 1.0  # 搜索中预览的采样间隔；0关闭

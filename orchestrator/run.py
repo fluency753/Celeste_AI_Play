@@ -129,6 +129,8 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
                         help='让已有的本机 Codex 桌面会话经 MCP 执行正式限时速通，由主控计预算、录制并核验成绩')
     ap.add_argument('--external-player-wake', action=argparse.BooleanOptionalAction, default=None,
                     help='Windows 桌面速通：按继续时唤起原会话，确认模型开跑后才计时')
+    ap.add_argument('--native-continuation', action=argparse.BooleanOptionalAction, default=None,
+                    help='试验：由受管 Codex Goal 或 Claude Code 托管钩子续轮')
     ap.add_argument("--autocompact", help="上下文自动压缩的窗口大小：auto，或 100000~1000000 的 token 数。不写时依次取模型档案（providers.json 模型行）、提供方的设置，开了节省上下文时用 500000，否则用 Claude Code 默认；续跑沿用原运行显式设的值")
     ap.add_argument("--no-study", action="store_true", help="跳过开始前的读知识库阶段（调试用）")
     ap.add_argument("--study-minutes", type=float, default=60.0,
@@ -854,6 +856,15 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
                         changed_save_context=args.save_context is not None and
                         cfg.save_context != bool(profile_origin.get('save_context', False)))
     cfg._machine_settings_origin = machine_origin
+    cfg.native_continuation = (args.native_continuation if args.native_continuation is not None
+                               else bool(previous and previous['state'].get('native_continuation')))
+    if cfg.native_continuation:
+        if args.no_agent or cfg.external_player:
+            ap.error('--native-continuation 需要由本主控启动并管理执行器')
+        if cfg.engine == 'claude':
+            if not execution_environment(cfg).capabilities.needs_container:
+                ap.error('Claude 原生续轮需要项目容器中的托管 Stop 钩子')
+            cfg.image = 'celeste-agent:native-goal-trial'
     if (sys.platform == 'win32' and cfg.engine == 'codex' and not (args.no_agent or cfg.external_player)
             and execution_environment(cfg).local_files and (args.no_hud or args.no_hud_window)):
         ap.error('宿主机独占试玩需要专用 HUD 来交互，请开启 HUD 和 HUD 窗口后重试')
@@ -914,6 +925,7 @@ def write_run_state(run_dir: Path, cfg: RunConfig, session_id: str | None, previ
         all_chapters = plan_pieces = None
     state = {"agent": cfg.agent, "save": cfg.save, "save_slot": cfg.save_slot, "cutscene_mode":cfg.cutscene_mode, "action_permissions":cfg.action_permissions, "allow_chapter_reset":cfg.allow_chapter_reset, "allow_detour":bool(getattr(cfg,"allow_detour",False)), "play_scope":cfg.play_scope, "completion_policy":cfg.completion_policy, "visited_maps":cfg.visited_maps, "model": cfg.model, "provider": cfg.provider, "engine": cfg.engine, "requested_model":cfg.model, "mcp_port":cfg.mcp_port,
              "effort": cfg.effort, "max_minutes": cfg.max_minutes, "knowledge_profile": cfg.knowledge_profile,
+             "native_continuation": cfg.native_continuation,
              "runtime": cfg.runtime, "pause_limit": cfg.pause_limit, "planning_rules": {"rounds_per_room": cfg.rounds_per_room, "room_scale": cfg.room_scale}, "sim": cfg.sim, "sim_assist": cfg.sim_assist, "stiffness": cfg.stiffness, "token_drift": cfg.token_drift, "formal_thought": cfg.formal_thought, "collision_image": cfg.collision_image, "save_context": cfg.save_context, "autocompact": cfg.autocompact, "live": cfg.live, "live_mode": cfg.live, "mode": cfg.mode, "record": cfg.record, "playback": cfg.playback, "hud_mod": cfg.hud_mod, "all_chapters": all_chapters, "plan_pieces": plan_pieces,
              "piece_pending": (cfg.cutscene_mode == 'agent' and cfg.resume_pending) if piece_pending is None else piece_pending,
              "completion_pending":cfg.resume_completion_pending, "session_id": session_id,

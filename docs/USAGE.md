@@ -234,6 +234,7 @@ agent 操作触发关卡街机或主菜单 PICO-8 入口时，在切场景及解
 | `--save` | 必填 | 游戏内存档名；与当前存档不一致时拒绝开始。同名的存档用 `--save-slot <槽位>` 区分 |
 | `--create-save` | 关 | 新建一个存档：放在现有最新存档的下一个槽位（不填中间的空位），名字可以与已有存档重复；只能从序章开始，不能与 `--resume`、`--skip-enter` 合用 |
 | `--mode` | 见上表 | 游玩模式：`speedrun` 或 `explore`；续跑不能改。旧参数 `--knowledge full/explore` 等同 |
+| `--native-continuation` / `--no-native-continuation` | 关（续跑沿用） | 分支试验。由受管 Codex 的原生 Goal 或 Claude Code 的托管 Stop 钩子续轮。主控继续核验游戏目标、额度与暂停。外部桌面附着模式不支持。Claude 使用独立试验容器，镜像通过 `docker build -t celeste-agent:native-goal-trial agent-container` 构建。并行试验使用独立智能体标签，防止共享工作区和会话卷。Codex 异常退出后若仍有活动的原生 Goal，可用 `--no-native-continuation` 续跑原会话。 |
 | `--model` | `opus` | Claude Code 模型别名，如 `opus`、`fable`、`haiku`；第三方提供方用它自己的模型名，如 DeepSeek 的 `deepseek-flash` |
 | `--provider` | `anthropic` | 模型提供方：`anthropic`（Claude 订阅令牌）或 `configs\providers.json` 里的第三方，如 `deepseek`，见 4.9 节 |
 | `--effort` | `high` | 开局的推理强度，如 `low`、`medium`、`high`、`xhigh`、`max`（可用的档位由模型决定）；之后智能体可以用 `set_effort` 自己调整 |

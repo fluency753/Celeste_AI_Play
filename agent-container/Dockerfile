@@ -46,6 +46,7 @@ COPY init-firewall.sh /usr/local/sbin/init-firewall.sh
 COPY entrypoint.sh /usr/local/sbin/entrypoint.sh
 COPY netcheck.py /opt/netcheck.py
 COPY celeste-gate.py /usr/local/lib/celeste/gate.py
+COPY celeste-stop.py /usr/local/lib/celeste/stop.py
 RUN chmod 644 /etc/claude-code/managed-settings.json /usr/local/lib/celeste/gate.py \
     /etc/codex/requirements.toml /usr/local/lib/celeste/codex-tool-hook.py /usr/local/lib/celeste/codex-shell.py \
     /usr/local/lib/celeste/codex-app-server.py \
