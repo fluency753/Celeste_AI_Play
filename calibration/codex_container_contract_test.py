@@ -105,6 +105,8 @@ class ContainerContractTests(unittest.IsolatedAsyncioTestCase):
                 def close(self):
                     proc.returncode = 0
                     stream.feed_eof()
+                def is_closing(self):
+                    return proc.returncode is not None
             proc.stdin = Input()
             proc.wait = AsyncMock(return_value=0)
             with patch('orchestrator.codex_container.ensure_runtime') as ready, \

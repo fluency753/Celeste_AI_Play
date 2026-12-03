@@ -382,3 +382,19 @@ class ClaudeStopContinuationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.session.wall_budget_expired())
         self.assertIn('预算', self.runner._tool_guard('act'))
         self.assertEqual(self.runner.turns, 1)
+
+    async def test_stop_request_that_arrives_before_the_hook_started_event_still_continues(self):
+        # 钩子的请求可能比主控读到输出流里的 hook_started 早到；晚 0.9 秒到也要接上原生续轮。
+        authorization = asyncio.create_task(self.request(1))
+        await asyncio.sleep(.9)
+        self.hook_event('hook_started', 'late-stop')
+        self.assertTrue((await authorization)['continue'])
+
+    async def test_stop_hook_that_reached_the_controller_is_not_reported_as_missing(self):
+        # hook_started 一直没读到时拒绝续轮即可；钩子已连上主控，不能以"没有连上主控"暂停试玩。
+        paused = []
+        with patch.object(type(self.runner), '_play_can_start_turn', return_value=True), \
+             patch.object(self.runner, '_agent_pause', side_effect=lambda *args, **kwargs: paused.append(args)):
+            self.assertFalse((await self.request(1))['continue'])
+            self.runner._handle({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': '', 'usage': {}})
+        self.assertEqual(paused, [])

@@ -184,6 +184,9 @@ async def _kill_and_wait(proc, label):
         raise RuntimeError(f'{label}终止后仍未确认退出') from error
 
 
+NATIVE_STOP_HOOK_WAIT_S = 2.0   # 托管 Stop 钩子的请求等主控读到对应 hook_started 的上限（秒）
+
+
 class ClaudeRunner(SessionControls):
     capabilities = RuntimeCapabilities()
     supports_interrupt = True        # 控制台"中断"：结束运行、游戏保持冻结、可续跑
@@ -288,8 +291,11 @@ class ClaudeRunner(SessionControls):
                 or request_id in self._native_stop_requests
                 or request.get('session_id') != self.session_id):
             return denied
+        # 本代的钩子已经连上主控：结果到达时不能再按"钩子没有连上"暂停试玩。
+        self._native_stop_seen = True
         try:
-            await asyncio.wait_for(self._native_stop_hook_started.wait(), .75)
+            # 钩子的请求可能比主控读到输出流里的 hook_started 早到；等待须短于 stop.py 的 3 秒请求超时。
+            await asyncio.wait_for(self._native_stop_hook_started.wait(), NATIVE_STOP_HOOK_WAIT_S)
         except asyncio.TimeoutError:
             return denied
         if (epoch != self._native_stop_epoch or not self._native_stop_hook_id

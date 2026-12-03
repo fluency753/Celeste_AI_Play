@@ -6,6 +6,7 @@
 
 - **项目 1.62.0：原生续轮分支试验。** 主控的 `--native-continuation` 在正常开场后交给 Codex Goal 自动续轮，Claude 容器通过托管 Stop 钩子询问主控是否继续。续跑可显式关掉试验。用户消息、暂停、现实预算和游戏达成核验仍由主控处理。Claude 使用独立的 `celeste-agent:native-goal-trial` 镜像。桥接与 Runtime 版本不变。实机待验收。
   - 在断网容器接本地模拟模型，核对 Codex 原生轮启动、预算中断和 Goal 暂停，以及 Claude 托管钩子续轮、原生回执和待发用户消息优先。真实游戏、录像及账户服务档留待实机验收。
+  - 合入前修正：Claude 托管 Stop 钩子的请求比主控读到 hook_started 早到时，主控等待上限由 0.75 秒改为 2 秒，且一收到本代钩子的请求就记为已连上，不再在这种时序下以"Stop 钩子没有连上主控"误停试玩；补两条回归（旧代码下均失败）。Codex 传输关闭的契约测试替身补上 `is_closing`，全量回归不再卡在 `codex_container_contract_test`。
 
 ## 2026-12-02
 
