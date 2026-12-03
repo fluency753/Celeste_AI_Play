@@ -95,8 +95,8 @@ class ExternalPlayerTests(unittest.IsolatedAsyncioTestCase):
         self.cfg.collision_image = 'off'
         self.bridge = Bridge(start=(CITY, 'A'), slot=14, save='Speedrun')
 
-    async def wait_for(self, condition):
-        async with asyncio.timeout(8):
+    async def wait_for(self, condition, limit=8):
+        async with asyncio.timeout(limit):
             while not condition():
                 await asyncio.sleep(.02)
 
@@ -115,7 +115,9 @@ class ExternalPlayerTests(unittest.IsolatedAsyncioTestCase):
               patch('orchestrator.run.ensure_obs', return_value=False) as ensure_obs):
             task = asyncio.create_task(run.run_async(self.cfg, self.args, run_dir, None))
             try:
-                await self.wait_for(lambda: self.cfg.mcp_port or task.done())
+                # 只是上限：启动到工具服务就绪本机约 0.1 秒，但 Windows CI 上曾有一次同步步骤卡了 9.8 秒。
+                # 放到工具服务自身的启动上限（http_service 的 15 秒）之上，真卡住时先由主控报出自己的错误。
+                await self.wait_for(lambda: self.cfg.mcp_port or task.done(), limit=30)
                 if task.done():
                     await task
                 yield task, run_dir, capture, ensure_obs

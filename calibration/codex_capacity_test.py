@@ -177,7 +177,9 @@ class CodexCapacityTests(unittest.IsolatedAsyncioTestCase):
             async def finish(number, failed):
                 if during_turn and number == 1:
                     await during_turn(runner, session, metrics, actions)
-                    if runner.stop_requested:
+                    # 预算到期时原轮次已被打断，不会再正常结束、也不会通关；不在这里补报，
+                    # 否则主控读结束原因稍晚一点（慢机器上）就会读到夹具补的"隔离验证完成"。
+                    if runner.stop_requested or runner.wall_budget_expired():
                         return
                 if report_goal:
                     session.agent_stop = {'reason': '已解决的历史阻塞'}
@@ -553,6 +555,20 @@ class CodexCapacityTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result['runner'].paused)
         self.assertEqual(result['shutdown'], 'release')
         self.assertEqual(delivery_order, ['interrupt', 'image cancelled'])
+
+    async def test_budget_cutoff_reason_does_not_depend_on_controller_speed(self):
+        # 主控在原轮次结束后稍晚才读结束原因（慢机器，CI 上 3db6a1b 那次），仍应报预算用完；
+        # 夹具不能在预算到期后再补报一次正常结束与通关。
+        original = CodexRunner._budget_stop_reason
+
+        async def slow(runner):
+            await asyncio.sleep(.05)
+            return await original(runner)
+
+        with patch.object(CodexRunner, '_budget_stop_reason', slow):
+            await self.test_budget_cutoff_interrupts_without_waiting_for_inflight_image()
+            await self.test_budget_cutoff_cancels_new_image_from_finished_game_action()
+            await self.check_cutoff_terminal_event('container')
 
     async def test_budget_cutoff_cancels_new_image_from_finished_game_action(self):
         interrupted = threading.Event()
