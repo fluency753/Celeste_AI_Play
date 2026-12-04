@@ -34,7 +34,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends poppler-utils \
     && rm -rf /var/lib/apt/lists/*
 
 # 显卡计算（只对本机设置开了显卡的智能体有用，见 docs/DEPLOY.md「容器显卡」）：NVIDIA 官方 Debian 12 软件源的
-# CUDA 13.5 编译器 nvcc 与运行库（依赖带上 CCCL，即 Thrust/CUB 头文件），约 40～60 MB；不装驱动，驱动在宿主机，
+# CUDA 13.5 编译器 nvcc 与运行库（依赖带上 CCCL，即 Thrust/CUB 头文件），下载约 90 MB；不装驱动，驱动在宿主机，
 # 由 docker run --gpus all 直通（WSL2 下是 /dev/dxg 与 libcuda）。13.5 支持 RTX 50 系（sm_120），宿主驱动要支持 CUDA 13.5。
 ADD https://developer.download.nvidia.com/compute/cuda/repos/debian12/x86_64/cuda-keyring_1.1-1_all.deb /tmp/cuda-keyring.deb
 RUN dpkg -i /tmp/cuda-keyring.deb && rm /tmp/cuda-keyring.deb \
