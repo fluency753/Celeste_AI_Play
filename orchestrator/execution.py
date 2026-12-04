@@ -108,6 +108,7 @@ class ContainerEnvironment:
 
     def launch_claude(self, cfg, instance, common, prompt_file, builtin, tools, credentials, limits, background):
         from .config import find_docker_exe
+        from .container import gpu_enabled
         from .sim_mode import agent_sim
         mcp = json.dumps({'mcpServers': {'celeste': {
             'type': 'http', 'url': f'http://host.docker.internal:{cfg.mcp_port}/mcp'}}})
@@ -116,7 +117,10 @@ class ContainerEnvironment:
             *[arg for name in credentials for arg in ('-e', name)],
             '-e', 'MCP_TOOL_TIMEOUT=900000', '-e', 'MAX_MCP_OUTPUT_TOKENS=40000',
             *([] if background else ['-e', 'CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1']),
-            '-e', 'CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1',
+            # 开了显卡的容器（本机设置 gpu_agents）不带这个变量：Claude Code 见到它就强制用 bubblewrap 跑 Bash，不管托管配置的
+            # sandbox.enabled，还把 enableWeakerNestedSandbox 当成关，在容器里 bwrap 改不了只读的 /proc/sys 而每条命令都失败；
+            # 即使跑得起来，bwrap 的 --dev /dev 也会藏起显卡设备。代价：这类智能体的程序看得到登录令牌（DEPLOY 4.5 节第 6 步）。
+            *([] if gpu_enabled(cfg) else ['-e', 'CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1']),
             '-e', f'BASH_DEFAULT_TIMEOUT_MS={limits[0]}', '-e', f'BASH_MAX_TIMEOUT_MS={limits[1]}',
             instance, 'claude', *common,
             '--restricted', '--add-dir', self.path(cfg, 'kb'),

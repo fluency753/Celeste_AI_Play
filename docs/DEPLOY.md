@@ -203,7 +203,7 @@ Steam 版的默认位置是 `C:\Program Files (x86)\Steam\steamapps\common\Celes
 6. 可选：**容器显卡**（让智能体的程序用宿主的 NVIDIA 显卡，例如把搜索移植到 CUDA）。
    - 条件：宿主装了支持 CUDA 13.5 的 NVIDIA 驱动（`nvidia-smi` 右上角的 CUDA Version ≥ 13.5；RTX 50 系是 sm_120），Docker Desktop 用 WSL 2；先确认 `docker run --rm --gpus all --entrypoint nvidia-smi celeste-agent:0.1 -L` 能列出显卡。
    - 开法：新建 `configs\local.container.json`（不入库），列出要开显卡的智能体标签：`{"gpu_agents": ["opus5.5-tasopt"]}`。只对 Claude 执行器生效。下次开跑或续跑时，主控发现容器的 `gpus` 标签不同，按重建流程重建（工作区、会话与 `/tmp` 保留），用 `--gpus all` 建并传 `CELESTE_GPU=1`。
-   - **代价：这个智能体的 Bash 不再在沙箱里运行。** Claude Code 的 Bash 沙箱固定用 bubblewrap 的 `--dev /dev`，显卡设备（WSL 2 的 `/dev/dxg`、Linux 的 `/dev/nvidia*`）不在里面，也没有放行设备的设置项，所以入口脚本把托管配置的 `sandbox.enabled` 改成 false（`agent-container\gpu_settings.py`），其余各项不变。容器本身、出站防火墙、托管配置拒绝联网工具与钩子门禁照旧：程序仍碰不到本机文件、上不了外网；但程序能连所用模型平台的域名，也能以 agent 用户读到同一容器里 Claude Code 进程的环境（含登录令牌）。`orchestrator.verify` 的 Bash 沙箱一项对这样的容器会报不通过，这是预期的。
+   - **代价：这个智能体的 Bash 不再在沙箱里运行。** Claude Code 的 Bash 沙箱固定用 bubblewrap 的 `--dev /dev`，显卡设备（WSL 2 的 `/dev/dxg`、Linux 的 `/dev/nvidia*`）不在里面，也没有放行设备的设置项，所以入口脚本把托管配置的 `sandbox.enabled` 改成 false（`agent-container\gpu_settings.py`），其余各项不变。容器本身、出站防火墙、托管配置拒绝联网工具与钩子门禁照旧：程序仍碰不到本机文件、上不了外网；但程序能连所用模型平台的域名，环境里也有登录令牌：主控启动这类智能体的 Claude Code 时不带 `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`（Claude Code 见到它就强制用 bubblewrap 跑 Bash，不管 `sandbox.enabled`，还把 `enableWeakerNestedSandbox` 当成关，在容器里每条 Bash 都会失败）。`orchestrator.verify` 的 Bash 沙箱一项对这样的容器会报不通过，这是预期的。
    - 验证：`docker exec -u agent celeste-agent-<标签> nvidia-smi -L`；在工作区编一个 CUDA 小程序（`nvcc -arch=sm_120`）跑一遍。显卡程序的浮点结果要和模拟器逐帧核对：CUDA 默认把乘加合并成 FMA，与 .NET 的逐步舍入不同，要逐位一致时编译加 `-fmad=false`。
 
 ### 4.6 智能体平台

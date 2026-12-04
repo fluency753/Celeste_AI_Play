@@ -4,6 +4,11 @@
 
 ## 2026-12-04
 
+- **项目 1.63.1：修正 1.63.0 开了显卡的智能体 Bash 全部失败。**只改主控启动容器里 Claude Code 的参数；镜像、桥接与常驻核心不变。
+  - 主控一直给容器里的 Claude Code 带 `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`（不让程序看到登录令牌）。Claude Code 见到它就强制用 bubblewrap 跑 Bash，不管托管配置的 `sandbox.enabled`，还把 `enableWeakerNestedSandbox` 当成关；bwrap 于是要写 `/proc/sys/user/max_user_namespaces`，容器里这里只读，每条 Bash（连 `echo`）都报 `bwrap: cannot open /proc/sys/user/max_user_namespaces: Read-only file system`。1.63.0 只关了托管配置里的沙箱，没发现这一点；用户电脑的实测只跑了入口脚本与显卡程序，没有经 Claude Code 跑 Bash。
+  - 现在本机设置开了显卡的智能体启动时不带这个变量，其余智能体照旧带。代价与 1.63.0 写的相同并更直接：这类智能体的程序环境里有登录令牌（`docs/DEPLOY.md` 4.5 节第 6 步已改写）。
+  - 部署：拉取后续跑或开跑即生效，不用重建镜像与容器。
+  验证：新回归（开了显卡的智能体启动参数不带该变量、没开与其他智能体照旧带）在修改前失败；全量回归与静态检查通过。启动器文件版本为 1.63.1.0。
 - **项目 1.63.0：智能体容器可以用宿主的 NVIDIA 显卡（按智能体开启）。**改主控的建容器、镜像与容器入口；桥接与常驻核心不变。项目版本跳过 1.62.0（实验分支 `codex/native-goal-continuation` 已占用）。
   - 本机设置 `configs\local.container.json`（不入库）的 `gpu_agents` 列出的智能体（Claude 执行器），容器用 `docker run --gpus all` 建并传 `CELESTE_GPU=1`；容器的 `gpus` 标签一变，下次开跑或续跑按原有重建流程重建（工作区、会话与 `/tmp` 保留）。没有这个文件的机器、没列出的智能体行为不变，之前建的容器按没开算，不会因升级而重建。文件写错时开跑报错，不悄悄当成没开。
   - 镜像加 NVIDIA 官方 Debian 12 软件源的 CUDA 13.5 编译器 `nvcc` 与运行库（含 Thrust/CUB 头文件，构建时下载约 90 MB，另加约 12 MB 软件源索引；镜像大约增大 0.5 GB），`PATH` 带 `/usr/local/cuda-13.5/bin`；不装驱动，驱动由宿主经 Docker 直通（WSL 2 下是 `/dev/dxg` 与 `libcuda`）。13.5 支持 RTX 50 系（sm_120）。

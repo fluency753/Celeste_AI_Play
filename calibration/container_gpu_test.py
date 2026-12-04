@@ -87,6 +87,28 @@ class ContainerGpuTests(unittest.TestCase):
         self.assertFalse(module.disable_bash_sandbox(str(path)))    # 容器每次启动都会再调一次
         self.assertEqual([p.name for p in self.root.iterdir() if p.name.startswith('.managed-settings-')], [])
 
+    def test_gpu_agent_claude_is_launched_without_forced_subprocess_sandbox(self):
+        # CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 会强制 Claude Code 用 bubblewrap 跑 Bash（不管 sandbox.enabled），
+        # 在容器里 bwrap 写不了只读的 /proc/sys，每条 Bash 都失败；开了显卡的智能体不能带它，其余照旧带
+        from orchestrator.execution import ContainerEnvironment
+        prompt = self.root / 'prompt.md'
+        prompt.write_text('prompt', encoding='utf-8')
+
+        def argv(agent):
+            cfg = RunConfig(agent=agent, save='s', model='m')
+            with patch('orchestrator.config.REPO_ROOT', self.root), \
+                 patch('orchestrator.config.find_docker_exe', return_value='docker'):
+                return ContainerEnvironment().launch_claude(cfg, 'fixture', [], prompt, ['Bash'], [],
+                                                            ['CLAUDE_CODE_OAUTH_TOKEN'], (1000, 2000), True)
+
+        self.assertIn('CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1', argv('gpu-agent'))     # 没有本机设置
+        self.settings({'gpu_agents': ['gpu-agent']})
+        gpu = argv('gpu-agent')
+        self.assertNotIn('CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1', gpu)
+        self.assertEqual(gpu[gpu.index('claude') - 1], 'fixture')                 # 其余参数不变
+        self.assertIn('--restricted', gpu)
+        self.assertIn('CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1', argv('someone-else'))
+
     def test_image_and_entrypoint_wire_the_gpu_setting(self):
         entry = (ROOT / 'agent-container' / 'entrypoint.sh').read_text(encoding='utf-8')
         guard = entry.index('if [ "${CELESTE_GPU:-}" = 1 ]; then')
