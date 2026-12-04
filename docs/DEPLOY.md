@@ -193,13 +193,18 @@ Steam 版的默认位置是 `C:\Program Files (x86)\Steam\steamapps\common\Celes
 1. 管理员终端：`wsl --install --no-distribution`，重启电脑；之后 `wsl --version` 应为 2.1.5 或更新（否则 `wsl --update`）。
 2. `winget install Docker.DockerDesktop`（或从 Docker 官网下载），安装时勾选 Use WSL 2；从开始菜单打开 Docker Desktop，接受协议，等左下角显示 Engine running。
 3. 新开 PowerShell 验证：`docker version`、`docker run --rm hello-world`。
-4. 构建镜像（约 1～2 分钟；镜像里有固定版本的 Claude Code、Python 3 与 numpy、scipy、numba、pillow、networkx、gcc/g++，没有游戏文件）：
+4. 构建镜像（约 1～2 分钟；镜像里有固定版本的 Claude Code、Python 3 与 numpy、scipy、numba、pillow、networkx、gcc/g++、CUDA 13.5 编译器 nvcc，没有游戏文件；构建时从 NVIDIA 官方 Debian 12 软件源下载约 40～60 MB 的 CUDA 包）：
 
    ```powershell
    docker build -t celeste-agent:0.1 agent-container
    ```
 
 5. 隔离验收（Anthropic 平台、令牌配好之后）：`.\.venv\Scripts\python.exe -m orchestrator.verify --agent <标签>`，应全部"通过"（认证、防火墙、Bash 沙箱、重算程序沙箱、权限，见 USAGE 2.4 节）。
+6. 可选：**容器显卡**（让智能体的程序用宿主的 NVIDIA 显卡，例如把搜索移植到 CUDA）。
+   - 条件：宿主装了支持 CUDA 13.5 的 NVIDIA 驱动（`nvidia-smi` 右上角的 CUDA Version ≥ 13.5；RTX 50 系是 sm_120），Docker Desktop 用 WSL 2；先确认 `docker run --rm --gpus all --entrypoint nvidia-smi celeste-agent:0.1 -L` 能列出显卡。
+   - 开法：新建 `configs\local.container.json`（不入库），列出要开显卡的智能体标签：`{"gpu_agents": ["opus5.5-tasopt"]}`。只对 Claude 执行器生效。下次开跑或续跑时，主控发现容器的 `gpus` 标签不同，按重建流程重建（工作区、会话与 `/tmp` 保留），用 `--gpus all` 建并传 `CELESTE_GPU=1`。
+   - **代价：这个智能体的 Bash 不再在沙箱里运行。** Claude Code 的 Bash 沙箱固定用 bubblewrap 的 `--dev /dev`，显卡设备（WSL 2 的 `/dev/dxg`、Linux 的 `/dev/nvidia*`）不在里面，也没有放行设备的设置项，所以入口脚本把托管配置的 `sandbox.enabled` 改成 false（`agent-container\gpu_settings.py`），其余各项不变。容器本身、出站防火墙、托管配置拒绝联网工具与钩子门禁照旧：程序仍碰不到本机文件、上不了外网；但程序能连所用模型平台的域名，也能以 agent 用户读到同一容器里 Claude Code 进程的环境（含登录令牌）。`orchestrator.verify` 的 Bash 沙箱一项对这样的容器会报不通过，这是预期的。
+   - 验证：`docker exec -u agent celeste-agent-<标签> nvidia-smi -L`；在工作区编一个 CUDA 小程序（`nvcc -arch=sm_120`）跑一遍。显卡程序的浮点结果要和模拟器逐帧核对：CUDA 默认把乘加合并成 FMA，与 .NET 的逐步舍入不同，要逐位一致时编译加 `-fmad=false`。
 
 ### 4.6 智能体平台
 
@@ -450,6 +455,7 @@ HUD 新建的 Codex 会话各用自己的工作区和线程，项目 player 登�
 | `configs\local.hud-window.json`、`configs\local.hud-font.json` | 否 | HUD 窗口的位置、大小、置顶选择与字号（自动保存） |
 | `.env` | 否 | `CLAUDE_CODE_OAUTH_TOKEN` |
 | `configs\local.deploy.json` | 否 | 部署向导的回答 |
+| `configs\local.container.json` | 否 | 容器显卡：`gpu_agents` 列出用宿主 NVIDIA 显卡的智能体标签（见 4.5 节第 6 步；这些智能体的 Bash 不在沙箱里） |
 | `configs\local.console.json` | 否 | 控制台记住的游戏位置、各模式的知识库阅读权限；`machine`：本机设置（运行方式、端口、录像与声音、HUD 服务与窗口、自写程序最多用几个 CPU 核 `agent_cpus`）；`last`：没固定在配置里的本次运行设置（上次填写的）与直播、录屏的选择。都是所有配置共用（见 [USAGE.md](USAGE.md) 4.14） |
 | `orchestrator\tuning.py` | 是 | 可调参数的名称、默认值与范围（规划回放的比例、倍速与每轮最长时长、思考语句提前量、解说提醒间隔等）；按运行修改用 `--tune` 或控制台，不用改这个文件 |
 | `orchestrator\config.py`（`RunConfig`） | 是 | 其余默认值，例如镜像名 `celeste-agent:0.1` |
@@ -466,7 +472,7 @@ HUD 新建的 Codex 会话各用自己的工作区和线程，项目 player 登�
 
 另外，桥接与主控、OBS 插件之间还用本机共享内存交换 MOD 形式 HUD 的图片（`Local\CelesteAIHud-<桥接端口>`）与录像声音（`Local\CelesteAIRecordAudio-47776`）。原生 GPT 的 Codex app-server 由主控通过容器 stdio 启动；App Server 不开放监听端口，工具钩子复用主控的门禁端口。
 
-容器的出站防火墙（`agent-container\init-firewall.sh`，容器启动时生效）只放行：所用模型平台的域名（Anthropic 平台放行 Anthropic 官方域名；第三方平台只放行它自己的域名，不放行 Anthropic）、宿主机上主控的端口、平台配置里的宿主机端口；其余一律拒绝，DNS 也封掉。智能体用 Bash 运行的程序在零网络的沙箱（bubblewrap）里，连模型平台也连不上，环境里也没有令牌与密钥。Claude Code 以受限模式启动，文件工具只能访问工作区与知识库；联网工具在托管配置里被拒绝；不允许后台任务。原生 GPT 的 App Server 和原生编程工具也在容器内，使用相同主控门禁和单命令时长限制；工作区程序没有调用次数额度，模拟硬预算仅由主控预测入口核验；Codex 托管权限与共享程序沙箱阻止程序读取登录缓存或联网。改了 `agent-container\` 之后要重新构建镜像，主控发现镜像或平台设置变了会自动重建容器（工作区与会话数据卷保留）。
+容器的出站防火墙（`agent-container\init-firewall.sh`，容器启动时生效）只放行：所用模型平台的域名（Anthropic 平台放行 Anthropic 官方域名；第三方平台只放行它自己的域名，不放行 Anthropic）、宿主机上主控的端口、平台配置里的宿主机端口；其余一律拒绝，DNS 也封掉。智能体用 Bash 运行的程序在零网络的沙箱（bubblewrap）里，连模型平台也连不上，环境里也没有令牌与密钥。（例外：本机设置开了容器显卡的智能体，Bash 不在沙箱里，见 4.5 节第 6 步。）Claude Code 以受限模式启动，文件工具只能访问工作区与知识库；联网工具在托管配置里被拒绝；不允许后台任务。原生 GPT 的 App Server 和原生编程工具也在容器内，使用相同主控门禁和单命令时长限制；工作区程序没有调用次数额度，模拟硬预算仅由主控预测入口核验；Codex 托管权限与共享程序沙箱阻止程序读取登录缓存或联网。改了 `agent-container\` 之后要重新构建镜像，主控发现镜像或平台设置变了会自动重建容器（工作区与会话数据卷保留）。
 
 ## 9. 接入其他平台的模型
 

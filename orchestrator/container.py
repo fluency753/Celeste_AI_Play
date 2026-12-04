@@ -9,6 +9,8 @@ Codex 使用独立的 /home/agent/.codex 持久卷，普通启动不导入宿主
 智能体可以直接在工作区根目录用 git 管理自己的程序与笔记。
 配置变了要重建容器时，旧容器 /tmp 里的东西（智能体常把程序和中间结果放在 Claude Code 的 /tmp/claude-<uid>）
 先打包到本机 local/container_tmp/，新容器建好后恢复属主与权限；Codex 的进程目录由新进程重建。
+本机设置 configs/local.container.json 的 gpu_agents 列出的智能体（Claude 执行器）用 --gpus all 建容器、关掉 Bash 沙箱，
+程序能用宿主的 NVIDIA 显卡（镜像里有 CUDA 编译器），见 gpu_enabled。
 """
 from __future__ import annotations
 
@@ -68,11 +70,37 @@ def _labels(cfg: RunConfig) -> dict[str, str]:
             f"{LABEL}.kb_view": "1" if cfg.kb_view else "0",
             **({f'{LABEL}.kb_layout': str(cfg.kb_dir)} if cfg.kb_view else {}),
             f"{LABEL}.git_mount": 'workspace-dir-v1',
+            # 用不用显卡（之前建的容器没有这个标签，按 0 算；开关一变就按重建流程重建，/tmp 照常保留）
+            f"{LABEL}.gpus": "all" if gpu_enabled(cfg) else "0",
             **({f"{LABEL}.codex_home": '1'} if cfg.engine == 'codex' else {}),
             **({f"{LABEL}.codex_player_login": '1'} if cfg.engine == 'codex' and cfg.codex_player_login else {})}
 
 
-LABEL_DEFAULTS = {f"{LABEL}.kb_view": "0"}
+LABEL_DEFAULTS = {f"{LABEL}.kb_view": "0", f"{LABEL}.gpus": "0"}
+
+
+def gpu_settings_path() -> Path:
+    """本机容器设置（不入库）：{"gpu_agents": ["智能体标签", ...]}，见 docs/DEPLOY.md「容器显卡」。"""
+    return _config.REPO_ROOT / "configs" / "local.container.json"
+
+
+def gpu_enabled(cfg: RunConfig) -> bool:
+    """这个智能体的容器要不要用宿主的 NVIDIA 显卡：本机设置的 gpu_agents 列了它的标签，且是 Claude 执行器。
+    开了就用 --gpus all 建容器，并让入口脚本关掉 Claude Code 的 Bash 沙箱（沙箱的 bwrap --dev /dev 会藏起显卡设备，
+    没有放行选项）；容器与出站防火墙照旧。没有这个文件时不开；文件写错时报错，不悄悄当成没开。"""
+    if cfg.engine == 'codex':
+        return False
+    path = gpu_settings_path()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"本机容器设置 {path} 读不出来：{exc}") from exc
+    agents = data.get("gpu_agents", []) if isinstance(data, dict) else None
+    if not isinstance(agents, list) or not all(isinstance(a, str) for a in agents):
+        raise RuntimeError(f"本机容器设置 {path} 须为对象，gpu_agents 须为智能体标签的列表")
+    return cfg.agent in agents
 
 
 def _workspace_git(cfg: RunConfig) -> Path:
@@ -239,6 +267,9 @@ def _create(cfg: RunConfig, name: str) -> None:
         args += ['-v', f'{source}:{target}:ro']
     if cfg.seccomp_unconfined:
         args += ["--security-opt", "seccomp=unconfined"]
+    if gpu_enabled(cfg):
+        # 宿主的 NVIDIA 驱动由 Docker 直通（WSL2 下是 /dev/dxg 与 libcuda）；CELESTE_GPU=1 让入口脚本关掉 Bash 沙箱
+        args += ["--gpus", "all", "-e", "CELESTE_GPU=1"]
     for key, value in _labels(cfg).items():
         args += ["--label", f"{key}={value}"]
     docker(*args, cfg.image)

@@ -33,6 +33,16 @@ RUN npm install -g @openai/codex@${CODEX_VERSION} \
 RUN apt-get update && apt-get install -y --no-install-recommends poppler-utils \
     && rm -rf /var/lib/apt/lists/*
 
+# 显卡计算（只对本机设置开了显卡的智能体有用，见 docs/DEPLOY.md「容器显卡」）：NVIDIA 官方 Debian 12 软件源的
+# CUDA 13.5 编译器 nvcc 与运行库（依赖带上 CCCL，即 Thrust/CUB 头文件），约 40～60 MB；不装驱动，驱动在宿主机，
+# 由 docker run --gpus all 直通（WSL2 下是 /dev/dxg 与 libcuda）。13.5 支持 RTX 50 系（sm_120），宿主驱动要支持 CUDA 13.5。
+ADD https://developer.download.nvidia.com/compute/cuda/repos/debian12/x86_64/cuda-keyring_1.1-1_all.deb /tmp/cuda-keyring.deb
+RUN dpkg -i /tmp/cuda-keyring.deb && rm /tmp/cuda-keyring.deb \
+    && apt-get update && apt-get install -y --no-install-recommends cuda-nvcc-13-5 cuda-cudart-dev-13-5 \
+    && rm -rf /var/lib/apt/lists/* \
+    && /usr/local/cuda-13.5/bin/nvcc --version
+ENV PATH=/usr/local/cuda-13.5/bin:$PATH
+
 # 托管配置（最高优先级，归 root 所有）
 RUN mkdir -p /etc/claude-code
 RUN mkdir -p /etc/codex
@@ -42,6 +52,7 @@ COPY codex-tool-hook.py /usr/local/lib/celeste/codex-tool-hook.py
 COPY codex-shell.py /usr/local/lib/celeste/codex-shell.py
 COPY codex-app-server.py /usr/local/lib/celeste/codex-app-server.py
 COPY program_sandbox.py /usr/local/lib/celeste/program_sandbox.py
+COPY gpu_settings.py /usr/local/lib/celeste/gpu_settings.py
 COPY init-firewall.sh /usr/local/sbin/init-firewall.sh
 COPY entrypoint.sh /usr/local/sbin/entrypoint.sh
 COPY netcheck.py /opt/netcheck.py
@@ -49,7 +60,7 @@ COPY celeste-gate.py /usr/local/lib/celeste/gate.py
 RUN chmod 644 /etc/claude-code/managed-settings.json /usr/local/lib/celeste/gate.py \
     /etc/codex/requirements.toml /usr/local/lib/celeste/codex-tool-hook.py /usr/local/lib/celeste/codex-shell.py \
     /usr/local/lib/celeste/codex-app-server.py \
-    /usr/local/lib/celeste/program_sandbox.py \
+    /usr/local/lib/celeste/program_sandbox.py /usr/local/lib/celeste/gpu_settings.py \
     && chmod 755 /usr/local/sbin/init-firewall.sh /usr/local/sbin/entrypoint.sh
 
 # 普通用户：工作区 /workspace（可写，挂载宿主目录），知识库 /kb（只读挂载）

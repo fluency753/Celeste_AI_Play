@@ -2,6 +2,15 @@
 
 按日期倒序；同一天的条目也按时间倒序（新的在上）。原生 GPT、直播、可交互网页 HUD 等改动的细节另见 [docs/LIVE_ADAPTATION.md](docs/LIVE_ADAPTATION.md)。
 
+## 2026-12-04
+
+- **项目 1.63.0：智能体容器可以用宿主的 NVIDIA 显卡（按智能体开启）。**改主控的建容器、镜像与容器入口；桥接与常驻核心不变。项目版本跳过 1.62.0（实验分支 `codex/native-goal-continuation` 已占用）。
+  - 本机设置 `configs\local.container.json`（不入库）的 `gpu_agents` 列出的智能体（Claude 执行器），容器用 `docker run --gpus all` 建并传 `CELESTE_GPU=1`；容器的 `gpus` 标签一变，下次开跑或续跑按原有重建流程重建（工作区、会话与 `/tmp` 保留）。没有这个文件的机器、没列出的智能体行为不变，之前建的容器按没开算，不会因升级而重建。文件写错时开跑报错，不悄悄当成没开。
+  - 镜像加 NVIDIA 官方 Debian 12 软件源的 CUDA 13.5 编译器 `nvcc` 与运行库（含 Thrust/CUB 头文件，构建时下载约 40～60 MB），`PATH` 带 `/usr/local/cuda-13.5/bin`；不装驱动，驱动由宿主经 Docker 直通（WSL 2 下是 `/dev/dxg` 与 `libcuda`）。13.5 支持 RTX 50 系（sm_120）。
+  - Claude Code 的 Bash 沙箱固定用 bubblewrap 的 `--dev /dev`，会把显卡设备藏起来，也没有放行设备的设置项；所以开了显卡的容器由入口脚本（`agent-container\gpu_settings.py`）把托管配置的 `sandbox.enabled` 改为 false，其余各项不变。这类智能体的程序不在零网络沙箱里：容器、出站防火墙、联网工具拒绝与钩子门禁照旧，碰不到本机文件、上不了外网，但能连所用模型平台的域名、能读到同一容器里 Claude Code 进程的环境；`orchestrator.verify` 的 Bash 沙箱一项对它们会报不通过（预期）。Codex 执行器不受影响。
+  - 部署：拉取后在仓库根目录 `docker build -t celeste-agent:0.1 agent-container`，再按需写 `configs\local.container.json`。用法与代价见 `docs/DEPLOY.md` 4.5 节第 6 步。
+  验证：新回归（列出的智能体带 `--gpus all` 与 `CELESTE_GPU=1`、标签与重建、Codex 与没列出的不开、设置写错报错、入口辅助脚本只关 Bash 沙箱且幂等、镜像与入口的接线）在修改前失败；全量回归与静态检查通过。启动器文件版本为 1.63.0.0。
+
 ## 2026-12-03
 
 - **项目 1.61.1：主控代跑模拟器时放行 `stop_on_cutscene`，跨剧情推演可用。**只改主控的代跑通道与容器里的转发客户端，桥接与常驻核心不变。
