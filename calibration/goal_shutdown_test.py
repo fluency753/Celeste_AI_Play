@@ -167,6 +167,7 @@ class GoalShutdownTests(unittest.IsolatedAsyncioTestCase):
     async def test_automatic_time_goal_stops_real_recorder_but_not_game(self):
         fixture,cfg,session,recorder,summary = await self.exercise()
         self.assertTrue(session.done and summary['goal']['reached'])
+        self.assertTrue(summary['custom_goal_reached'])
         self.assertTrue(fixture.hello['active'] and fixture.hello['frozen'])
         self.assertEqual(fixture.hello['frame'],103)
         self.assertFalse(fixture.hello['clock']['lockstep'])
@@ -186,6 +187,7 @@ class GoalShutdownTests(unittest.IsolatedAsyncioTestCase):
     async def test_manual_stop_keeps_explicit_return_of_control(self):
         fixture,_,_,_,summary = await self.exercise(manual=True)
         self.assertFalse(fixture.hello['active'])
+        self.assertFalse(summary['custom_goal_reached'])
         self.assertTrue(summary['game_released'])
         self.assertIn('deactivate',[cmd for cmd,_ in fixture.commands])
 

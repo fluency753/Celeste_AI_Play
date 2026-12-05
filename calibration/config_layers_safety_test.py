@@ -148,23 +148,27 @@ class LayerSafetyTests(Fixture):
         cfg, args = self.parse('--resume', str(directory), '--use-machine-settings', '--hud-port', '48009')
         self.assertEqual(args.hud_port, 48009)
 
-    def test_console_resume_follows_current_pause_callback_setting(self):
-        directory = self.make_run(pause_callback_command='old-notify')
+    def test_console_resume_follows_current_callback_settings(self):
+        directory = self.make_run(pause_callback_command='old-notify', finish_callback_command='old-finish')
         with patch('orchestrator.launch_options.REPO_ROOT', self.root):
             argv = resume_args(directory, current_machine=True)
         ms.save({'pause_callback_command': ''})          # cleared in the console: resuming there stops notifying
         with patch.object(sys, 'argv', ['run', *argv, '--no-agent']):
             cfg, _ = parse_args()
         self.assertEqual(cfg.pause_callback_command, '')
-        ms.save({'pause_callback_command': 'new-notify'})
+        self.assertEqual(cfg.finish_callback_command, '')
+        ms.save({'pause_callback_command': 'new-notify', 'finish_callback_command': 'new-finish'})
         with patch.object(sys, 'argv', ['run', *argv, '--no-agent']):
             cfg, _ = parse_args()
         self.assertEqual(cfg.pause_callback_command, 'new-notify')
-        with patch.object(sys, 'argv', ['run', *argv, '--no-agent', '--no-pause-callback']):
+        self.assertEqual(cfg.finish_callback_command, 'new-finish')
+        with patch.object(sys, 'argv', ['run', *argv, '--no-agent', '--no-pause-callback', '--no-finish-callback']):
             cfg, _ = parse_args()
         self.assertEqual(cfg.pause_callback_command, '')    # an explicit flag still wins
+        self.assertEqual(cfg.finish_callback_command, '')
         cfg, _ = self.parse('--resume', str(directory))        # command-line resume and maintenance keep the original
         self.assertEqual(cfg.pause_callback_command, 'old-notify')
+        self.assertEqual(cfg.finish_callback_command, 'old-finish')
 
     def test_legacy_run_without_profile_snapshot_uses_current_defaults(self):
         self.provider()

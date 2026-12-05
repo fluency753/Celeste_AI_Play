@@ -62,6 +62,10 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
                     help='阻塞／错误暂停时在宿主执行的通知命令；默认关闭，命令行续跑沿用原命令（控制台续跑用当前本机设置），显式空字符串关闭')
     callback_args.add_argument('--no-pause-callback', dest='pause_callback_command', action='store_const', const='',
                               help='关闭本次运行的阻塞／错误回调（包括续跑）')
+    finish_args = ap.add_mutually_exclusive_group()
+    finish_args.add_argument('--finish-callback-command', default=None, help='试玩终止并收尾后在宿主执行的通知命令')
+    finish_args.add_argument('--no-finish-callback', dest='finish_callback_command', action='store_const', const='',
+                             help='关闭本次运行的试玩结束回调（包括续跑）')
     goal_args = ap.add_mutually_exclusive_group()
     goal_args.add_argument("--goal", metavar="TEXT", help="启动时登记本次试玩的文字目标")
     goal_args.add_argument("--goal-file", type=Path, metavar="JSON", help="从 UTF-8 JSON 登记试玩目标和自动停止条件")
@@ -325,15 +329,18 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
             machine_origin = apply_resume_machine(args, previous['state'], sys.argv[1:])
         except ValueError as exc:
             ap.error(str(exc))
-        print('[run] 续跑采用当前本机 HUD、ffmpeg、OBS 保留偏好与暂停回调命令；连接、执行环境、容器资源及录像沿原约束', flush=True)
+        print('[run] 续跑采用当前本机 HUD、ffmpeg、OBS 保留偏好与回调命令；连接、执行环境、容器资源及录像沿原约束', flush=True)
     cfg = RunConfig(agent=args.agent, save=args.save, model=args.model, effort=args.effort, provider=args.provider,
                     bridge_port=args.bridge_port, mcp_port=args.mcp_port, max_minutes=args.max_minutes,
                     play_speed=args.play_speed if args.play_speed is not None else 1,
                     auto_speed=args.auto_speed, skip_enter=args.skip_enter)
-    from .pause_callback import validate_command
+    from .pause_callback import COMMAND_KEYS, validate_command
     try:
-        cfg.pause_callback_command = validate_command(args.pause_callback_command if args.pause_callback_command is not None
-            else previous['state'].get('pause_callback_command', '') if previous else '')
+        for key, label in zip(COMMAND_KEYS, ('暂停', '试玩结束')):
+            value = getattr(args, key)
+            if value is None:
+                value = previous['state'].get(key, '') if previous else ''
+            setattr(cfg, key, validate_command(value, label))
     except ValueError as exc:
         ap.error(str(exc))
     cfg.chapter = args.chapter
@@ -860,6 +867,7 @@ def write_run_state(run_dir: Path, cfg: RunConfig, session_id: str | None, previ
     state['navigation_remaining'] = [] if cfg.play_scope == 'visited' else [p.row() for p in map(Piece.of,current_plan)]
     state.update({key:getattr(cfg,key) for key in ('recording_mode','freeze_chapter_select','freeze_file_select','freeze_main_menu')})
     state['pause_callback_command'] = cfg.pause_callback_command
+    state['finish_callback_command'] = cfg.finish_callback_command
     if cfg.speedrun_target_ticks is not None:
         state['speedrun_target_ticks'] = cfg.speedrun_target_ticks
         if cfg.speedrun_summit_epilogue:
@@ -1676,6 +1684,7 @@ async def _run_connected_session(cfg, args, run_dir, token, previous, study, met
             except BaseException as error:
                 cleanup_errors.append(('工作区进度', error))
         recording = None
+        recording_error = None
         recording_stopped = not recorder
         if recorder:
             try:
@@ -1696,6 +1705,7 @@ async def _run_connected_session(cfg, args, run_dir, token, previous, study, met
                     recording = recorder.stop() if parked else recorder.stop(on_capture_stopped=release_after_capture)
                     recording_stopped = not recorder.started
             except BaseException as error:  # Recording failures still preserve the remaining cleanup.
+                recording_error = str(error)
                 print(f"[record] 停止录制失败：{error}", flush=True)
                 if not isinstance(error, Exception):
                     cleanup_errors.append(('录制收尾', error))
@@ -1712,14 +1722,20 @@ async def _run_connected_session(cfg, args, run_dir, token, previous, study, met
             goal = session.goals.snapshot()
             summary.update(stop_reason=goal["stop_reason"] if goal.get("completion_report") else reason,
                            completed=session.done and session.done_reason in ("章节完成", "分段完成", "地图目标达成"),
+                           custom_goal_reached=bool(goal.get('reached') and not session.goals.immediate),
                            user_stopped=session.user_stopped, agent_stop=getattr(session, "agent_stop", None), goal=goal,
                            chapters=cfg.chapters, splits=metrics.state.splits or [],
                            plan=[p.row() for p in cfg.plan] if cfg.plan else None,
                            total_time_ticks=total_time_ticks(metrics.state, session),
                            start_sid=session.start_sid, end_scene=session.end_scene, finish_error=finish_error, turns=runner.turns if runner else 0,
+                           game_process_id=getattr(session, 'game_process_id', None),
                            session_id=runner.session_id if runner else None, run_dir=str(run_dir),
                            resumed_from=str(previous["dir"]) if previous else None,
-                           kb_study=study.summary() if study else None, recording=recording)
+                           kb_study=study.summary() if study else None, recording=recording,
+                           retained_for_resume=shutdown == 'retain' or parked)
+            if recording_error is not None:
+                summary['recording_error'] = recording_error
+                summary['recording_pending'] = True
             if cfg.external_player:
                 summary['external_player'] = cfg.external_player
             if cleanup_errors:
@@ -2078,6 +2094,8 @@ def _main(cfg, args) -> int:
     recorder = None
     obs_launched = False
     handoff_needed = False
+    summary = None
+    summary_changed = False
     try:
         if getattr(cfg, '_recording_resume_manifest', None):
             Recorder.link_saved(cfg._recording_resume_manifest, run_dir)
@@ -2153,8 +2171,17 @@ def _main(cfg, args) -> int:
                         recorder.call = client.call
                         try:
                             # 已经停过一次（运行里收尾失败或超时）时只短等一下；失败只记下，不让收尾报堆栈退出
-                            recorder.stop(timeout=60.0 if recorder._stop.requested else 900.0)
+                            result = recorder.stop(timeout=60.0 if recorder._stop.requested else 900.0)
+                            if summary is not None and result is not None:
+                                summary['recording'] = result
+                                summary.pop('recording_error', None)
+                                summary.pop('recording_pending', None)
+                                summary_changed = True
                         except Exception as exc:  # noqa: BLE001
+                            if summary is not None:
+                                summary['recording_error'] = str(exc)
+                                summary['recording_pending'] = True
+                                summary_changed = True
                             print(f"[record] 收尾时停止录制失败：{exc}", flush=True)
                 finally:
                     try:
@@ -2179,6 +2206,15 @@ def _main(cfg, args) -> int:
                 close_obs()
             elif obs_launched:
                 print("[record] 保留 OBS：录像等待续跑，或已启用 --keep-obs-open；最终收尾前不要关闭 OBS", flush=True)
+    if (callback.finish_command and not summary.get('retained_for_resume')
+            and not getattr(cfg, '_recording_retained', False)):
+        try:
+            if summary_changed:
+                write_json(run_dir / 'summary.json', summary)
+        except OSError as exc:
+            run_log.log_exception('[callback] 结束摘要写入失败，未发结束通知', exc)
+        else:
+            callback.notify_finished(summary)
     print(f"[run] 结束：{summary['stop_reason']}；决策 {summary['decisions']} 次，死亡 {summary['deaths']} 次，"
           f"用时 {summary['elapsed_s']:.0f} 秒（思考 {summary['thinking_s']:.0f}，工具 {summary['tool_s']:.0f}，"
           f"游戏推进 {summary['play_game_s'] + summary['auto_game_s']:.0f}）"

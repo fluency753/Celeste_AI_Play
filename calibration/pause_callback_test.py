@@ -6,6 +6,8 @@ from pathlib import Path
 import shlex
 import sys
 import tempfile
+import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -92,6 +94,244 @@ class CallbackTests(unittest.TestCase):
         payload = json.loads((self.root/'pause_callbacks'/f'{ident}.json').read_text(encoding='utf-8'))
         self.assertEqual(payload['reason_author'], 'controller')
 
+    def test_finish_runs_once_per_directory_even_with_an_unresolved_pause(self):
+        finish = self.root / 'finish.py'
+        finish.write_text("import json,os\nfrom pathlib import Path\n"
+                          "event=json.loads(Path(os.environ['CELESTE_FINISH_EVENT_FILE']).read_text(encoding='utf-8'))\n"
+                          "assert os.environ['CELESTE_FINISH_EVENT_ID'] == event['event_id']\n"
+                          "assert event['summary_file'] == str(Path(os.environ['CELESTE_RUN_DIR']) / 'summary.json')\n"
+                          "print(event['outcome'])\n", encoding='utf-8')
+        c = self.callback(finish_command=command(finish))
+        pause = c.notify('existing pause')
+        summary = {'stop_reason': '目标达成', 'completed': False, 'custom_goal_reached': True, 'game_released': False,
+                   'recording': {'state': 'finished'}}
+        self.assertIsNone(c.notify_finished({**summary, 'retained_for_resume': True}))
+        self.assertIsNone(c.notify_finished({**summary, 'parked': True}))
+        self.assertFalse((self.root / 'finish_callback.json').exists())
+        ident = c.notify_finished(summary)
+        self.assertIsNotNone(ident)
+        self.assertIsNone(c.notify_finished(summary))
+        c.close()
+        self.assertEqual(c.active, pause)
+        reopened = self.callback(finish_command=command(finish))
+        self.assertIsNone(reopened.notify_finished(summary))
+        event = json.loads((self.root / 'finish_callback.json').read_text(encoding='utf-8'))
+        self.assertEqual((event['event_id'], event['outcome'], event['game_released']), (ident, 'completed', False))
+        rows = [json.loads(line) for line in (self.root / 'finish_callbacks.jsonl').read_text(encoding='utf-8').splitlines()]
+        self.assertEqual([row['status'] for row in rows], ['requested', 'succeeded'])
+        self.assertIn('completed', rows[-1]['output_tail'])
+
+    def test_main_publishes_finish_after_capture_and_host_resources_are_closed(self):
+        from orchestrator import run
+        order_file = self.root / 'cleanup.txt'
+        order = []
+
+        def cleaned(resource):
+            order.append(resource)
+            order_file.write_text(' '.join(order), encoding='utf-8')
+
+        def capture_stop(**kwargs):
+            cleaned('recorder')
+            recorder.started = False
+            return {'state': 'finished'}
+
+        def release(call):
+            self.assertEqual(call, 'deactivate')
+            cleaned('release')
+
+        recorder = SimpleNamespace(started=True, _stop=SimpleNamespace(requested=True),
+                                   bind_run=lambda directory: None, stop=capture_stop)
+        client = SimpleNamespace(call=release, close=lambda: cleaned('socket'))
+        self.script.write_text("import json,os\nfrom pathlib import Path\n"
+                               "info=json.loads(Path(os.environ['CELESTE_FINISH_EVENT_FILE']).read_text(encoding='utf-8'))\n"
+                               "summary=json.loads(Path(info['summary_file']).read_text(encoding='utf-8'))\n"
+                               "assert info['recording_state'] == summary['recording']['state'] == 'finished'\n"
+                               "assert info['outcome'] == 'stopped'\n"
+                               "assert Path(info['run_dir'], 'cleanup.txt').read_text() == 'recorder release socket hud obs'\n",
+                               encoding='utf-8')
+        cfg = RunConfig(agent='fixture', save='fixture', model='fixture', recording_mode='continuous',
+                        finish_callback_command=command(self.script))
+        args = SimpleNamespace(prepared=None, previous=None, record=True, new_recording=False, no_agent=True,
+                               keep_obs_open=False, no_hud=True, ffmpeg=None, record_video_args=None,
+                               audio_offset_ms=None, record_marker=False)
+
+        async def play(*args):
+            return dict(stop_reason='现实时间预算用完', decisions=0, deaths=0, elapsed_s=0, thinking_s=0, tool_s=0,
+                        play_game_s=0, auto_game_s=0, completed=False, game_released=True,
+                        recording={'state': 'finishing', 'pending': True})
+
+        with patch.object(run, 'parse_args', return_value=(cfg, args)), \
+             patch.object(run, 'port_free', return_value=True), \
+             patch('orchestrator.bridge_requirements.preflight_bridge', return_value={'chapter_recording': 1}), \
+             patch.object(run, 'make_run_dir', return_value=self.root), \
+             patch.object(run.run_log, 'attach'), patch.object(run, 'options_from'), \
+             patch.object(run, 'Recorder', return_value=recorder, **{'resume_mode.side_effect': run.Recorder.resume_mode}), \
+             patch.object(run, 'enter_save'), \
+             patch.object(run, 'start_mod_hud', return_value=SimpleNamespace(close=lambda: cleaned('hud'))), \
+             patch.object(run, 'ensure_obs', return_value=True), patch.object(run, 'close_obs', side_effect=lambda: cleaned('obs')), \
+             patch.object(run, 'run_async', play), patch('tools.bridge_client.BridgeClient', return_value=client):
+            self.assertEqual(run.main(), 1)  # Normal budget exhaustion need not have a zero exit code.
+        events = [json.loads(line) for line in (self.root / 'finish_callbacks.jsonl').read_text(encoding='utf-8').splitlines()]
+        self.assertEqual(events[-1]['status'], 'succeeded', events[-1])
+
+    def test_finish_reports_recording_failure_independently_of_completed_goal(self):
+        self.script.write_text('print("notified")\n', encoding='utf-8')
+        c = self.callback(finish_command=command(self.script))
+        summary = {'completed': True, 'game_released': True,
+                   'recording': {'state': 'finished', 'chapters': [{'pure': {'state': 'failed'}}]}}
+        ident = c.notify_finished(summary)
+        c.close()
+        event = json.loads((self.root / 'finish_callback.json').read_text(encoding='utf-8'))
+        self.assertEqual((event['event_id'], event['outcome'], event['completed']), (ident, 'failed', True))
+        abandoned = self.root / 'abandoned'
+        c = self.callback(abandoned, finish_command=command(self.script))
+        ident = c.notify_finished({'recording': {'state': 'abandoned'}})
+        c.close()
+        event = json.loads((abandoned / 'finish_callback.json').read_text(encoding='utf-8'))
+        self.assertEqual((event['event_id'], event['outcome']), (ident, 'failed'))
+
+    def test_finish_can_retry_failed_thread_start_and_runs_if_request_log_write_fails(self):
+        self.script.write_text('print("finish notification")\n', encoding='utf-8')
+        c = self.callback(finish_command=command(self.script))
+        start = threading.Thread.start
+        launches = []
+
+        def fail_first_launch(thread):
+            launches.append(thread.name)
+            if len(launches) == 1:
+                raise RuntimeError('thread unavailable')
+            start(thread)
+
+        record = c._record
+
+        def without_request_log(channel, event):
+            if event['status'] == 'requested':
+                raise PermissionError('request log denied')
+            record(channel, event)
+
+        with patch.object(c, '_record', side_effect=without_request_log), \
+             patch.object(threading.Thread, 'start', fail_first_launch):
+            ident = c.notify_finished({'completed': True})
+            self.assertIsNotNone(ident)
+            c.close()
+        self.assertEqual(launches, ['finish-callback', 'finish-callback'])
+        self.assertIsNone(self.callback(finish_command=command(self.script)).notify_finished({'completed': True}))
+        rows = [json.loads(line) for line in (self.root / 'finish_callbacks.jsonl').read_text(encoding='utf-8').splitlines()]
+        self.assertEqual([(row['event_id'], row['status']) for row in rows if row['status'] == 'succeeded'],
+                         [(ident, 'succeeded')])
+
+    def test_console_release_notifies_once_after_retained_run_is_released(self):
+        from overlay import console_api
+        from orchestrator.recording import Recorder
+        self.script.write_text("import json,os\nfrom pathlib import Path\n"
+                               "e=json.loads(Path(os.environ['CELESTE_FINISH_EVENT_FILE']).read_text(encoding='utf-8'))\n"
+                               "assert Path(e['run_dir'], 'bridge-closed').exists()\n"
+                               "assert e['outcome'] == 'stopped' and e['game_released'] and e['recording_state']=='finished'\n",
+                               encoding='utf-8')
+        (self.root / 'run_state.json').write_text(json.dumps({'finish_callback_command': command(self.script),
+                                                            'bridge_port': 47888}), encoding='utf-8')
+        summary_path = self.root / 'summary.json'
+        summary_path.write_text(json.dumps({'retained_for_resume': True, 'game_released': False,
+                                            'game_process_id': 7088}), encoding='utf-8')
+        identity = {'process_id': 7088}
+        client = SimpleNamespace(call=lambda *args, **kwargs: identity.copy(),
+                                 close=lambda: (self.root / 'bridge-closed').touch())
+        delivered = threading.Event()
+        execute = PauseCallback._execute
+
+        def tracked_execute(*args):
+            try:
+                self.assertFalse(threading.current_thread().daemon)
+                execute(*args)
+            finally:
+                delivered.set()
+
+        def stop_recording(*args, on_capture_stopped):
+            on_capture_stopped()
+            return {'state': 'finished'}
+
+        with patch.object(console_api, 'orchestrator_status', return_value={'running': False}), \
+             patch.object(console_api, 'latest_run', return_value=self.root), \
+             patch.object(console_api, 'game_status', return_value={'running': True, 'active': True}), \
+             patch('tools.bridge_client.BridgeClient', return_value=client) as bridge, \
+             patch.object(PauseCallback, '_execute', tracked_execute), \
+             patch.object(Recorder, 'saved_session', side_effect=[{'state': 'recording'}, None]), \
+             patch.object(Recorder, 'capture_directory', return_value=self.root), \
+             patch.object(Recorder, 'finish_saved', side_effect=stop_recording):
+            self.assertTrue(console_api.release(47889)['released'])
+            self.assertFalse((self.root / 'finish_callback.json').exists())
+            identity['process_id'] = 1234
+            self.assertTrue(console_api.release()['released'])
+            self.assertFalse((self.root / 'finish_callback.json').exists())
+            identity['process_id'] = 7088
+            responses = []
+            request_thread = threading.Thread(target=lambda: responses.append(console_api.release()), daemon=True)
+            request_thread.start()
+            request_thread.join(10)
+            self.assertEqual(responses, [{'released': True}])
+            self.assertEqual(bridge.call_args.kwargs['port'], 47888)
+            self.assertTrue(console_api.release()['released'])
+            self.assertTrue(delivered.wait(10))
+        summary = json.loads(summary_path.read_text(encoding='utf-8'))
+        self.assertTrue(summary['user_stopped'])
+        self.assertFalse(summary['retained_for_resume'])
+        rows = [json.loads(line) for line in (self.root / 'finish_callbacks.jsonl').read_text(encoding='utf-8').splitlines()]
+        self.assertEqual([row['status'] for row in rows], ['requested', 'succeeded'])
+
+    def test_console_release_records_abandoned_capture_and_closed_chapters(self):
+        from overlay import console_api
+        from orchestrator.recording import Recorder
+        state = {'finish_callback_command': command(self.script), 'bridge_port': 47888}
+        (self.root / 'run_state.json').write_text(json.dumps(state), encoding='utf-8')
+        summary_path = self.root / 'summary.json'
+        summary_path.write_text(json.dumps({'retained_for_resume': True, 'game_process_id': 7088,
+                                            'recording': {'state': 'retained'}}),
+                                encoding='utf-8')
+        manifest = self.root / 'session.json'
+        saved = {'state': 'recording', 'options': {'dir': str(self.root)}}
+        client = SimpleNamespace(call=lambda *args, **kwargs: {'process_id': 7088}, close=lambda: None)
+        with patch.object(console_api, 'orchestrator_status', return_value={'running': False}), \
+             patch.object(console_api, 'latest_run', return_value=self.root), \
+             patch.object(console_api, 'game_status', return_value={'running': True, 'active': True}), \
+             patch('tools.bridge_client.BridgeClient', return_value=client), \
+             patch.object(Recorder, 'saved_session', return_value=saved), \
+             patch.object(Recorder, 'capture_directory', return_value=self.root), \
+             patch.object(Recorder, 'finish_saved', side_effect=ConnectionError('stop failed')), \
+             patch.object(Recorder, 'finish_closed_offline', return_value=['finished-chapter']), \
+             patch.object(PauseCallback, 'notify_finished') as finish:
+            self.assertTrue(console_api.release()['released'])
+        summary = json.loads(summary_path.read_text(encoding='utf-8'))
+        self.assertEqual(summary['recording'], {'state': 'abandoned', 'pending': False,
+                                                'closed_chapters_processed': ['finished-chapter']})
+        self.assertEqual(json.loads(manifest.read_text(encoding='utf-8'))['state'], 'abandoned')
+        finish.assert_called_once_with(summary)
+
+    def test_console_release_preserves_complete_recording_result(self):
+        from overlay import console_api
+        from orchestrator.recording import Recorder
+        state = {'finish_callback_command': command(self.script), 'bridge_port': 47888}
+        (self.root / 'run_state.json').write_text(json.dumps(state), encoding='utf-8')
+        recording = {'state': 'finished', 'dir': str(self.root), 'pure': {'state': 'failed'}}
+        summary_path = self.root / 'summary.json'
+        summary_path.write_text(json.dumps({'retained_for_resume': True, 'game_process_id': 7088,
+                                            'recording': recording}), encoding='utf-8')
+        saved = {'state': 'finished', 'options': {'dir': str(self.root)}}
+        (self.root / 'recording.json').write_text('[]', encoding='utf-8')
+        client = SimpleNamespace(call=lambda *args, **kwargs: {'process_id': 7088}, close=lambda: None)
+        with patch.object(console_api, 'orchestrator_status', return_value={'running': False}), \
+             patch.object(console_api, 'latest_run', return_value=self.root), \
+             patch.object(console_api, 'game_status', return_value={'running': True, 'active': True}), \
+             patch('tools.bridge_client.BridgeClient', return_value=client), \
+             patch.object(Recorder, 'saved_session', return_value=saved), \
+             patch.object(Recorder, 'capture_directory', return_value=self.root), \
+             patch.object(Recorder, 'finish_saved') as stop, \
+             patch.object(PauseCallback, 'notify_finished') as finish:
+            self.assertTrue(console_api.release()['released'])
+        stop.assert_not_called()
+        summary = json.loads(summary_path.read_text(encoding='utf-8'))
+        self.assertEqual(summary['recording'], recording)
+        finish.assert_called_once_with(summary)
+
     def test_output_mixing_console_code_page_and_utf8_is_readable(self):
         # Windows PowerShell 5.1 writes its own text in the console code page (GBK on Chinese Windows),
         # while native programs it starts usually write UTF-8 straight to the same redirected handle.
@@ -134,10 +374,13 @@ class CallbackTests(unittest.TestCase):
 
     def test_launch_configuration_and_explicit_disable(self):
         from orchestrator.launch_options import build, normalize
-        base = {'agent':'fixture', 'save':{'name':'fixture'}, 'pause_callback_command':command(self.script)}
+        base = {'agent':'fixture', 'save':{'name':'fixture'}, 'pause_callback_command':command(self.script),
+                'finish_callback_command':command(self.script)}
         args = build(base)
         self.assertEqual(args[args.index('--pause-callback-command')+1], command(self.script))
+        self.assertEqual(args[args.index('--finish-callback-command')+1], command(self.script))
         self.assertNotIn('--pause-callback-command', build({**base, 'pause_callback_command':''}))
+        self.assertNotIn('--finish-callback-command', build({**base, 'finish_callback_command':''}))
         for value in (None, 'bad\ncommand', 'x'*4001):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 normalize({**base, 'pause_callback_command':value})

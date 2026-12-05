@@ -21,11 +21,13 @@ from orchestrator.session_store import load_json
 
 LAUNCH_RECORD = REPO_ROOT / "local" / "console" / "last_launch.json"
 CONTROLLER_MUTEX = "Local\\CelesteAIPlayController"
+_manual_release_target: tuple[str | None, int, int | None] | None = None
 
 
 def _read_json(path: Path) -> dict:
     try:
-        return load_json(path, encoding="utf-8-sig")
+        data = load_json(path, encoding="utf-8-sig")
+        return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
 
@@ -128,12 +130,31 @@ def game_status(bridge_port: int = 47774) -> dict:
     return bridge_status(bridge_port)
 
 
+def _run_port(state, key, default):
+    port = state.get(key)
+    return port if type(port) is int and 1024 <= port <= 65535 else default
+
+
+def _release_target(run, state):
+    run_path = str(run) if run else None
+    port = _run_port(state, 'bridge_port', 47774)
+    game = game_status(port)
+    if port != 47774 and not (game.get('running') and game.get('active')):
+        default_game = game_status()
+        if default_game.get('running') and default_game.get('active'):
+            port, game = 47774, default_game
+    if _manual_release_target is not None and _manual_release_target[:2] == (run_path, port):
+        return {'run': None, 'bridge_port': port, 'process_id': _manual_release_target[2]}, game
+    return {'run': run_path if port == _run_port(state, 'bridge_port', 47774) else None, 'bridge_port': port}, game
+
+
 def status() -> dict:
-    orchestrator = orchestrator_status()
-    run = Path(orchestrator["run"]) if orchestrator["run"] else None
+    run = latest_run()
     state = _read_json(run / "run_state.json") if run else {}
+    target, game = _release_target(run, state)
+    orchestrator = orchestrator_status(_run_port(state, 'mcp_port', 47780) if target['run'] else 47780)
     summary = _read_json(run / "summary.json") if run else {}
-    return {"now": time.time(), "orchestrator": orchestrator, "game": game_status(), "obs": obs_status(),
+    return {"now": time.time(), "orchestrator": orchestrator, "game": game, "obs": obs_status(), "release_target": target,
             "run": {"dir": str(run) if run else None, "state": state,
                     "summary": {k: summary.get(k) for k in ("stop_reason", "completed", "game_released", "total_time_ticks",
                                                             "deaths", "decisions", "elapsed_s")} if summary else None}}
@@ -809,7 +830,7 @@ def _button_template(name):
 
 # ---------------------------------------------------------------- 关于页
 
-CONSOLE_VERSION = "1.54.5"     # 控制台的版本（启动器 CelesteAIConsole.exe 的文件版本相同）
+CONSOLE_VERSION = "1.55.0"     # 控制台的版本（启动器 CelesteAIConsole.exe 的文件版本相同）
 GITHUB = "https://github.com/fluency753/Celeste_AI_Play"
 AUTHORS = [{"name": "Fluency", "url": "https://space.bilibili.com/490510003"},
            {"name": "Mechanic Pig", "url": "https://space.bilibili.com/384651096"}]
@@ -1241,9 +1262,10 @@ def runs(limit: int = 40) -> list[dict]:
         found.append(directory)
     found.sort(key=lambda d: d.name, reverse=True)
     latest = latest_run()
-    game = game_status()
+    state = _read_json(latest / 'run_state.json') if latest else {}
+    target, game = _release_target(latest, state)
     # 主控停下后仍保持接管就能续跑：游戏停在关卡里时冻结，停在地图或菜单上时照常运行，续跑用菜单宏进入（见 run.py）
-    held_now = bool(game.get("running") and game.get("active"))
+    held_now = bool(target['run'] is not None and game.get("running") and game.get("active"))
     rows = []
     from orchestrator.parked_run import parked_summary
     for index, directory in enumerate(found):
@@ -1373,37 +1395,75 @@ def instance_launch() -> dict:
     return game_instance.launch(background=True)
 
 
-def release(bridge_port: int = 47774) -> dict:
+def release(bridge_port: int | None = None, *, expected_target=None) -> dict:
     """交还游戏控制（游戏恢复正常运行）：只在确认没有主控在运行时连一次桥接。"""
-    if orchestrator_status()["running"]:
+    global _manual_release_target
+    directory = latest_run()
+    run_path = str(directory) if directory else None
+    state = _read_json(directory / 'run_state.json') if directory else {}
+    if bridge_port is None:
+        target, _ = _release_target(directory, state)
+        if expected_target is not None and expected_target != target:
+            raise ValueError('游戏控制目标已改变，请刷新状态后重试')
+        bridge_port = target['bridge_port']
+        if target['run'] is None:
+            directory = None
+    elif bridge_port != _run_port(state, 'bridge_port', 47774):
+        directory = None
+    if orchestrator_status(_run_port(state, 'mcp_port', 47780) if directory else 47780)["running"]:
         raise ValueError("主控还在运行，不能从控制台交还控制")
     from tools.bridge_client import BridgeClient
     client = BridgeClient(port=bridge_port, timeout=900)
     note = None
     released = False
     abandoned = None
+    recording = None
+    saved_result = None
+    saved_status = None
+    game_process_id = None
+
+    def bridge_call(command, **args):
+        try:
+            reply = client.call(command, **{**args, 'allow_reconnect': False})
+        except OSError as exc:
+            raise RecordingOwnershipError(f'交还控制时桥接连接中断：{exc}') from exc
+        if command == 'hello' and game_process_id is not None and reply.get('process_id') != game_process_id:
+            raise RecordingOwnershipError('游戏进程在交还期间已更换，请刷新状态后重试')
+        return reply
 
     def hand_back():
         nonlocal released
         if not released:
-            Recorder.validate_release(saved, client.call('hello'))
-            client.call("deactivate")
+            Recorder.validate_release(saved, bridge_call('hello'))
+            bridge_call('deactivate')
             released = True
 
     try:
         from orchestrator.recording import Recorder, RecordingError, RecordingOwnershipError
-        directory = latest_run()
+        hello = bridge_call('hello')
+        game_process_id = hello.get('process_id')
+        if expected_target is not None and 'process_id' in expected_target and expected_target['process_id'] != game_process_id:
+            _manual_release_target = (run_path, bridge_port, game_process_id)
+            raise ValueError('游戏进程已更换。已刷新交还目标，可以重新确认手动交还。')
+        if directory is not None and state.get('finish_callback_command'):
+            summary = _read_json(directory / 'summary.json')
+            retained = summary.get('retained_for_resume') or summary.get('stop_cause') == 'user_release'
+            if retained and (type(game_process_id) is not int or summary.get('game_process_id') != game_process_id):
+                if expected_target is not None:
+                    _manual_release_target = (run_path, bridge_port, game_process_id)
+                    raise ValueError('游戏进程已更换。已刷新交还目标，可以重新确认手动交还。')
+                directory = None  # This game can be released manually, but the old run does not own it.
         try:
             saved = Recorder.saved_session(directory) if directory else None
         except RecordingError as exc:
             saved, note = None, f"原录制会话读不出来，没有收尾：{exc}"
         try:
-            Recorder.validate_release(saved, client.call('hello'))
+            Recorder.validate_release(saved, hello)
         except RecordingOwnershipError as exc:
             raise ValueError(str(exc)) from exc
         if is_recording_pending(saved):
             try:   # 采集一停就交还游戏，不等 ffmpeg 收尾与纯享版
-                Recorder.finish_saved(client.call, saved, directory, on_capture_stopped=hand_back)
+                recording = Recorder.finish_saved(bridge_call, saved, directory, on_capture_stopped=hand_back)
             except RecordingOwnershipError as exc:
                 raise ValueError(str(exc)) from exc
             except Exception as exc:  # noqa: BLE001（录像收不了尾也要交还游戏）
@@ -1411,22 +1471,51 @@ def release(bridge_port: int = 47774) -> dict:
                 try:
                     Recorder.abandon_saved(saved, exc)
                     abandoned = saved
+                    recording = {'state': 'abandoned', 'pending': True}
                 except Exception as save_error:
+                    recording = {'state': 'unknown', 'pending': True}
                     note += f"；放弃状态未能保存：{save_error}"
         else:
+            release_state = bridge_call('hello')
             try:
-                Recorder.validate_resume(None, client.call('hello'))
+                Recorder.validate_resume(None, release_state)
             except RecordingError as exc:
                 raise ValueError("OBS 还在录制另一段录像（不是这次运行保留的）：为免游戏画面继续被录进去，"
                                  "没有交还控制。请先在 OBS 里停止录制，再交还游戏控制") from exc
+            if saved is not None and state.get('finish_callback_command'):
+                saved_status = {'state': saved.get('state'), 'pending': False}
+                if playlist := saved.get('chapter_playlist'):
+                    from orchestrator.chapter_recording import read_playlist_summary
+                    try:
+                        saved_result = read_playlist_summary(playlist)
+                        if saved['state'] == 'abandoned' and not saved_result['pending']:
+                            saved_result['state'] = 'abandoned'
+                    except (OSError, ValueError, KeyError, TypeError, RecordingError) as exc:
+                        saved_status['pending'] = True
+                        note = f'无法核对分章录像结果：{exc}'
+                else:
+                    saved_result = _read_json(Path(saved['options']['dir']) / 'recording.json')
+                    if saved_result.get('state') != saved.get('state'):
+                        saved_result = None
         hand_back()
+    except RecordingOwnershipError as exc:
+        raise ValueError(str(exc)) from exc
     finally:
         client.close()
     if abandoned is not None:
         # Offline only, after the game is handed back: chapters whose encoder had
         # closed keep their footage and still receive their movie and pure cut.
         try:
-            Recorder.finish_closed_offline(abandoned)
+            recording['closed_chapters_processed'] = Recorder.finish_closed_offline(abandoned)
+            recording['pending'] = False
         except Exception as exc:  # noqa: BLE001
             note += f"；已关闭章节的离线收尾未完成，保持待收尾：{exc}"
+    if directory is not None and state.get('finish_callback_command'):
+        if saved and saved['state'] == 'abandoned':
+            note = note or saved.get('abandoned_reason') or '原录像已放弃'
+            if recording is not None and not recording.get('pending'):
+                recording = {**recording, 'state': 'abandoned'}
+        from orchestrator.pause_callback import finish_released_run
+        finish_released_run(directory, bridge_port, game_process_id, recording, note,
+                            saved_result=saved_result, saved_status=saved_status)
     return {"released": True, **({"note": note} if note else {})}

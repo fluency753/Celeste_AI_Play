@@ -499,13 +499,16 @@ class Analysis:
 
     def blockages(self, directory):
         context = self.context(directory)
-        for index, entry in self.read(directory, 'pause_callbacks.jsonl'):
-            # Execution command and command output stay on the host. Export the
-            # event and outcome needed to correlate the incident and notification.
-            data = {key: entry.get(key) for key in ('event_id', 'status', 'kind', 'category', 'reason',
-                    'outcome', 'returncode', 'elapsed_s', 'output_truncated', 'controller_log')}
-            self.event(context, 'controller.pause_callback', entry.get('wall'),
-                       directory / 'pause_callbacks.jsonl', index, data)
+        for channel in ('pause', 'finish'):
+            name = f'{channel}_callbacks.jsonl'
+            for index, entry in self.read(directory, name):
+                # Export correlation fields without the command or the command's output.
+                data = {key: entry.get(key) for key in ('event_id', 'status', 'kind', 'category', 'reason',
+                        'outcome', 'returncode', 'elapsed_s', 'output_truncated', 'controller_log')}
+                if channel == 'finish':
+                    data.update({key: entry.get(key) for key in ('completed', 'user_stopped', 'game_released',
+                                                               'recording_state', 'recording_pending')})
+                self.event(context, f'controller.{channel}_callback', entry.get('wall'), directory / name, index, data)
         stopped = directory / 'agent_stop.json'
         if stopped.exists():
             try:

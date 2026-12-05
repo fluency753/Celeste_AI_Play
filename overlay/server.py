@@ -352,7 +352,7 @@ def make_handler(pinned: Path | None):
                             result = console_api.resume(str(data.get("run", "")), bool(data.get("fresh_session")),
                                                        bool(data.get("new_recording")))
                         elif self.path == "/api/console/release":
-                            result = console_api.release()
+                            result = console_api.release(expected_target=data.get('target'))
                         elif self.path == "/api/console/instance/create":
                             result = console_api.instance_create(data)
                         elif self.path == "/api/console/instance/launch":

@@ -200,6 +200,71 @@ class LaunchOptionsTests(unittest.TestCase):
 
 
 class ConsoleRunsTests(unittest.TestCase):
+    def test_release_uses_displayed_target_and_rejects_stale_selection(self):
+        from overlay import console_api
+        from orchestrator.recording import Recorder
+        with tempfile.TemporaryDirectory() as folder:
+            run = Path(folder)
+            (run / 'run_state.json').write_text(json.dumps({'bridge_port': 47888, 'mcp_port': 47891}), encoding='utf-8')
+            active = {47774: True, 47888: False}
+
+            def game(port=47774):
+                return {'running': active[port], 'active': active[port], 'port': port}
+
+            with patch.object(console_api, 'latest_run', return_value=run), \
+                 patch.object(console_api, 'orchestrator_status', return_value={'running': False}), \
+                 patch.object(console_api, 'game_status', side_effect=game), \
+                 patch.object(console_api, 'obs_status', return_value={}), \
+                 patch.object(console_api, '_manual_release_target', None), \
+                 patch.object(Recorder, 'saved_session', return_value=None) as saved, \
+                 patch('tools.bridge_client.BridgeClient') as bridge:
+                bridge.return_value.call.return_value = {}
+                default = console_api.status()['release_target']
+                self.assertEqual(default, {'run': None, 'bridge_port': 47774})
+                self.assertTrue(console_api.release(expected_target=default)['released'])
+                self.assertEqual(bridge.call_args.kwargs['port'], 47774)
+                saved.assert_not_called()
+                bridge.reset_mock()
+                active[47888] = True
+                current = console_api.status()
+                self.assertEqual(current['game']['port'], 47888)
+                self.assertEqual(current['release_target'], {'run': str(run), 'bridge_port': 47888})
+                with self.assertRaisesRegex(ValueError, '控制目标已改变'):
+                    console_api.release(expected_target=default)
+                bridge.assert_not_called()
+                self.assertTrue(console_api.release(expected_target=current['release_target'])['released'])
+                self.assertEqual(bridge.call_args.kwargs['port'], 47888)
+                saved.assert_called_once_with(run)
+                saved.reset_mock()
+                (run / 'run_state.json').write_text(json.dumps({'bridge_port': 47888, 'mcp_port': 47891,
+                                                                'finish_callback_command': 'unused'}), encoding='utf-8')
+                (run / 'summary.json').write_text(json.dumps({'retained_for_resume': True, 'game_process_id': 11}),
+                                                  encoding='utf-8')
+                bridge.return_value.call.reset_mock(return_value=True)
+                bridge.return_value.call.return_value = {'process_id': 22}
+                with self.assertRaisesRegex(ValueError, '游戏进程已更换'):
+                    console_api.release(expected_target=current['release_target'])
+                bridge.return_value.call.assert_called_once_with('hello', allow_reconnect=False)
+                manual = console_api.status()['release_target']
+                self.assertEqual(manual, {'run': None, 'bridge_port': 47888, 'process_id': 22})
+                bridge.return_value.call.reset_mock()
+                bridge.return_value.call.return_value = {'process_id': 33}
+                with self.assertRaisesRegex(ValueError, '游戏进程已更换'):
+                    console_api.release(expected_target=manual)
+                bridge.return_value.call.assert_called_once_with('hello', allow_reconnect=False)
+                confirmed = console_api.status()['release_target']
+                self.assertEqual(confirmed, {'run': None, 'bridge_port': 47888, 'process_id': 33})
+                bridge.return_value.call.reset_mock()
+                bridge.return_value.call.side_effect = [{'process_id': 33}, {'process_id': 44}]
+                with self.assertRaisesRegex(ValueError, '游戏进程在交还期间已更换'):
+                    console_api.release(expected_target=confirmed)
+                self.assertEqual([call.args[0] for call in bridge.return_value.call.call_args_list], ['hello', 'hello'])
+                self.assertTrue(all(call.kwargs['allow_reconnect'] is False
+                                    for call in bridge.return_value.call.call_args_list))
+                bridge.return_value.call.side_effect = None
+                self.assertTrue(console_api.release(expected_target=confirmed)['released'])
+                saved.assert_not_called()
+
     def test_only_latest_frozen_run_is_resumable(self):
         from overlay import console_api
         with tempfile.TemporaryDirectory() as folder:

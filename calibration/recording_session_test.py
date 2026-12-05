@@ -559,8 +559,10 @@ class RunRecordingLifecycleTests(unittest.IsolatedAsyncioTestCase):
         from orchestrator.game_session import GameSession
         from orchestrator.metrics import Metrics
         from orchestrator.run import _run_connected_session
-        for interrupt, resume, menu in [(True, False,False), (False, False,False), (True, True,False), (False, True,False), (True,False,True)]:
-            with self.subTest(interrupt=interrupt, resume=resume), tempfile.TemporaryDirectory() as folder:
+        for interrupt, resume, menu, stop_fails in [(True, False, False, False), (False, False, False, False),
+                (True, True, False, False), (False, True, False, False), (True, False, True, False),
+                (False, True, False, True)]:
+            with self.subTest(interrupt=interrupt, resume=resume, stop_fails=stop_fails), tempfile.TemporaryDirectory() as folder:
                 directory = Path(folder)
                 cfg = RunConfig(agent='test', save='test', model='test', engine='codex', runtime='host', sim=False)
                 if resume:
@@ -578,6 +580,8 @@ class RunRecordingLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 if menu:
                     recorder.retain.side_effect=RuntimeError('菜单正常运行')
                 recorder.stop.return_value = {'state':'finished'}
+                if stop_fails:
+                    recorder.stop.side_effect = ConnectionError('录制停止未确认')
                 async def run():
                     if not interrupt:
                         session.done = True
@@ -601,8 +605,9 @@ class RunRecordingLifecycleTests(unittest.IsolatedAsyncioTestCase):
                          patch('orchestrator.run.Playback',return_value=playback), \
                          patch('orchestrator.runtimes.runtime',return_value=SimpleNamespace(runner=lambda *a,**kw:runner)):
                         recorder_class.adopt.return_value = recorder
-                        await _run_connected_session(cfg,args,directory,None,None,None,metrics,None,None,session)
+                        summary = await _run_connected_session(cfg,args,directory,None,None,None,metrics,None,None,session)
                     self.assertEqual(recorder_class.adopt.called, resume)
+                    self.assertEqual(summary['retained_for_resume'], interrupt)
                     if interrupt:
                         recorder.retain.assert_called_once()
                         if menu:
@@ -613,6 +618,10 @@ class RunRecordingLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     else:
                         recorder.stop.assert_called_once()
                         recorder.retain.assert_not_called()
+                        if stop_fails:
+                            self.assertIsNone(summary['recording'])
+                            self.assertTrue(summary['recording_pending'])
+                            self.assertEqual(summary['recording_error'], '录制停止未确认')
                 finally:
                     session._frames_log.close();session._decisions_log.close()
 

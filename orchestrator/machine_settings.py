@@ -12,10 +12,11 @@ from __future__ import annotations
 import threading
 
 from . import config as _config
+from .pause_callback import COMMAND_KEYS
 
 MACHINE_KEYS = ("runtime", "bridge_port", "mcp_port", "hud_port", "hud", "hud_window", "ffmpeg", "record_video_args",
                 "audio_offset_ms", "recording_mode", "freeze_chapter_select", "freeze_file_select", "freeze_main_menu",
-                "keep_obs_open", "continuous_music", "pause_callback_command")
+                "keep_obs_open", "continuous_music", *COMMAND_KEYS)
 # 可调参数里属于本机的：自写程序最多用几个 CPU 核（默认本机核数）。存在本机设置里，开跑时由控制台写成 --tune
 MACHINE_TUNES = ("agent_cpus",)
 # 运行记录（run_state.json）里有的本机设置：迁移时没有表单值就按本机最近一次运行
@@ -31,8 +32,8 @@ INDEPENDENT_KEYS = ("live", "record")       # 直播与 OBS 录屏：各自记�
 DEBUG_KEYS = ("record_marker", "skip_enter", "no_agent", "play_speed", "auto_speed")   # 调试项：每次回到默认，不记住
 LAST_MAX_BYTES = 50_000
 USAGE_DEFAULTS = {"max_usage": None, "quota_wait": True, "quota_wait_max_hours": 24}
-RESUME_MACHINE_KEYS = ('hud_port', 'hud', 'hud_window', 'keep_obs_open', 'ffmpeg', 'pause_callback_command')
-RESUME_NEGATIVE_FLAGS = {'pause_callback_command': '--no-pause-callback'}   # 其余是 --no-<键名>
+RESUME_MACHINE_KEYS = ('hud_port', 'hud', 'hud_window', 'keep_obs_open', 'ffmpeg', *COMMAND_KEYS)
+RESUME_NEGATIVE_FLAGS = {key: '--no-' + key.removesuffix('_command').replace('_', '-') for key in COMMAND_KEYS}
 _lock = threading.Lock()
 
 
@@ -108,7 +109,7 @@ def _seed() -> dict:
     state = _latest_run_state()
     seeded = _seed_tunes(form)
     for key in MACHINE_KEYS:
-        if key == 'pause_callback_command':
+        if key in COMMAND_KEYS:
             continue  # Executable host commands require explicit local configuration, never preset migration.
         for source in (form, state if key in RUN_STATE_KEYS else {}):
             if key in source and source[key] is not None:
@@ -172,7 +173,7 @@ def apply_resume_machine(args, state: dict, argv: list[str]) -> dict:
         if explicit(flag) or explicit(negative):
             continue
         value = settings[key]
-        # 暂停回调：控制台里改了或清空了这项，控制台续跑就按现在的设置（空字符串即关闭），
+        # 回调：控制台里改了或清空了这项，控制台续跑就按现在的设置（空字符串即关闭），
         # 不再沿用原运行保存的命令。命令行续跑（不带 --use-machine-settings）与主控维护仍沿用原命令。
         if key in ('hud', 'hud_window'):
             setattr(args, 'no_' + key, not value)

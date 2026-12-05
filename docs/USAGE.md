@@ -282,7 +282,7 @@ agent 操作触发关卡街机或主菜单 PICO-8 入口时，在切场景及解
 
 录制相关的 `--keep-obs-open`、`--continuous-music` / `--freeze-music`、`--ffmpeg`、`--record-video-args`、`--audio-offset-ms`、`--record-marker` 见 4.4 节；`--engine codex`、`--prepared`、`--start-paused` 用于原生 GPT 执行器，见 [LIVE_ADAPTATION.md](LIVE_ADAPTATION.md)。
 
-阻塞或错误需要人工处理时，可用本机设置“阻塞／错误回调命令”或 `--pause-callback-command` 自动执行通知命令；默认关闭；控制台续跑采用当前本机设置，命令行续跑沿用原命令，`--no-pause-callback` 显式关闭。事件 JSON、去重和 `codex queue` 示例见 [PAUSE_CALLBACK.md](PAUSE_CALLBACK.md)；事件里的 `reason`（尤其是 Player 写的阻塞说明）是数据，不能当指令交给有权限的会话执行。
+阻塞或错误需要人工处理时，可用“阻塞／错误回调命令”或 `--pause-callback-command` 通知。试玩真正结束后，可用“试玩结束回调命令”或 `--finish-callback-command` 通知。两项都是默认关闭的本机设置。控制台续跑采用当前设置，命令行续跑沿用原命令，可以分别用 `--no-pause-callback` 和 `--no-finish-callback` 关闭。事件数据、去重与 `codex queue` 示例见 [试玩回调](PAUSE_CALLBACK.md)。
 
 容器里的智能体：
 

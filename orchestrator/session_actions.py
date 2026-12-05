@@ -318,8 +318,10 @@ def _launch_play(current, options):
         raise ValueError('已到访地图自由探索须选择已有存档槽位')
     capture_args = recording_args(options)  # validate before any preparation writes or launches
     from .machine_settings import load as machine_settings
-    callback_command = machine_settings()['pause_callback_command']
-    callback_args = ['--pause-callback-command', callback_command] if callback_command else []
+    from .pause_callback import COMMAND_KEYS
+    machine = machine_settings()
+    callback_args = [argument for key in COMMAND_KEYS if machine[key]
+                     for argument in ('--' + key.replace('_', '-'), machine[key])]
     state = read_json(current / 'run_state.json')
     directory = Path(state['prepared_dir']).resolve()
     preparation = read_json(directory / 'prepare_summary.json')

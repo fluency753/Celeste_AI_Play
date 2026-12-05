@@ -623,6 +623,7 @@
         </div>
         <label class="field" style="margin-top:8px">视频编码参数<input type="text" id="videoArgs" placeholder="默认见 configs/recording.json，例如 -c:v h264_nvenc -preset p5"></label>
         <label class="field" style="margin-top:8px">阻塞／错误回调命令<input type="text" id="pauseCallbackCommand" maxlength="4000" placeholder="留空关闭；在本机后台执行，事件 JSON 路径由 CELESTE_PAUSE_EVENT_FILE 提供"></label>
+        <label class="field" style="margin-top:8px">试玩结束回调命令<input type="text" id="finishCallbackCommand" maxlength="4000" placeholder="留空关闭；在本机后台执行，事件 JSON 路径由 CELESTE_FINISH_EVENT_FILE 提供"></label>
         <div class="hint">用于新开游玩与控制台续跑（留空即关闭）；正在进行的试玩不受影响。</div>
 
         <div class="group-title">HUD</div>
@@ -1910,6 +1911,7 @@ function formOptions() {
     hud_port: withDefault("hudPort", "hud_port"), ffmpeg: $("ffmpeg").value.trim(),
     record_video_args: $("videoArgs").value.trim(), audio_offset_ms: numberOrNull("audioOffset"),
     pause_callback_command: $("pauseCallbackCommand").value.trim(),
+    finish_callback_command: $("finishCallbackCommand").value.trim(),
     recording_mode: $("recordingMode").value, freeze_chapter_select: $("freezeChapterSelect").checked,
     freeze_file_select: $("freezeFileSelect").checked, freeze_main_menu: $("freezeMainMenu").checked,
     tune, kb_deny: kbDeny(ui.mode), kb_allow: ui.mode === "explore" ? kbAllow(ui.mode) : [],
@@ -2119,7 +2121,8 @@ const MACHINE_FIELDS = [["runtime", "runMode", "select"], ["bridge_port", "bridg
   ["record_video_args", "videoArgs", "text"], ["audio_offset_ms", "audioOffset", "number"], ["recording_mode", "recordingMode", "select"],
   ["freeze_chapter_select", "freezeChapterSelect", "check"], ["freeze_file_select", "freezeFileSelect", "check"],
   ["freeze_main_menu", "freezeMainMenu", "check"], ["keep_obs_open", "keepObs", "check"], ["continuous_music", "continuousMusic", "check"],
-  ["agent_cpus", "agentCpus", "number"], ["pause_callback_command", "pauseCallbackCommand", "text"]];
+  ["agent_cpus", "agentCpus", "number"], ["pause_callback_command", "pauseCallbackCommand", "text"],
+  ["finish_callback_command", "finishCallbackCommand", "text"]];
 const MACHINE_TUNE_KEYS = ["agent_cpus"];            // 可调参数里属于本机的：开跑时写成 --tune
 const CLAUDE_ONLY_TUNES = ["thought_max_hanzi", "thought_temp_max_hanzi"];
 const USAGE_KEYS = ["max_usage", "quota_wait", "quota_wait_max_hours"];
@@ -2383,11 +2386,14 @@ async function refreshStatus() {
   light("lightRun", orch.running ? "active" : "off", "runDetail", orch.running ? `运行中 · ${runName || "启动中"}` : "空闲");
   const frozen = g.running && g.active && !orch.running;
   $("frozenBanner").hidden = !frozen;
-  const resumable = ui.runs.find(r => r.resumable && !r.parked);
+  const releaseTarget = s.release_target || {};
+  const resumable = ui.runs.find(r => r.resumable && !r.parked && r.dir === releaseTarget.run);
   $("resumeLatest").hidden = !resumable;
   if (frozen) $("frozenText").textContent = resumable
     ? `游戏冻结在 ${resumable.agent} 停下的地方（章节计时不走）。可以续跑这次运行，或交还控制让游戏恢复正常。`
-    : "游戏被接管、停在当前帧（章节计时不走），没有主控在运行。不续跑时交还控制，游戏恢复正常运行。";
+    : releaseTarget.process_id
+      ? `游戏进程 ${releaseTarget.process_id} 停在当前帧。可以手动交还控制。`
+      : "游戏被接管、停在当前帧（章节计时不走），没有主控在运行。不续跑时交还控制，游戏恢复正常运行。";
   if (orch.failed && orch.launched_wall && ui.dismissedLaunch !== orch.launched_wall
       && Date.now() / 1000 - orch.launched_wall < 3600) {
     $("launchBanner").hidden = false;
@@ -2460,11 +2466,11 @@ async function resumeRun(dir, newRecording = false) {
 }
 async function releaseGame() {
   try {
-    const r = await postJSON("/api/console/release", {});
+    const r = await postJSON("/api/console/release", {target: (ui.status || {}).release_target});
     toast("已交还游戏控制，游戏恢复正常运行。" + (r && r.note ? r.note : ""), !!(r && r.note));
     await refreshStatus();
   }
-  catch (e) { toast(e.message, true); }
+  catch (e) { toast(e.message, true); await refreshStatus(); }
 }
 
 // ---------------------------------------------------------------- 当前运行：统计、控制与对话
