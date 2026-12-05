@@ -30,6 +30,33 @@ def metrics(now, **extra):
 
 
 class ViewModelTests(unittest.TestCase):
+    def test_current_campaign_map_uses_the_exported_name_for_its_side(self):
+        from overlay.server import read_metrics
+
+        now = time.time()
+        sid = 'Demo/Maps/Soap'
+        with tempfile.TemporaryDirectory() as folder:
+            run = Path(folder)
+            catalog = run / 'campaign_catalog.json'
+            catalog.write_text(json.dumps({'maps': [
+                {'sid': sid, 'mode': 0, 'name': 'Soap', 'name_zh': '香皂'},
+                {'sid': sid, 'mode': 1, 'name': 'Soap Encore'},
+            ]}), encoding='utf-8')
+            for side, expected_name, expected_room in (
+                ('A', '香皂', '香皂'),
+                ('B', 'Soap Encore', 'Soap Encore B面'),
+                ('C', None, f'{sid} C面'),
+            ):
+                with self.subTest(side=side):
+                    stored = metrics(now, chapter=sid, chapter_side=side)
+                    (run / 'metrics.json').write_text(json.dumps(stored), encoding='utf-8')
+                    state = read_metrics(run)
+                    self.assertEqual(state['chapter'], sid)
+                    self.assertEqual(state.get('chapter_display_name'), expected_name)
+                    self.assertEqual(view_model(state, CONFIG, [], now).room, expected_room)
+            catalog.write_text('{', encoding='utf-8')
+            self.assertEqual(read_metrics(run), stored)
+
     def test_remaining_wall_budget_is_separate_from_game_time(self):
         now = time.time()
         for remaining, expected in ((3722.1, '1:02:03'), (0.1, '0:00:01'), (0, '0:00:00'), (None, None)):
@@ -187,6 +214,17 @@ class ViewModelTests(unittest.TestCase):
 
 
 class RenderTests(unittest.TestCase):
+    def test_game_hud_keeps_status_and_side_when_a_campaign_title_is_long(self):
+        now = time.time()
+        state = metrics(now, status='net_wait', network_retry_reason='at capacity',
+                        model='gpt-6.2-sol', chapter='Demo/Maps/Long', chapter_side='C',
+                        chapter_display_name='如果我的“私人车道”让你差点死掉' * 8)
+        with patch.object(modhud, 'draw_text', wraps=modhud.draw_text) as draw:
+            render(view_model(state, CONFIG, [], now), width=350)
+        drawn = [call.args[3] for call in draw.call_args_list]
+        self.assertIn('模型容量不足，等待重试', drawn)
+        self.assertTrue(any(text.endswith(' C面') for text in drawn))
+
     def test_card_and_atlas(self):
         now = time.time()
         vm = view_model(metrics(now), CONFIG, [{"id": str(i), "text": "很长的一句解说" * 8, "kind": "解说", "wall": now}

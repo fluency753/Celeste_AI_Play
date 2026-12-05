@@ -196,6 +196,14 @@ def text_width(text: str, style: Style) -> float:
     return sum((num if flag else cjk).getlength(part) for part, flag in runs(text, style.num))
 
 
+def fit_text(text: str, style: Style, width: float) -> str:
+    if text_width(text, style) <= width:
+        return text
+    while text and text_width(text + "…", style) > width:
+        text = text[:-1]
+    return text + "…" if text else ""
+
+
 def draw_text(draw: ImageDraw.ImageDraw, x: float, baseline: float, text: str, style: Style) -> float:
     cjk, num = style.fonts()
     outline = {"stroke_width": style.stroke_w, "stroke_fill": style.stroke} if style.stroke and style.stroke_w > 0 else {}
@@ -380,9 +388,15 @@ def view_model(m: dict, config: dict, history: list[dict], now: float) -> ViewMo
 
     chapters = config.get("chapters") or {}
     chapter = m.get("chapter") or ""
-    room = chapters.get(chapter) or chapter.replace("Celeste/", "")
-    if m.get('chapter_side') in {'B','C'} and room.endswith('A'):
-        room = room[:-1] + m['chapter_side']
+    exported_name = m.get("chapter_display_name")
+    configured_name = chapters.get(chapter)
+    room = exported_name or configured_name or chapter.removeprefix("Celeste/")
+    side = m.get("chapter_side")
+    if side in ("B", "C"):
+        if not exported_name and configured_name and configured_name.endswith('A'):
+            room = room[:-1] + side
+        elif room:
+            room = f"{room} {side}面"
 
     theme = colors.get("dash1", "#E0475B")
     if (m.get("max_dashes") or 0) > 0 and m.get("dashes") == 0:
@@ -561,28 +575,37 @@ def render(vm: ViewModel, width: int, colors: dict | None = None, max_height: in
     d, fd = ImageDraw.Draw(layer), ImageDraw.Draw(flat)
     y = margin + pad_t
 
-    # 第一行：名字 · 状态（圆点，状态文字与圆点同色）· 章节与房间
+    # 名字、状态、地图与房间。较窄时让状态和地图各用一行。
     lh = 15 * 1.35 * fs
     base = y + lh * 0.5 + 15 * fs * 0.36
-    x = draw_text(d, left, base, vm.name, S(15 * fs, text_c)) + 8 * px
+    name_style = S(15 * fs, text_c)
+    name = fit_text(vm.name, name_style, inner)
+    x = draw_text(d, left, base, name, name_style) + 8 * px
     dot = 7 * px
     dot_c = parse_color(vm.dot)
-    d.ellipse((x, base - 15 * fs * 0.36 - dot / 2 + 0.5 * px, x + dot, base - 15 * fs * 0.36 + dot / 2 + 0.5 * px),
-              fill=dot_c, outline=stroke_c, width=max(1, int(round(px))))
-    x += dot + 5 * px
+    dot_width = dot + 5 * px
     room_style, rm_style = S(15 * fs, text_c), S(15 * fs, label_c)
-    room_w = text_width(vm.room, room_style) + ((4 * px + text_width(vm.room_id, rm_style)) if vm.room_id else 0)
     status_style = S(13 * fs, dot_c)
-    status_room = right - room_w - 8 * px - x
-    status = vm.status
-    while status and text_width(status, status_style) > status_room:
-        status = status[:-1]
-    if status != vm.status and status:
-        status = status[:-1] + "…"
-    draw_text(d, x, base, status, status_style)
-    rx = draw_text(d, right - room_w, base, vm.room, room_style)
-    if vm.room_id:
-        draw_text(d, rx + 4 * px, base, vm.room_id, rm_style)
+    room_id = fit_text(vm.room_id, rm_style, inner * .4)
+    room_id_width = 4 * px + text_width(room_id, rm_style) if room_id else 0
+    side = vm.room[-3:] if vm.room.endswith((" B面", " C面")) else ""
+    room = fit_text(vm.room.removesuffix(side), room_style, inner - room_id_width - text_width(side, room_style)) + side
+    room_width = text_width(room, room_style) + room_id_width
+    status_width = text_width(vm.status, status_style)
+    room_on_next_line = bool(room_width and x + dot_width + status_width + 8 * px + room_width > right)
+    if x + dot_width + status_width > right:
+        x = left
+        base += lh
+        y += lh
+    dot_top = base - 15 * fs * 0.36 - dot / 2 + 0.5 * px
+    d.ellipse((x, dot_top, x + dot, dot_top + dot), fill=dot_c, outline=stroke_c, width=max(1, int(round(px))))
+    draw_text(d, x + dot_width, base, fit_text(vm.status, status_style, right - x - dot_width), status_style)
+    if room_on_next_line:
+        base += lh
+        y += lh
+    rx = draw_text(d, right - room_width, base, room, room_style)
+    if room_id:
+        draw_text(d, rx + 4 * px, base, room_id, rm_style)
     y += lh
 
     # 第二行：章节计时（桥接按当帧的游戏时间画）与推理强度

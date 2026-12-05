@@ -21,12 +21,13 @@ namespace CelesteAI.Bridge;
 /// 任务完成后回报并恢复对应场景的空闲策略。加载场景自动走完。
 /// </summary>
 internal static class Bridge {
-    public const string Version = "1.25.0";
+    public const string Version = "1.26.0";
     private sealed record ChapterCapture(object? Capture);
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Session, ChapterCapture> chapterCaptures = new();
     private static object captureEpoch = new();
     internal static void InvalidateRecordedChapter() => captureEpoch = new();
     private static bool captureStarted;
+    private static string? recordingCaptureDirectory;
 
     internal static bool RecordedFromChapterStart(Session session) =>
         captureStarted && lockstepEngaged && ClockServer.Connected && ClockServer.LockstepRequested &&
@@ -113,7 +114,7 @@ internal static class Bridge {
             sfxPausedByUs, lockstepEngaged, presentationModePending, DrawFrameMarker, idleTokens, identity,
             SceneControl.FreezeChapterSelect, SceneControl.FreezeFileSelect, SceneControl.FreezeMainMenu,
             RecordOnlyChapters, RecordingChapterActive, recordingHasFrame, recordingNrt, recordingSid, recordingSide,
-            recordingAudioFailure, mapTask = MapTaskBoundary.Export() });
+            recordingAudioFailure, recordingCaptureDirectory, mapTask = MapTaskBoundary.Export() });
         reloadBoundaryHeld = false;
         return data;
     }
@@ -150,6 +151,8 @@ internal static class Bridge {
             // 1.9.0 payloads predate this field.
             recordingAudioFailure = state.TryGetProperty("recordingAudioFailure", out var failure) &&
                 failure.ValueKind == JsonValueKind.String ? failure.GetString() : null;
+            recordingCaptureDirectory = state.TryGetProperty("recordingCaptureDirectory", out var directory) &&
+                directory.ValueKind == JsonValueKind.String ? directory.GetString() : null;
         } else {
             // Legacy payloads left menus running. Do not change an in-flight
             // recording's menu behavior merely by reloading the bridge.
@@ -847,6 +850,7 @@ internal static class Bridge {
                     }
                     if ((RecordingAudio.Error ?? recordingAudioFailure) is { } audioError) w.WriteString("record_audio_error", audioError);
                     w.WriteStartObject("clock");
+                    w.WriteNumber("port", RuntimeModule.Settings.ClockPort);
                     w.WriteBoolean("connected", ClockServer.Connected);
                     w.WriteBoolean("lockstep", lockstepEngaged);
                     w.WritePropertyName("plugin");
@@ -858,11 +862,16 @@ internal static class Bridge {
 
             case "record":
                 // 转给 OBS 插件：{"action": "start" | "stop", "dir", "ffmpeg", "video_args", "audio_offset_ms"}
+                string recordAction = GetString(a, "action", "");
+                if (recordAction == "rebind_clock") {
+                    int port = RebindRecordingClock(a);
+                    IpcServer.Send(Reply.Ok(req.Id, w => w.WriteNumber("port", port)));
+                    break;
+                }
                 if (!ClockServer.Connected) {
                     IpcServer.Send(Reply.Error(req.Id, "OBS plugin not connected to the clock port"));
                     break;
                 }
-                string recordAction = GetString(a, "action", "");
                 if (recordAction == "start") {
                     bool startNrt = GetString(a, "audio_source", "obs_mix") == "game_nrt";
                     bool startChapterOnly = GetBool(a, "chapter_only", false);
@@ -890,6 +899,7 @@ internal static class Bridge {
                     recordingAudioFailure = null;
                     captureEpoch = new();
                     captureStarted = true;
+                    recordingCaptureDirectory = GetString(a, "dir", "");
                 }
                 DrawFrameMarker = GetBool(a, "marker", DrawFrameMarker);
                 continuousMusic = GetBool(a, "continuous_music", continuousMusic);
@@ -1062,6 +1072,34 @@ internal static class Bridge {
 
     private static bool IsOfficial(AreaData? area) => area != null && (area.ToKey().SID ?? "").StartsWith("Celeste/")
         && area.Mode is { Length: > 0 } && area.Mode[0] != null;
+
+    private static int RebindRecordingClock(JsonElement args) {
+        int port = GetInt(args, "clock_port", 0);
+        int current = RuntimeModule.Settings.ClockPort;
+        if (port < 1024 || port > 65535 || port == RuntimeModule.Settings.Port)
+            throw new ArgumentException("choose a separate local recording clock port");
+        if (!File.Exists(Path.Combine(Everest.PathGame, "celeste-ai-instance.json")) ||
+            !Active || !Frozen || !CanReload() || SaveData.Instance?.FileSlot != GetInt(args, "save_slot", -1))
+            throw new InvalidOperationException("clock maintenance needs a frozen, isolated game on the expected save");
+        string closedCapture = GetString(args, "closed_capture", "");
+        // A stop request can lose its acknowledgement. Keep the requested
+        // directory until a later start replaces it, even after audio stops.
+        RecordingClockMaintenance.RequireCapture(recordingCaptureDirectory, closedCapture);
+        if (port == current) {
+            RecordingClockMaintenance.RequireOwnListener(current);
+            return current;
+        }
+        if (GetInt(args, "previous_port", 0) != current)
+            throw new InvalidOperationException("the previous recording clock port differs");
+        RecordingClockMaintenance.Rebind(current, port, closedCapture);
+        RuntimeModule.Settings.ClockPort = port;
+        // The old independent-audio writer uses the old port's shared-memory mapping.
+        // Recording recovery will open fresh streams after the dedicated OBS connects.
+        RecordingAudio.Stop();
+        captureStarted = false;
+        captureEpoch = new();
+        return port;
+    }
 
     internal static string CleanName(string? key, Language? language = null) =>
         string.IsNullOrEmpty(key) ? "" : Dialog.Has(key, language) ? Dialog.Clean(key, language) : key;

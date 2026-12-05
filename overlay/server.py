@@ -21,6 +21,7 @@ import re
 import sys
 import threading
 import time
+from functools import lru_cache
 from urllib.parse import urlparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -83,13 +84,41 @@ def current_run(pinned: Path | None) -> Path | None:
     return selected_run(anchor_run(pinned))
 
 
+@lru_cache(maxsize=8)
+def _campaign_names(catalog: Path, modified_ns: int) -> dict[tuple[str, int], str]:
+    data = json.loads(catalog.read_text(encoding="utf-8"))
+    names = {}
+    rows = data.get("maps") if isinstance(data, dict) else None
+    for row in rows if isinstance(rows, list) else ():
+        if not isinstance(row, dict):
+            continue
+        sid, mode = row.get("sid"), row.get("mode")
+        name = row.get("name_zh") or row.get("name")
+        if isinstance(sid, str) and type(mode) is int and isinstance(name, str) and name.strip():
+            names[sid, mode] = name
+    return names
+
+
 def read_metrics(run_dir: Path | None) -> dict | None:
     if run_dir is None:
         return None
     try:
-        return json.loads((run_dir / "metrics.json").read_text(encoding="utf-8"))
+        metrics = json.loads((run_dir / "metrics.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None   # 文件正在被替换的瞬间读不到：页面保留上一帧
+    if not isinstance(metrics, dict):
+        return None
+    sid = metrics.get("chapter")
+    side = metrics.get("chapter_side", "A")
+    if isinstance(sid, str) and sid and isinstance(side, str) and side in ("A", "B", "C"):
+        catalog = run_dir / "campaign_catalog.json"
+        try:
+            names = _campaign_names(catalog, catalog.stat().st_mtime_ns)
+        except (OSError, ValueError):
+            return metrics
+        if name := names.get((sid, ord(side) - ord("A"))):
+            metrics["chapter_display_name"] = name
+    return metrics
 
 
 def restart_service(port: int) -> None:

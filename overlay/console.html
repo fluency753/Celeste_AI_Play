@@ -193,7 +193,7 @@
   .run-head .who { font-size: 17px; font-weight: 700; }
   .status-dot { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
   .status-dot i { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
-  .run-head .where { margin-left: auto; font-weight: 700; }
+  .run-head .where { margin-left: auto; max-width: 100%; min-width: 0; overflow-wrap: anywhere; font-weight: 700; }
   .run-head .where small { color: var(--muted); font-weight: 400; margin-left: 4px; }
   .clock { font: 600 44px/1.05 "Barlow Semi Condensed", "Bahnschrift SemiCondensed", "Bahnschrift", sans-serif; font-variant-numeric: tabular-nums; margin: 6px 0 2px; }
   .clock small { font-size: 0.6em; color: #C9D0DE; }
@@ -2520,7 +2520,7 @@ function renderRun(m) {
   if (m.status === 'net_wait' && /at capacity|overloaded|modelCapacity/i.test(m.network_retry_reason || '')) $('runStatus').textContent = '模型容量不足，等待重试';
   $('runStatus').title = m.network_retry_reason || '';
   $("runDot").style.background = color;
-  const chapterName = chapterForSid(m.chapter)?.label || (m.chapter || "");
+  const chapterName = m.chapter_display_name || chapterForSid(m.chapter)?.label || (m.chapter || "");
   $("runWhere").replaceChildren(chapterDisplay(chapterName, m.chapter_side), Object.assign(document.createElement("small"), { textContent: m.room || "" }));
   const done = m.piece_done != null ? !!m.piece_done : (m.splits || []).some(s => s.chapter === m.chapter);
   const base = m.chapter_base || {};       // 按一局算，换图、换章不清零（与 HUD 相同）

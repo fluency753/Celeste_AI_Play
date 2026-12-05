@@ -13,5 +13,6 @@
     <Compile Include="Program.cs" />
     <Compile Include="../../game-bridge/Source/IpcServer.cs" Link="IpcServer.cs" />
     <Compile Include="../../game-bridge/Source/ClockServer.cs" Link="ClockServer.cs" />
+    <Compile Include="../../game-bridge/Source/RecordingClockMaintenance.cs" Link="RecordingClockMaintenance.cs" />
   </ItemGroup>
 </Project>

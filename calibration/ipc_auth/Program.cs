@@ -221,6 +221,8 @@ public static class Program {
                 Check(plugin.Closed(), "old plugin connection was not replaced by a new plugin connection");
                 Check(Wait(() => ClockServer.Connected && !ClockServer.LockstepRequested), "new plugin connection did not take over");
             }
+
+            if (OperatingSystem.IsWindows()) CheckClockMaintenance(clockPort);
         } finally {
             IpcServer.Stop();
             ClockServer.Stop();
@@ -233,5 +235,85 @@ public static class Program {
         }
         Console.WriteLine("PASS");
         return 0;
+    }
+
+    private static void CheckClockMaintenance(int clockPort) {
+        var capture = Directory.CreateTempSubdirectory("celeste-clock-check-");
+        string video = Path.Combine(capture.FullName, "video.mkv");
+        string[] optional = { "frames.csv", "gameplay.mp4", "ffmpeg_video.log", "ffmpeg_mux.log" };
+        File.WriteAllBytes(video, Array.Empty<byte>());
+        foreach (string name in optional)
+            File.WriteAllBytes(Path.Combine(capture.FullName, name), Array.Empty<byte>());
+        try {
+            CheckClockMaintenance(clockPort, capture.FullName, optional);
+        } finally {
+            File.Delete(video);
+            foreach (string name in optional)
+                File.Delete(Path.Combine(capture.FullName, name));
+            capture.Delete();
+        }
+    }
+
+    private static void CheckClockMaintenance(int clockPort, string closedCapture, string[] optional) {
+        // A live capture blocks maintenance. A status from a disconnected capture does not.
+        Check(Wait(() => !ClockServer.Connected), "old clock peer did not disconnect");
+        int newClock = FreePort();
+        using (var finishing = new Wire(clockPort)) {
+            finishing.Send("S " + JsonSerializer.Serialize(new { state = "finishing", recording = false, dir = closedCapture }) + "\n");
+            Check(Wait(() => ClockServer.Connected && ClockServer.PluginStatus?.Contains("finishing") == true),
+                  "clock did not receive finishing status");
+            try {
+                RecordingClockMaintenance.Rebind(clockPort, newClock, closedCapture);
+                Check(false, "an active encoder was replaced");
+            } catch (InvalidOperationException) { }
+        }
+        Check(Wait(() => !ClockServer.Connected), "finishing clock peer did not disconnect");
+        using (var occupied = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)) {
+            occupied.ExclusiveAddressUse = true;
+            occupied.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            occupied.Listen(4);
+            int occupiedPort = ((IPEndPoint)occupied.LocalEndPoint!).Port;
+            try {
+                RecordingClockMaintenance.Rebind(clockPort, occupiedPort, closedCapture);
+                Check(false, "unavailable new port replaced the working listener");
+            } catch (SocketException) { }
+            RecordingClockMaintenance.RequireOwnListener(clockPort);
+        }
+        try {
+            RecordingClockMaintenance.RequireOwnListener(newClock);
+            Check(false, "a port without a listener was accepted as the loopback clock");
+        } catch (InvalidOperationException) { }
+        using (var disconnected = new Wire(clockPort)) {
+            disconnected.Send("S " + JsonSerializer.Serialize(new { state = "recording", recording = true, dir = closedCapture }) + "\n");
+            Check(Wait(() => ClockServer.Connected && ClockServer.PluginStatus?.Contains("recording") == true),
+                  "clock did not receive recording status");
+        }
+        Check(Wait(() => !ClockServer.Connected), "recording clock peer did not disconnect");
+        RecordingClockMaintenance.RequireCapture(closedCapture, closedCapture);
+        try {
+            RecordingClockMaintenance.RequireCapture(null, closedCapture);
+            Check(false, "a plugin receipt alone was accepted as the game's retained recording identity");
+        } catch (InvalidOperationException) { }
+        try {
+            RecordingClockMaintenance.RequireCapture(closedCapture + "-different-run", closedCapture);
+            Check(false, "the OBS status was allowed to override the game's retained recording identity");
+        } catch (InvalidOperationException) { }
+        try {
+            RecordingClockMaintenance.Rebind(clockPort, newClock, closedCapture + "-other");
+            Check(false, "disconnection alone was treated as proof of encoder exit");
+        } catch (InvalidOperationException) { }
+        foreach (string media in optional) {
+            using FileStream openWriter = File.Open(Path.Combine(closedCapture, media), FileMode.Open, FileAccess.Write, FileShare.Read);
+            try {
+                RecordingClockMaintenance.Rebind(clockPort, newClock, closedCapture);
+                Check(false, $"a disconnected encoder still writing {Path.GetFileName(media)} was treated as closed");
+            } catch (IOException) { }
+        }
+        RecordingClockMaintenance.Rebind(clockPort, newClock, closedCapture);
+        using var recovered = new Wire(newClock);
+        recovered.Send("L 1\nT 52\n");
+        Check(Wait(() => ClockServer.LockstepRequested), "recorder did not acquire the new clock");
+        Check(ClockServer.TryTakeToken(1000, out long tokenAfterRebind) && tokenAfterRebind == 52,
+              "new clock did not deliver the first token");
     }
 }

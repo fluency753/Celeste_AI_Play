@@ -1,5 +1,9 @@
 # 编码器退出后的录制恢复
 
+两份 OBS 的锁步插件连接同一端口会互相顶掉。在 AI 专用副本已冻结、原主控已中断保留接管、便携 OBS 已退出时，Bridge 1.26.0 可用 `tools/rebind_record_clock.py --game-dir <副本目录> --run-dir <原运行目录> --bridge-port <IPC 端口> --save-slot <槽位> --previous-port <原时钟端口> --clock-port <新时钟端口>` 核对旧录像文件已无写入者，再切换当前进程的时钟。把本次便携 OBS 的 `configs/local.recording.json` 中 `clock_port` 设为新端口并启动，再对原运行正常 `--resume`。下次启动游戏需要同一端口时，也把副本的 `Saves/modsettings-CelesteAIRuntime.celeste` 中 `ClockPort` 设为新值。该操作保留旧录像文件与游戏进程。
+
+Bridge 1.26.0 开录时记录采集目录，并在受控重载时交接。这个命令要求原录像在支持记录目录的 Bridge 上开录。
+
 普通 `--resume` 优先接续已有录制，不默认新建 recording 目录。编码器和独立音频仍存活时沿用 `Recorder.adopt`，不停止或重启；原编码器已结束或失败时，恢复到同一逻辑目录与 `session.id`。`--new-recording` 仍是明确放弃原会话、另开录像的选项。
 
 例外：`--resume` 加 `--chapters`（或 `--segments`）追加下一章、且原录制会话已经正常收尾（`finished`）时，与以往追加章节一样在新运行目录另起新录像，上一章的录像目录、`gameplay.mp4` 与 `gameplay_pure.mp4` 完全不动，主控输出里写明原因。`failed`、仍在录或尚未收尾的会话不受此例外影响。被标成放弃（`abandoned`）的会话不能再恢复，续跑须明确加 `--new-recording` 或 `--no-record`；`--no-record` 只接受已经结束（`finished`、`failed` 或放弃）的会话。

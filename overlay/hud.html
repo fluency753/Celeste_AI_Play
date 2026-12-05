@@ -60,6 +60,20 @@
   .dot.breathe { animation: breathe 1.6s ease-in-out infinite; }
   @keyframes breathe { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
   .room { margin-left: auto; white-space: nowrap; font-weight: 700; }
+  .head:has(.room.exported-map) { flex-wrap: wrap; row-gap: 0; }
+  .head:has(.room.exported-map) .status, .head:has(.room.exported-map) #status {
+    min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere;
+  }
+  .room.exported-map {
+    display: flex; flex-basis: 100%; min-width: 0; gap: calc(4 * var(--px));
+    align-items: end; justify-content: flex-end; text-align: right;
+  }
+  .room .map-title {
+    min-width: 0; overflow: hidden; white-space: normal; overflow-wrap: anywhere;
+    display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+  }
+  .room .map-side { flex: none; }
+  .room.exported-map .rm { max-width: 30%; margin: 0; overflow: hidden; text-overflow: ellipsis; }
   .room .rm { color: var(--label); font-weight: 500; margin-left: calc(4 * var(--px)); }
 
   .top { display: flex; align-items: flex-end; justify-content: space-between; gap: calc(10 * var(--px));
@@ -289,7 +303,7 @@
 <script>
 "use strict";
 const params = new URLSearchParams(location.search);
-const PAGE_VERSION = 83;   // 与 configs/hud.json 的 page_version 一致（calibration/mod_hud_test.py 检查）
+const PAGE_VERSION = 87;   // 与 configs/hud.json 的 page_version 一致（calibration/mod_hud_test.py 检查）
 const UNLIMITED_BUDGET_MINUTES = 999999;   // 现实时间上限不小于它时剩余预算显示“不限”（与 overlay/modhud.py 一致）
 const OBS_SURFACE = params.get('surface') === 'obs';
 document.documentElement.classList.toggle('obs-surface', OBS_SURFACE);
@@ -626,13 +640,26 @@ function render() {
   dot.classList.toggle("breathe", breathe && !stale);
 
   const chapters = (config && config.chapters) || {};
-  const chapterLabel = chapters[m.chapter] || (m.chapter || "").replace(/^Celeste\//, "");
-  const ch = /^[BC]$/.test(m.chapter_side || "") ? chapterLabel.replace(/A$/, m.chapter_side) : chapterLabel;
+  const exportedName = m.chapter_display_name;
+  const side = /^[BC]$/.test(m.chapter_side || "") ? m.chapter_side : "";
+  const configuredName = chapters[m.chapter];
+  const abbreviatedSide = !exportedName && side && configuredName && /A$/.test(configuredName);
+  const ch = exportedName || (abbreviatedSide ? configuredName.replace(/A$/, side)
+    : configuredName || (m.chapter || "").replace(/^Celeste\//, ""));
   const room = $("room");
-  const roomLabel = JSON.stringify([ch, m.room]);
+  const sideLabel = side && !abbreviatedSide ? side + "面" : "";
+  const detailed = !!(exportedName || sideLabel);
+  room.classList.toggle("exported-map", detailed);
+  room.title = detailed ? [[ch, sideLabel].filter(Boolean).join(" "), m.room].filter(Boolean).join(" · ") : "";
+  const roomLabel = JSON.stringify([ch, m.room, sideLabel, detailed]);
   if (room.dataset.label !== roomLabel) {
     room.dataset.label = roomLabel;
-    room.textContent = ch;
+    if (detailed) {
+      room.replaceChildren(Object.assign(document.createElement("span"), {className: "map-title", textContent: ch}));
+      if (sideLabel) room.appendChild(Object.assign(document.createElement("span"), {className: "map-side", textContent: sideLabel}));
+    } else {
+      room.textContent = ch;
+    }
     if (m.room) { const r = document.createElement("span"); r.className = "rm"; r.textContent = m.room; room.appendChild(r); }
   }
 
