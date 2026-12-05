@@ -24,7 +24,9 @@ Python 的 `action_policy.py` 统一验证、迁移、构造策略和生成提�
 
 已对照所安装游戏的 `TextMenu.orig_Update`：先上下切换，再处理左右，随后调用实际选中 Item 的 `ConfirmPressed` 和 `OnPressed`，最后处理取消。桥接在该确认调用点前注入门禁，读取实际 Item，不猜测复合按键的最终选择。原生虚拟按钮负责按下边沿、重复、模拟摇杆和 TAS 绑定；同帧方向加确认选到安全项照常执行，选到危险项时两个确认回调均不执行。
 
-1.7.1 起，动作与安全项按按钮当前绑定的原生回调识别，不按显示文字猜测。桥接读取实际 `Level.orig_Pause`、`Level.GiveUp` 和 `IntroVignette.OpenMenu` 的按钮构造与回调关联，核验原生 `TextMenu.Button` 本类型、单一回调及其所属场景；`GiveUp` 的确认读取真实闭包 `restartArea` 区分重启和返回，取消单独识别。菜单重建、已有菜单和桥接重载后均可重新识别；改标签不改变实际动作，替换／追加回调、伪造文字或按钮子类不能沿用安全身份。
+1.7.1 起，动作与安全项按按钮当前绑定的原生回调识别，不按显示文字猜测。桥接读取实际 `Level.orig_Pause`、`Level.GiveUp` 和 `IntroVignette.OpenMenu` 的按钮构造与回调关联，核验原生 `TextMenu.Button` 本类型、单一回调及其所属场景；`GiveUp` 的确认读取真实闭包 `restartArea` 区分重启和返回，取消单独识别。直接绑定的原生回调在菜单重建、保留已有菜单或桥接重载后均可重新识别。改标签不改变实际动作，伪造文字或按钮子类不能沿用安全身份。
+
+Bridge 1.26.1 也在原生房间「重试」调用 `Item.Pressed` 的位置，记录写入按钮的单一回调和对应的 `Level`、`Session`。确认时逐层核对包装方法的正常返回路径是否直接读取并调用一次自身捕获的唯一后续委托，直到本按钮构造时的原生重试对象。多层包装通过此检查后，游戏照常执行完整回调。绕过读取或调用、使用其他对象的委托、采用无法核对的异常处理结构、写入后替换或追加、复制到其他按钮、另建同名按钮，继续按现有未知项策略处理。桥接热更新后，已经打开的旧包装菜单需重新打开才能登记。登记与委托核对用于识别原生入口，包装层自身的其他副作用由 Mod 负责。
 
 **设置类子菜单**（Bridge 1.18.0）：暂停菜单里的「选项」（`Level.orig_Pause` 的 `menu_pause_options`）、Everest 的「Mod 选项」（`CoreModule.CreatePauseMenuButtons` 的 `menu_pause_modoptions`，已对照官方 6642 源码）以及「辅助」「变体」（`menu_pause_assist`、`menu_pause_variant`）同样按原生回调识别。新主控在 `action_policy` 里发送 `settings_menus: false`，这四项在任何权限组合下都拦下（`rule_id: menu.settings`，`action: settings_menu`）；它们能改按键绑定、抓取方式和本系统自己的 Mod 设置。没有这个字段的旧客户端保持原行为。四个回调都识别到时 `hello.settings_menu_guard` 为 true；Mod 选项的构造方法找不到只让这项拦截不可用，章节重置门禁照常。三项权限全部允许时（速通模式固定如此）主控要求这项能力。原生检查（`calibration/chapter_reset`）覆盖四个按钮在全部允许／部分允许／旧客户端下的放行与拦截、原生确认不触发回调，以及线上格式的解析。
 

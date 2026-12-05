@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using Celeste;
 using Mono.Cecil;
 using Mono.Cecil.Cil;
@@ -12,7 +13,9 @@ namespace CelesteAI.Bridge;
 /// <summary>Identify the native callback, never the localized text displayed on its button.</summary>
 internal static class ChapterResetGuard {
     private sealed record Binding(string Key, string? Action, FieldInfo[] Owner, FieldInfo? RestartArea);
+    private sealed record RegisteredRetry(Level Level, Session Session, Action Callback, object NativeTarget);
     private static Dictionary<MethodInfo, Binding> bindings = new();
+    private static readonly ConditionalWeakTable<TextMenu.Item, RegisteredRetry> registeredRetries = new();
     private static bool dispatchReady, identitiesReady, settingsReady;
     public static bool Available { get => dispatchReady && identitiesReady; set => dispatchReady = value; }
     /// <summary>The settings submenus (options, mod options, assist, variants) are recognized by their native callbacks.</summary>
@@ -127,12 +130,115 @@ internal static class ChapterResetGuard {
         if (!identitiesReady || item.GetType() != typeof(TextMenu.Button) || item.OnPressed == null) return null;
         Delegate[] callbacks = item.OnPressed.GetInvocationList();
         if (callbacks.Length != 1 || callbacks[0].Method is not MethodInfo method || !bindings.TryGetValue(method, out var binding)) return null;
-        object? owner = callbacks[0].Target;
-        foreach (var field in binding.Owner) owner = owner == null ? null : field.GetValue(owner);
-        return ReferenceEquals(owner, Monocle.Engine.Scene) ? binding : null;
+        return HasCurrentOwner(callbacks[0], binding) ? binding : null;
     }
 
-    public static bool IsSafe(TextMenu.Item item) => Recognize(item) is { Action: null, RestartArea: null };
+    private static bool HasCurrentOwner(Delegate callback, Binding binding) {
+        object? owner = callback.Target;
+        foreach (var field in binding.Owner) owner = owner == null ? null : field.GetValue(owner);
+        return ReferenceEquals(owner, Monocle.Engine.Scene);
+    }
+
+    internal static MethodInfo? NativeRetryCallback =>
+        bindings.FirstOrDefault(pair => pair.Value.Key == "menu_pause_retry").Key;
+
+    // Invoked at the native Retry registration site in Level.orig_Pause. IL hooks
+    // can decorate its callback before Pressed installs it. Remember that exact
+    // callback, so later replacement or an added handler cannot gain this role.
+    internal static void RegisterNativeRetry(TextMenu.Item item, Level level, object nativeTarget) {
+        if (item.GetType() == typeof(TextMenu.Button) && item.OnPressed is { } callback &&
+                callback.GetInvocationList().Length == 1)
+            registeredRetries.AddOrUpdate(item, new(level, level.Session, callback, nativeTarget));
+    }
+
+    // Follow one captured continuation per decorator, with no calls into mod
+    // code. A callback substituted at Pressed must still lead back to this
+    // button's original native delegate target.
+    private static bool ReachesNativeRetry(Action callback, object nativeTarget) {
+        if (NativeRetryCallback is not { } method || !bindings.TryGetValue(method, out var native)) return false;
+        for (int depth = 0; depth < 32; depth++) {
+            if (callback.GetInvocationList().Length != 1) return false;
+            if (callback.Method == method)
+                return ReferenceEquals(callback.Target, nativeTarget) && HasCurrentOwner(callback, native);
+            if (callback.Target is not { } closure) return false;
+
+            Action? continuation = null;
+            FieldInfo? continuationField = null;
+            foreach (var field in closure.GetType().GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)) {
+                if (!typeof(Delegate).IsAssignableFrom(field.FieldType) || field.GetValue(closure) is not Delegate captured)
+                    continue;
+                if (continuation != null || captured is not Action next) return false;
+                continuation = next;
+                continuationField = field;
+            }
+            if (continuation == null || !CallsCapturedRetry(callback.Method, continuationField!)) return false;
+            callback = continuation;
+        }
+        return false;
+    }
+
+    private static bool CallsCapturedRetry(MethodInfo wrapper, FieldInfo continuation) {
+        if (wrapper.IsStatic) return false;
+        try {
+            using var body = new DynamicMethodDefinition(wrapper);
+            var code = body.Definition.Body;
+            if (code.HasExceptionHandlers) return false;
+            Instruction? load = null;
+            foreach (var instruction in code.Instructions) {
+                if (instruction.Operand is not FieldReference field ||
+                        field.Name != continuation.Name || field.ResolveReflection() != continuation) continue;
+                if (instruction.OpCode != OpCodes.Ldfld || load != null) return false;
+                load = instruction;
+            }
+            var receiver = load?.Previous;
+            while (receiver != null && receiver.OpCode == OpCodes.Nop) receiver = receiver.Previous;
+            if (receiver?.OpCode != OpCodes.Ldarg_0) return false;
+            var call = load?.Next;
+            while (call != null && call.OpCode == OpCodes.Nop) call = call.Next;
+            return call?.OpCode == OpCodes.Callvirt && call.Operand is MethodReference invoke &&
+                invoke.Name == nameof(Action.Invoke) && invoke.DeclaringType.FullName == typeof(Action).FullName &&
+                HasSingleForwardingPath(code.Instructions, receiver, call);
+        } catch (Exception) {
+            // An opaque or rewritten callback has no native retry identity.
+            return false;
+        }
+    }
+
+    // Read this's field and invoke it as one instruction sequence. Branches may
+    // surround incidental work, but cannot inject a different receiver/delegate,
+    // bypass the sequence on a normal return, or revisit it.
+    private static bool HasSingleForwardingPath(IList<Instruction> instructions, Instruction receiver, Instruction call) {
+        int start = instructions.IndexOf(receiver);
+        int end = instructions.IndexOf(call);
+        bool returnsAfterCall = false;
+        for (int i = 0; i < instructions.Count; i++) {
+            var instruction = instructions[i];
+            if (instruction.OpCode == OpCodes.Jmp) return false;
+            if (instruction.OpCode == OpCodes.Ret) {
+                if (i < end) return false;
+                returnsAfterCall = true;
+            }
+            var targets = instruction.Operand switch {
+                Instruction target => new[] { target },
+                Instruction[] branches => branches,
+                _ => Array.Empty<Instruction>(),
+            };
+            foreach (var target in targets) {
+                int destination = instructions.IndexOf(target);
+                if (destination < 0 || (destination > start && destination <= end) ||
+                        (i < start && destination > end) || (i > end && destination <= end)) return false;
+            }
+        }
+        return returnsAfterCall;
+    }
+
+    public static bool IsSafe(TextMenu.Item item) =>
+        Recognize(item) is { Action: null, RestartArea: null } ||
+        registeredRetries.TryGetValue(item, out var retry) &&
+        ReferenceEquals(Monocle.Engine.Scene, retry.Level) &&
+        ReferenceEquals(retry.Level.Session, retry.Session) &&
+        ReferenceEquals(item.OnPressed, retry.Callback) &&
+        ReachesNativeRetry(retry.Callback, retry.NativeTarget);
     public static string? LabelOf(TextMenu.Item item) => item is TextMenu.Button button ? button.Label : item.SearchLabel();
     public static string? ActionOf(TextMenu.Item item) {
         Binding? binding = Recognize(item);
