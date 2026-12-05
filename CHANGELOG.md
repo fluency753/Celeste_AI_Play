@@ -2,6 +2,14 @@
 
 按日期倒序；同一天的条目也按时间倒序（新的在上）。原生 GPT、直播、可交互网页 HUD 等改动的细节另见 [docs/LIVE_ADAPTATION.md](docs/LIVE_ADAPTATION.md)。
 
+## 2026-12-05
+
+- **项目 1.64.0：智能体镜像自带 .NET 8 SDK。**只改智能体容器镜像（`agent-container/Dockerfile`）；主控、桥接与常驻核心不变。
+  - 容器运行时没有网络，智能体装不了编译器。不设限制的智能体（例如拿到模拟器源码的 TAS 优化系列）要自己改、自己编 C# 程序，所以镜像在 CUDA 之后装上微软官方的 .NET SDK 8.0.426（Linux x64）：`/opt/dotnet`，`dotnet` 软链接到 `/usr/local/bin`，设 `DOTNET_ROOT` 并关掉遥测与首次运行提示。只能编不依赖 NuGet 包的项目，不能做 self-contained 发布。
+  - 构建时多下载约 207 MB（builds.dotnet.microsoft.com），按固定的 SHA-256（`ADD --checksum`）与官方发布元数据的 SHA-512 校验。压缩包放在单独的下载阶段，主镜像构建时临时挂进来解压，不进镜像的任何一层；`docker image ls` 显示的镜像大小 3.16 → 3.98 GB。校验和不变时重建镜像走缓存，不再重下。
+  - 部署：拉取后在仓库根目录重新 `docker build -t celeste-agent:0.1 agent-container`；下次开跑或续跑时主控发现镜像变了，按重建流程重建容器（工作区、会话与 `/tmp` 保留），之前手装在容器层里的 SDK 随之换成镜像自带的。
+  验证：新回归（下载阶段在主镜像之前且按固定校验和下载、SHA-512 校验、`dotnet` 进 PATH、在建 agent 用户之前由 root 安装）在修改前失败；全量回归 2525 项通过（跳过 34），静态检查通过；在用户电脑用这份 Dockerfile 构建试验镜像，agent 用户在断网容器里离线编译模拟器源码 0 警告 0 错误，导出的 1A 1 房地图与 /sim 逐字节相同，nvcc 与 Claude Code 版本不变。启动器文件版本为 1.64.0.0。
+
 ## 2026-12-04
 
 - **项目 1.63.1：修正 1.63.0 开了显卡的智能体 Bash 全部失败。**只改主控启动容器里 Claude Code 的参数；镜像、桥接与常驻核心不变。

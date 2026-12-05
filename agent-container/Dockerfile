@@ -1,5 +1,14 @@
 # 智能体容器：固定版本的 Claude Code / Codex + 离线科学计算环境 + 出站防火墙 + 托管配置。
 # 智能体以普通用户 agent 运行；防火墙与托管配置归 root 所有，智能体无权修改。
+
+# .NET SDK 压缩包单独放在一个只用来下载的阶段里，主镜像构建时临时挂进来解压，压缩包本身不进镜像的任何一层。
+# --checksum 是微软官方包的 SHA-256：内容固定，重建镜像时走缓存、不再重下。
+ARG DOTNET_SDK_VERSION=8.0.426
+FROM scratch AS dotnet-sdk
+ARG DOTNET_SDK_VERSION
+ADD --checksum=sha256:bb691c98abc8797eedbd48d3a766bc734214aed746e52e2691d8bbb268c60764 \
+    https://builds.dotnet.microsoft.com/dotnet/Sdk/${DOTNET_SDK_VERSION}/dotnet-sdk-${DOTNET_SDK_VERSION}-linux-x64.tar.gz /dotnet-sdk.tar.gz
+
 FROM node:22-bookworm-slim
 
 ARG CLAUDE_CODE_VERSION=2.1.309
@@ -42,6 +51,17 @@ RUN dpkg -i /tmp/cuda-keyring.deb && rm /tmp/cuda-keyring.deb \
     && rm -rf /var/lib/apt/lists/* \
     && /usr/local/cuda-13.5/bin/nvcc --version
 ENV PATH=/usr/local/cuda-13.5/bin:$PATH
+
+# .NET 8 SDK：让不设限制的智能体（例如拿到模拟器源码的 TAS 优化系列）自己改、自己编 C# 程序。微软官方 Linux x64 压缩包
+# （构建时下载约 207 MB，见文件开头的 dotnet-sdk 阶段），再按官方发布元数据的 SHA-512 校验，解压约 580 MB。
+# 容器运行时没有网络：只能编不依赖 NuGet 包的项目，也不能做 self-contained 发布。
+ARG DOTNET_SDK_SHA512=8141d01bdc53f604aed3bb661b604707a64209f8a947cd81bf95b4f518951593d77864069191f54ea5e84362a409da6b0f69074bf893b283d7e0cf93e2bf20a8
+RUN --mount=type=bind,from=dotnet-sdk,source=/dotnet-sdk.tar.gz,target=/tmp/dotnet-sdk.tar.gz \
+    echo "${DOTNET_SDK_SHA512}  /tmp/dotnet-sdk.tar.gz" | sha512sum -c - \
+    && mkdir -p /opt/dotnet && tar -xzf /tmp/dotnet-sdk.tar.gz -C /opt/dotnet \
+    && chmod -R a+rX /opt/dotnet && ln -s /opt/dotnet/dotnet /usr/local/bin/dotnet \
+    && DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 dotnet --list-sdks
+ENV DOTNET_ROOT=/opt/dotnet DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1
 
 # 托管配置（最高优先级，归 root 所有）
 RUN mkdir -p /etc/claude-code

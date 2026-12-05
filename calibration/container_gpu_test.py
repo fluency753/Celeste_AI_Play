@@ -119,6 +119,20 @@ class ContainerGpuTests(unittest.TestCase):
         self.assertIn('cuda-nvcc-13-5', dockerfile)
         self.assertIn('ENV PATH=/usr/local/cuda-13.5/bin:$PATH', dockerfile)
 
+    def test_image_ships_checksummed_dotnet_sdk(self):
+        # 镜像自带 .NET 8 SDK（容器离线，智能体不能自己装）；包按固定校验和下载，不随上游变化
+        dockerfile = (ROOT / 'agent-container' / 'Dockerfile').read_text(encoding='utf-8')
+        stage = dockerfile.index('FROM scratch AS dotnet-sdk')
+        self.assertLess(stage, dockerfile.index('FROM node:'))              # 下载阶段在前，压缩包不进主镜像的层
+        self.assertRegex(dockerfile[stage:dockerfile.index('FROM node:')],
+                         r'ADD --checksum=sha256:[0-9a-f]{64} \\\n\s+https://builds\.dotnet\.microsoft\.com/')
+        start = dockerfile.index('RUN --mount=type=bind,from=dotnet-sdk,')
+        block = dockerfile[start:dockerfile.index('# 托管配置', start)]
+        self.assertIn('sha512sum -c -', block)
+        self.assertIn('ln -s /opt/dotnet/dotnet /usr/local/bin/dotnet', block)
+        self.assertIn('ENV DOTNET_ROOT=/opt/dotnet', block)
+        self.assertLess(start, dockerfile.index('useradd -m -s /bin/bash -u 1500 agent'))   # root 装好，agent 只读可用
+
 
 if __name__ == '__main__':
     unittest.main()

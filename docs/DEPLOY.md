@@ -193,7 +193,7 @@ Steam 版的默认位置是 `C:\Program Files (x86)\Steam\steamapps\common\Celes
 1. 管理员终端：`wsl --install --no-distribution`，重启电脑；之后 `wsl --version` 应为 2.1.5 或更新（否则 `wsl --update`）。
 2. `winget install Docker.DockerDesktop`（或从 Docker 官网下载），安装时勾选 Use WSL 2；从开始菜单打开 Docker Desktop，接受协议，等左下角显示 Engine running。
 3. 新开 PowerShell 验证：`docker version`、`docker run --rm hello-world`。
-4. 构建镜像（约 1～2 分钟；镜像里有固定版本的 Claude Code、Python 3 与 numpy、scipy、numba、pillow、networkx、gcc/g++、CUDA 13.5 编译器 nvcc，没有游戏文件；构建时从 NVIDIA 官方 Debian 12 软件源下载约 90 MB 的 CUDA 包，另加约 12 MB 软件源索引）：
+4. 构建镜像（约 1～2 分钟；镜像里有固定版本的 Claude Code、Python 3 与 numpy、scipy、numba、pillow、networkx、gcc/g++、CUDA 13.5 编译器 nvcc、.NET 8 SDK（8.0.426，`dotnet` 在 PATH 里），没有游戏文件；构建时从 NVIDIA 官方 Debian 12 软件源下载约 90 MB 的 CUDA 包，另加约 12 MB 软件源索引，再从微软官方 builds.dotnet.microsoft.com 下载约 207 MB 的 .NET SDK 压缩包（按固定的 SHA-256 与官方 SHA-512 校验，压缩包不留在镜像里，解压后约 580 MB；校验和不变时重建镜像不再重下）。容器运行时离线，.NET 只能编不依赖 NuGet 包的项目）：
 
    ```powershell
    docker build -t celeste-agent:0.1 agent-container
