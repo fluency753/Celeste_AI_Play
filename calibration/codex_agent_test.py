@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from mcp.types import CallToolResult
 from orchestrator.codex_agent import CodexRunner, public_event
+from orchestrator.codex_rpc import CodexRPCError
 from orchestrator.prepared import load_preparation
 from orchestrator.config import RunConfig
 from orchestrator.kb_study import KbStudy
@@ -1196,8 +1197,12 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
             self.runner.turn_id = 'replacement'
             return self.server.call_tool.return_value
         self.server.call_tool.side_effect = changed_turn
-        result = await self.runner._request('item/tool/call', {'tool': 'celeste_act', 'arguments': {}})
+        with patch.object(self.runner, '_failure_callback') as callback:
+            result = await self.runner._request('item/tool/call', {'tool': 'celeste_act', 'arguments': {}})
         self.assertFalse(result['success'])
+        self.assertFalse(self.runner.paused)
+        callback.assert_not_called()
+        self.assertIn('勿重复已执行动作', response_text(result))
         self.runner.rpc.request.assert_not_awaited()
         self.assertNotIn('data:image/', json.dumps(result))
 
@@ -1207,10 +1212,63 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
             self.runner.paused = True
             return self.server.call_tool.return_value
         self.server.call_tool.side_effect = paused_during_action
-        result = await self.runner._request('item/tool/call', {'tool': 'celeste_act', 'arguments': {}})
+        with patch.object(self.runner, '_failure_callback') as callback:
+            result = await self.runner._request('item/tool/call', {'tool': 'celeste_act', 'arguments': {}})
         self.assertFalse(result['success'])
         self.assertTrue(self.runner.paused)
+        callback.assert_not_called()
         self.runner.rpc.request.assert_not_awaited()
+        self.assertEqual(self.server.call_tool.await_count, 1)
+
+    async def test_interrupted_image_steer_does_not_pause_next_turn(self):
+        self.runner.study = None
+
+        async def interrupted_steer(*args, **kwargs):
+            self.runner._event('turn/completed', {'threadId': 'session', 'turn': {'id': 'turn', 'status': 'interrupted'}})
+            self.runner.turn_done.clear()
+            self.runner.turn_id = 'replacement'
+            raise RuntimeError('app-server no longer accepts input for the turn')
+
+        self.runner.rpc.request.side_effect = interrupted_steer
+        with patch.object(self.runner, '_failure_callback') as callback:
+            result = await self.runner._request('item/tool/call', {'tool': 'celeste_act', 'arguments': {}})
+        self.assertFalse(result['success'])
+        self.assertFalse(self.runner.paused)
+        callback.assert_not_called()
+        self.assertEqual(result['contentItems'][0]['text'], 'observed')
+        self.assertIn('勿重复已执行动作', response_text(result))
+        self.runner.rpc.request.assert_awaited_once()
+        self.assertEqual(self.runner.rpc.request.call_args.args[1]['expectedTurnId'], 'turn')
+        self.assertEqual(self.server.call_tool.await_count, 1)
+        rows = [json.loads(line) for line in (self.root/'tool_deliveries.jsonl').read_text(encoding='utf-8').splitlines()]
+        self.assertEqual([(row['event'], row['turn']) for row in rows],
+                         [('observation_image', 'turn'), ('observation_cancelled', 'turn')])
+
+    async def test_inactive_turn_rpc_error_can_arrive_before_turn_completed(self):
+        self.runner.study = None
+        for message in ('no active turn to steer', 'expected active turn id `turn` but found `replacement`'):
+            with self.subTest(message=message), patch.object(self.runner, '_failure_callback') as callback:
+                self.runner.rpc.request.side_effect = CodexRPCError({'code': -32600, 'message': message})
+                result = await self.runner._request('item/tool/call', {'tool': 'celeste_act', 'arguments': {}})
+                self.assertFalse(result['success'])
+                self.assertIn('图像未确认送达', response_text(result))
+                self.assertFalse(self.runner.paused)
+                callback.assert_not_called()
+
+    async def test_inflight_image_timeout_is_a_fault_even_if_budget_expires(self):
+        self.runner.study = None
+
+        async def timeout(*args, **kwargs):
+            self.runner._budget_expired = True
+            raise TimeoutError('attachment timeout')
+
+        self.runner.rpc.request.side_effect = timeout
+        with patch.object(self.runner, '_failure_callback') as callback:
+            result = await self.runner._request('item/tool/call', {'tool': 'celeste_act', 'arguments': {}})
+        self.assertFalse(result['success'])
+        self.assertTrue(self.runner.paused)
+        self.assertIn('attachment timeout', response_text(result))
+        self.assertEqual(callback.call_args.kwargs['category'], 'observation_delivery')
 
     async def test_invalid_image_acknowledgment_is_not_reported_delivered(self):
         self.runner.study = None
@@ -1261,6 +1319,45 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result['success'])
         self.assertTrue(self.runner.session.reload_observation_required)
 
+    async def test_cancelled_reload_observation_still_requires_fresh_observe(self):
+        self.runner.study = None
+        self.runner.session = SimpleNamespace(reload_epoch=1, reload_observation_required=True)
+
+        async def observed_before_interrupt(*args):
+            self.runner.session.reload_observation_required = False  # The MCP overview was built.
+            self.runner.turn_id = 'replacement'
+            return self.server.call_tool.return_value
+
+        self.server.call_tool.side_effect = observed_before_interrupt
+        result = await self.runner._request('item/tool/call', {'tool': 'celeste_observe', 'arguments': {}})
+        self.assertFalse(result['success'])
+        self.assertFalse(self.runner.paused)
+        self.assertTrue(self.runner.session.reload_observation_required)
+        action = await self.runner._request('item/tool/call', {'tool': 'celeste_act', 'arguments': {}})
+        self.assertFalse(action['success'])
+        self.assertIn('请先默认 observe', response_text(action))
+        self.server.call_tool.assert_awaited_once()
+
+    async def test_cancelled_text_observation_keeps_practice_load_gate(self):
+        self.runner.study = None
+        self.runner.session = SimpleNamespace(reload_epoch=1, reload_observation_required=True,
+                                              practice_load_observation=True)
+
+        async def observed_before_interrupt(*args):
+            self.runner.session.reload_observation_required = False
+            self.runner.turn_id = 'replacement'
+            return CallToolResult.model_validate({'content': [{'type': 'text', 'text': 'observed'}]})
+
+        self.server.call_tool.side_effect = observed_before_interrupt
+        result = await self.runner._request('item/tool/call', {'tool': 'celeste_observe', 'arguments': {}})
+        self.assertFalse(result['success'])
+        self.assertFalse(self.runner.paused)
+        action = await self.runner._request('item/tool/call', {'tool': 'celeste_act', 'arguments': {}})
+        self.assertFalse(action['success'])
+        self.assertIn('练习读档已改变起点', response_text(action))
+        self.server.call_tool.assert_awaited_once()
+        self.runner.rpc.request.assert_not_awaited()
+
     async def test_queued_old_turn_action_is_rejected_before_game_execution(self):
         self.runner.study = None
         sending, release = asyncio.Event(), asyncio.Event()
@@ -1277,6 +1374,9 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
         release.set()
         results = await asyncio.gather(first, second)
         self.assertEqual(self.server.call_tool.await_count, 1)
+        self.assertFalse(results[0]['success'])
+        self.assertIn('图像未确认送达', response_text(results[0]))
+        self.assertFalse(self.runner.paused)
         self.assertFalse(results[1]['success'])
         self.assertIn('动作未执行', results[1]['contentItems'][0]['text'])
 

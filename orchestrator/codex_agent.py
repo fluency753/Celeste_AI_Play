@@ -415,10 +415,19 @@ class CodexRunner(ModelRecovery, SessionControls):
             else:
                 self._drop_receipt(receipt)
 
-    def _steerable(self, origin_turn):
+    def _steerable(self, origin_turn, *, allow_expired=False):
         return bool(origin_turn and self.turn_id == origin_turn and self.turn_active
                     and not self.turn_done.is_set() and not self.stop_requested and not self.pausing
-                    and not self._budget_expired)
+                    and (allow_expired or not self._budget_expired))
+
+    @staticmethod
+    def _steer_rejected_for_inactive_turn(exc, origin_turn):
+        # App-server can reject a stale turn before sending its turn/completed notification.
+        if not isinstance(exc, CodexRPCError) or not isinstance(exc.error, dict) or exc.error.get('code') != -32600:
+            return False
+        message = exc.error.get('message')
+        return isinstance(message, str) and (message == 'no active turn to steer'
+            or message.startswith(f'expected active turn id `{origin_turn}` but found `') and message.endswith('`'))
 
     async def _steer_receipt(self, origin_turn, items, receipt):
         if not self._steerable(origin_turn):
@@ -611,8 +620,13 @@ class CodexRunner(ModelRecovery, SessionControls):
                         if reason := request_void():
                             raise ValueError(reason)
                         dispatched = True
+                        required_observation_epoch = (
+                            getattr(self.session, 'reload_epoch', 0)
+                            if name == 'celeste_observe' and getattr(self.session, 'reload_observation_required', False)
+                            else None)
                         result = await self._call_game(name, args, request_void, ident)
-                        return await self._game_response(result, name, ident, origin_turn)
+                        return await self._game_response(result, name, ident, origin_turn,
+                                                         required_observation_epoch=required_observation_epoch)
                 else:
                     dispatched = True
                     result = await self._call_game(name, args, request_void, ident)
@@ -689,7 +703,7 @@ class CodexRunner(ModelRecovery, SessionControls):
                 '不需要重复任何游戏操作。'}], 'success': False}, origin_turn)
         return await self._notes_response({'contentItems': [{'type': 'inputText', 'text': '文件结果已提交到同轮输入。'}], 'success': True}, origin_turn)
 
-    async def _game_response(self, result, tool, call_id, origin_turn):
+    async def _game_response(self, result, tool, call_id, origin_turn, *, required_observation_epoch=None):
         """Code-mode may stringify any tool value: images must never enter that value."""
         content, attachments = [], []
         for block in result.content:
@@ -697,37 +711,54 @@ class CodexRunner(ModelRecovery, SessionControls):
             if data['type']=='text':content.append({'type':'inputText','text':data['text']})
             elif data['type']=='image':
                 source = (data.get('_meta') or {}).get('celeste') or {'role': 'observation'}
-                self._audit_delivery('observation_image', tool=tool, call_id=str(call_id), source=source)
+                self._audit_delivery('observation_image', tool=tool, call_id=str(call_id), turn=origin_turn,
+                                     source=source)
                 label = json.dumps(source, ensure_ascii=False, separators=(',', ':'))
                 attachments.extend([
                     {'type': 'text', 'text': f'【{tool} 图像】' + label},
                     {'type': 'image', 'url': f"data:{data['mimeType']};base64,{data['data']}"}])
-        if attachments:
+        if attachments or required_observation_epoch is not None:
             async with self._observation_delivery_lock:
-                if self._budget_expired:
-                    self._audit_delivery('observation_cancelled', tool=tool, call_id=str(call_id), reason='wall_budget')
+                cancelled = self.paused or not self._steerable(origin_turn)
+                delivery_error = None
+                if attachments and not cancelled:
+                    try:
+                        response = await self.rpc.request('turn/steer', {'threadId': self.session_id,
+                            'expectedTurnId': origin_turn, 'input': attachments}, timeout=15)
+                        if not isinstance(response, dict) or response.get('turnId') != origin_turn:
+                            raise RuntimeError('图像交付未确认原轮次')
+                    except (RuntimeError, OSError, TimeoutError) as exc:
+                        delivery_error = exc
+                        cancelled = self._steer_rejected_for_inactive_turn(exc, origin_turn)
+                    # Budget expiry waits for this lock before it interrupts the original turn.
+                    cancelled = cancelled or self.paused or not self._steerable(origin_turn, allow_expired=True)
+                if cancelled:
+                    reason = 'wall_budget' if self._budget_expired else 'turn_unavailable'
+                    self._audit_delivery('observation_cancelled', tool=tool, call_id=str(call_id), turn=origin_turn,
+                                         reason=reason)
+                    if (required_observation_epoch is not None
+                            and required_observation_epoch == getattr(self.session, 'reload_epoch', 0)):
+                        self.session.reload_observation_required = True
+                    subject = '图像' if attachments else '观测'
+                    notice = (f'现实时间预算已用完，未提交{subject}。' if reason == 'wall_budget'
+                              else f'原轮次已结束或试玩已暂停，{subject}未确认送达。')
                     content.append({'type': 'inputText', 'text':
-                        '现实时间预算已用完，未提交图像。正文中的游戏执行结果仍有效，勿重复已执行动作。'})
+                        notice + '正文中的游戏执行结果仍有效，勿重复已执行动作。'})
                     return {'contentItems': content, 'success': False}
-                try:
-                    if (not origin_turn or self.turn_id != origin_turn or not self.turn_active
-                            or self.turn_done.is_set() or self.paused or self.pausing or self.stop_requested):
-                        raise RuntimeError('原轮次已停止或试玩已暂停')
-                    response = await self.rpc.request('turn/steer', {'threadId': self.session_id,
-                        'expectedTurnId': origin_turn, 'input': attachments}, timeout=15)
-                    if not isinstance(response, dict) or response.get('turnId') != origin_turn:
-                        raise RuntimeError('图像交付未确认原轮次')
-                    self._audit_delivery('observation_queued', tool=tool, call_id=str(call_id),
-                                         images=sum(item['type'] == 'image' for item in attachments))
-                except (RuntimeError, OSError, TimeoutError) as exc:
-                    self._audit_delivery('observation_unconfirmed', tool=tool, call_id=str(call_id), error=str(exc))
+                if delivery_error is not None:
+                    self._audit_delivery('observation_unconfirmed', tool=tool, call_id=str(call_id), turn=origin_turn,
+                                         error=str(delivery_error))
                     if tool == 'celeste_observe' and getattr(self.session, 'reload_epoch', 0):
                         self.session.reload_observation_required = True
-                    self._agent_pause('观测图像交付失败', kind='error', category='observation_delivery', error=exc)
+                    self._agent_pause('观测图像交付失败', kind='error', category='observation_delivery', error=delivery_error)
                     content.append({'type': 'inputText', 'text':
-                        '图像交付失败：' + str(exc) + '。上面的游戏执行结果仍有效，勿重复已执行动作；'
+                        '图像交付失败：' + str(delivery_error) + '。上面的游戏执行结果仍有效，勿重复已执行动作；'
                         '试玩保持暂停，请结束本轮并等待处理。恢复后重新observe，不沿用旧图。'})
                     return await self._notes_response({'contentItems': content, 'success': False}, origin_turn)
+                if attachments:
+                    self._audit_delivery('observation_queued', tool=tool, call_id=str(call_id), turn=origin_turn,
+                                         images=sum(item['type'] == 'image' for item in attachments))
+        if attachments:
             content.append({'type': 'inputText', 'text': '图像已提交到同轮输入。'})
         return await self._notes_response({'contentItems':content,'success':not result.is_error}, origin_turn)
 
