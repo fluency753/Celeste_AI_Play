@@ -19,10 +19,32 @@ internal static class StoryText {
     internal static StoryHudKind VisibleStoryHud(Scene? scene) {
         if (CampaignMods.InGameChapterPanel(scene) != null) return StoryHudKind.MapMenu;
         if (StoryPlayback.HasVisibleStoryHud(scene)) return StoryHudKind.Story;
-        if (scene is Level level && CompleteMiniTextboxes(level, includePendingRemoval: true).Any())
+        if (scene is not Level level) return StoryHudKind.None;
+        if (HasVisibleModCutsceneHud(level)) return StoryHudKind.Story;
+        if (CompleteMiniTextboxes(level, includePendingRemoval: true).Any())
             return StoryHudKind.MiniDialogue;
         return StoryHudKind.None;
     }
+
+    private static bool HasVisibleModCutsceneHud(Level level) {
+        if (!level.InCutscene || level.FrozenOrPaused || level.SkippingCutscene ||
+                level.RetryPlayerCorpse != null || Tags.HUD is not { } hud) return false;
+
+        foreach (var cutscene in SceneEntities<CutsceneEntity>(level)) {
+            var type = cutscene.GetType();
+            if (!cutscene.Running || type.Assembly == typeof(Level).Assembly) continue;
+            // A cutscene can also hold a regular HUD handle. Only capture its own
+            // nested page type, and read fields without invoking Mod properties.
+            foreach (var field in type.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)) {
+                if (typeof(Entity).IsAssignableFrom(field.FieldType) && field.GetValue(cutscene) is Entity page &&
+                        page.Scene == level && page.Visible && page.TagCheck(hud) &&
+                        page.GetType().DeclaringType?.IsAssignableFrom(type) == true && !level.Entities.toRemove.Contains(page))
+                    return true;
+            }
+        }
+        return false;
+    }
+
     internal static IEnumerable<T> SceneEntities<T>(Scene scene) where T : Entity {
         if (scene.Entities == null) yield break;
         foreach (var entity in scene.Entities)

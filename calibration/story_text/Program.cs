@@ -110,6 +110,42 @@ level.Paused=false; mini.ease=0;
 if (StoryText.HasVisibleStoryHud(level)) throw new Exception("Closed mini dialogue leaked into HUD detection");
 Console.WriteLine("PASS: mini dialogue delivers all pages after the native reveal completes, retains HUD during fades, and never requests input");
 
+// A Mod can draw an image-only page on the native HUD without a Textbox.
+Tags.HUD ??= new Monocle.BitTag("hud");
+var modHint = new ModHintCutscene.Page { Tag = Tags.HUD, Visible = true };
+var ambientHud = new AmbientModHud { Tag = Tags.HUD, Visible = true };
+var modCutscene = new ModHintCutscene(modHint, ambientHud) { Level = level };
+var entityScene = typeof(Monocle.Entity).GetProperty("Scene")!;
+entityScene.SetValue(ambientHud, level);
+entities.entities.Add(ambientHud);
+modCutscene.Start();
+entities.entities.Add(modCutscene);
+if (StoryText.HasVisibleStoryHud(level)) throw new Exception("Ambient Mod HUD requested a story image during a Mod cutscene");
+entityScene.SetValue(modHint, level);
+entities.entities.Add(modHint);
+if (StoryText.VisibleStoryHud(level) != StoryHudKind.Story)
+    throw new Exception("Visible image-only Mod page did not request a full HUD screenshot");
+mini.ease = 1;
+if (StoryText.VisibleStoryHud(level) != StoryHudKind.Story)
+    throw new Exception("Overlapping mini dialogue suppressed the image-only Mod page");
+mini.ease = 0;
+Check("", StoryText.InputNode(level) ?? "");
+Check("unknown", StoryText.PlaybackState(level).State);
+modHint.Visible = false;
+if (StoryText.HasVisibleStoryHud(level)) throw new Exception("Invisible Mod page requested a HUD image");
+modHint.Visible = true;
+level.Paused = true;
+if (StoryText.HasVisibleStoryHud(level)) throw new Exception("Mod page requested a HUD image during pause");
+level.Paused = false;
+entities.toRemove.Add(modHint);
+if (StoryText.HasVisibleStoryHud(level)) throw new Exception("Retired Mod page requested a HUD image");
+entities.toRemove.Remove(modHint);
+level.InCutscene = false;
+entities.entities.Remove(modHint);
+entities.entities.Remove(ambientHud);
+entities.entities.Remove(modCutscene);
+Console.WriteLine("PASS: image-only Mod pages request a full HUD screenshot without changing story playback");
+
 // A cutscene flag is not a loss of player input: the prologue starts this way.
 level.Completed=false;
 var player=(Player)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(Player));
@@ -974,4 +1010,21 @@ if (args.Length > 0) {
         Console.WriteLine("PASS: full bridge StepJob preserves explicit act at an existing decision and never forces unrequested stops");
         Console.WriteLine("PASS: full bridge StepJob stops exactly when memo entrance switches to Wait");
     } finally { instance.SetValue(null,oldEngine); }
+}
+
+sealed class AmbientModHud : Monocle.Entity { }
+
+sealed class ModHintCutscene : CutsceneEntity {
+    internal sealed class Page : Monocle.Entity { }
+
+    private readonly Page page;
+    private readonly AmbientModHud ambientHud;
+
+    public ModHintCutscene(Page page, AmbientModHud ambientHud) {
+        this.page = page;
+        this.ambientHud = ambientHud;
+    }
+
+    public override void OnBegin(Level level) { }
+    public override void OnEnd(Level level) { }
 }

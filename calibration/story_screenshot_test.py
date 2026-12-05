@@ -59,9 +59,10 @@ class StoryScreenshotTests(unittest.TestCase):
                 reply = super().call(command, **args)
                 if 'obs' in reply and self.mini_id is not None:
                     reply['obs']['screenshot'] = {'scope': 'story_hud', 'mini_dialogue_only': self.mini_only}
-                    reply['obs']['story'] = [{'kind': 'mini_dialogue', 'text': '继续前进。',
-                                             'id': self.mini_id, 'speakerPortrait': {'sprite': 'theo'},
-                                             'waitingForInput': False}]
+                    if self.mini_only:
+                        reply['obs']['story'] = [{'kind': 'mini_dialogue', 'text': '继续前进。',
+                                                 'id': self.mini_id, 'speakerPortrait': {'sprite': 'theo'},
+                                                 'waitingForInput': False}]
                     reply['image'] = image
                 return copy.deepcopy(reply)
 
@@ -91,8 +92,13 @@ class StoryScreenshotTests(unittest.TestCase):
                 self.assertNotIn('截图包含当前原生剧情界面', repeated_text)
                 self.assertFalse(any(item.type == 'image' for item in repeated.content))
                 session.client.mini_only = False
-                ordinary_hud = asyncio.run(server.call_tool('act', act))
-                self.assertTrue(any(item.type == 'image' for item in ordinary_hud.content))
+                image_only_hud = asyncio.run(server.call_tool('act', act))
+                image_only_text = '\n'.join(item.text for item in image_only_hud.content if item.type == 'text')
+                self.assertIn('截图包含当前原生剧情界面', image_only_text)
+                self.assertNotIn('当前迷你对白', image_only_text)
+                self.assertTrue(any(item.type == 'image' for item in image_only_hud.content))
+                observed_image_only_hud = asyncio.run(server.call_tool('observe', {}))
+                self.assertTrue(any(item.type == 'image' for item in observed_image_only_hud.content))
                 session.client.mini_only = True
                 observed = asyncio.run(server.call_tool('observe', {}))
                 self.assertNotIn('继续前进。', ''.join(item.text for item in observed.content if item.type == 'text'))
