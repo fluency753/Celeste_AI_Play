@@ -329,6 +329,8 @@ def describe_obs(obs: dict, full_room: bool = True, effort: str | None = None, e
         lines.append('截图包含当前原生剧情界面，按界面内容阅读；界面像素不代表世界坐标。')
     if obs.get('pauseMenu'):
         lines.append('暂停菜单：' + json.dumps(obs['pauseMenu'], ensure_ascii=False))
+    if obs.get('pauseHint'):
+        lines.append('当前正在查看地图提示。读完当前页后可用 advance 或 act 的 C 确认。')
     for previous in obs.get('storyPlayback') or []:
         lines.append('刚才由主控自动播放的文字：'+previous['text'])
     node = obs.get('storyInput')

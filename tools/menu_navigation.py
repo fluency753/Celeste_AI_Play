@@ -29,14 +29,18 @@ class MenuActionBlocked(RuntimeError):
 
 
 class MenuPromptRequired(RuntimeError):
-    """A native loader prompt interrupted navigation; only an explicit story action may confirm it."""
+    """A prompt interrupted navigation and needs an explicit story action."""
     def __init__(self, reply: dict):
         self.obs = reply.get('obs') or {}
         self.result = reply.get('result') or {}
-        super().__init__('菜单导航遇到原生解锁明信片，已停止并保留当前提示；'
+        pause_hint = self.obs.get('pauseHint')
+        prompt = '地图提示' if pause_hint else '原生解锁明信片'
+        instructions = ('请先 observe 看完提示，再用 act 的 C 确认，或在支持剧情工具时用 advance。' if pause_hint
+                        else '请先 observe，再显式 watch／advance 处理提示后重新导航。')
+        super().__init__(f'菜单导航遇到{prompt}，已停止并保留当前提示；'
                          f'已推进输入 {self.result.get("consumed", 0)}/{self.result.get("planned", "?")} 帧'
                          f'（另有加载 {self.result.get("loadingFrames", 0)} 帧）。'
-                         '未确认提示，后续菜单输入未执行；请先 observe，再显式 watch／advance 处理提示后重新导航。')
+                         '未确认提示，后续菜单输入未执行。' + instructions)
 
 
 def checked_step(client, inputs: list[str], **options) -> dict:

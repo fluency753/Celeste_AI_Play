@@ -315,7 +315,7 @@ using (var registration = new ILHook(nativePause, registerRetry)) {
 }
 Console.WriteLine("PASS: real native pause menus retain two stacked retry decorators in both hook orders, with exact item, delegate, Level and Session");
 
-if (args.Length > 1) {
+if (args.Length > 1 && args[1] != "--sj-hint") {
     using var zip = ZipFile.OpenRead(args[1]);
     using var source = zip.GetEntry("dll/VivHelper.dll")!.Open();
     using var dll = new MemoryStream();
@@ -336,6 +336,150 @@ if (args.Length > 1) {
     Check((bool)session.GetType().GetProperty("PausedRetryCheck", flags)!.GetValue(session)!,
         "The installed VivHelper callback did not retain its pre-retry effect");
     Console.WriteLine("PASS: installed VivHelper IL hook retains its flag and executes the native Retry callback");
+}
+int sjHintIndex = Array.IndexOf(args, "--sj-hint");
+if (sjHintIndex >= 0) {
+    using var pauseAudio = new Hook(typeof(Audio).GetMethod("CreateSnapshot", new[] { typeof(string), typeof(bool) })!,
+        (Func<string, bool, FMOD.Studio.EventInstance>)((_, _) => null!));
+    var assembly = AssemblyLoadContext.Default.LoadFromAssemblyPath(Path.GetFullPath(args[sjHintIndex + 1]));
+    var module = (EverestModule)RuntimeHelpers.GetUninitializedObject(
+        assembly.GetType("Celeste.Mod.StrawberryJam2021.StrawberryJam2021Module", throwOnError: true)!);
+    module.Metadata = new EverestModuleMetadata { Name = "StrawberryJam2021", Version = new(1, 0, 13) };
+    var modules = (List<EverestModule>)typeof(Everest).GetField("_Modules", flags)!.GetValue(null)!;
+    var controllerType = assembly.GetType("Celeste.Mod.StrawberryJam2021.Entities.HintController", throwOnError: true)!;
+    var addHint = (Everest.Events.Level.CreatePauseMenuButtonsHandler)controllerType
+        .GetMethod("Level_OnCreatePauseMenuButtons", flags)!.CreateDelegate(typeof(Everest.Events.Level.CreatePauseMenuButtonsHandler));
+    string hintKey = "StrawberryJam2021_Menu_Hint".ToUpperInvariant();
+    Dialog.Language.Cleaned[hintKey] = Dialog.Language.Dialog[hintKey] = "提示";
+    typeof(Tracker).GetProperty("TrackedComponentTypes", flags)!.SetValue(null, new Dictionary<Type, List<Type>>());
+    var level = Level();
+    typeof(Session).GetField("Flags", flags)!.SetValue(level.Session, new HashSet<string>());
+    level.Session.Level = "hint-test";
+    level.CanRetry = true;
+    Scene(level);
+    var sceneProperty = typeof(Entity).GetProperty("Scene", flags)!;
+    void AddHintFixtureEntity(Entity entity) {
+        sceneProperty.SetValue(entity, level);
+        level.Entities.entities.Add(entity);
+        level.Entities.current.Add(entity);
+    }
+    TextMenu OpenHintTestMenu() {
+        level.Pause();
+        var current = level.Entities.ToAdd.OfType<TextMenu>().Last();
+        level.Entities.toAdd.Remove(current);
+        AddHintFixtureEntity(current);
+        current.Focused = true;
+        current.AutoScroll = false;
+        return current;
+    }
+    modules.Add(module);
+    Everest.Events.Level.OnCreatePauseMenuButtons += addHint;
+    try {
+        var noHint = OpenHintTestMenu();
+        Check(!noHint.Items.OfType<TextMenu.Button>().Any(item => item.Label == "提示"), "A room without a HintController gained a hint");
+        level.Entities.entities.Remove(noHint);
+        level.Entities.current.Remove(noHint);
+        var data = new EntityData { Values = new() { ["dialogId1"] = "fixture_hint_dialog", ["singleUse1"] = true } };
+        var controller = (Entity)Activator.CreateInstance(controllerType, data, Microsoft.Xna.Framework.Vector2.Zero)!;
+        AddHintFixtureEntity(controller);
+        var menu = OpenHintTestMenu();
+        var item = menu.Items.OfType<TextMenu.Button>().Single(button => button.Label == "提示");
+        var policy = new ActionPolicy(new(), settingsMenus: false);
+        Check(policy.CheckMenu(item) == null, "Actual Strawberry Jam hint was blocked without reset permissions");
+        Check(policy.CheckMenu(new TextMenu.Button("提示") { Container = menu, OnPressed = () => { } })?.RuleId == "menu.unknown_item",
+            "Localized text alone granted the hint role");
+        var original = item.OnPressed;
+        item.OnPressed += () => throw new Exception("Unexpected extra menu callback");
+        Check(policy.CheckMenu(item)?.RuleId == "menu.unknown_item", "Extra callback retained the hint role");
+        item.OnPressed = original;
+        Action cancel = menu.OnCancel;
+        Action otherCancel = () => throw new Exception("Unrelated cancellation ran while opening a hint");
+        foreach (var altered in new[] { otherCancel, cancel + otherCancel }) {
+            menu.OnCancel = altered;
+            Feed("");
+            menu.Selection = menu.Items.IndexOf(item);
+            var blockedHint = Job();
+            Feed("C");
+            menu.orig_Update();
+            Check(blockedHint.StopReason == "chapter_reset_blocked" && level.PauseMainMenuOpen,
+                "A changed cancellation callback inherited the hint permission");
+        }
+        menu.OnCancel = cancel;
+        Scene(Level());
+        Check(policy.CheckMenu(item)?.RuleId == "menu.unknown_item", "Hint callback from a previous scene was authorized");
+        Scene(level);
+        using (var bytes = new MemoryStream()) {
+            using (var writer = new System.Text.Json.Utf8JsonWriter(bytes)) {
+                writer.WriteStartObject();
+                typeof(StateExtractor).GetMethod("WritePauseMenu", flags)!.Invoke(null, new object[] { writer, menu });
+                writer.WriteEndObject();
+            }
+            using var json = System.Text.Json.JsonDocument.Parse(bytes.ToArray());
+            Check(json.RootElement.GetProperty("pauseMenu").GetProperty("items").EnumerateArray().Any(value =>
+                value.TryGetProperty("id", out var id) && id.GetString() == "strawberryjam2021_menu_hint"), "Hint identity did not reach menu observation");
+        }
+        Feed("");
+        menu.Selection = menu.Items.IndexOf(item);
+        var job = Job();
+        StepJob MenuWait() => new(1, new() { InputFrame.Parse("C") }, new[] { "menu_prompt" }, 1,
+            false, "level", new SnapshotOptions(), false);
+        var nav = MenuWait();
+        Check(nav.StopReason == null, "Ordinary pause menu prevented navigation before any hint");
+        Feed("C");
+        menu.orig_Update();
+        Check(job.StopReason == null && level.Paused && !level.PauseMainMenuOpen && level.Entities.toRemove.Contains(menu),
+            "Confirming the actual hint did not close the menu and start a paused dialogue");
+        Check(StoryText.PlaybackState(level) == ("playing", "pause_hint") && StoryText.InputNode(level) == null,
+            "Hint opening was not recognized, or prematurely requested input");
+        Check(nav.CheckChapterLoaded() && nav.StopReason == "menu_prompt", "Menu navigation did not stop at the opening hint");
+        Check(MenuWait().StopReason == "menu_prompt", "An existing hint did not stop navigation before its first confirm");
+        var coroutine = controller.Components.OfType<Coroutine>().Single();
+        var parent = coroutine.Current;
+        coroutine.Update();
+        var say = (System.Collections.IEnumerator)parent.Current;
+        // Substitute parsed glyphs for font/texture loading. Keep the real Mod
+        // parent, native Say iterator and game session pause/unpause effects.
+        var box = (Textbox)RuntimeHelpers.GetUninitializedObject(typeof(Textbox));
+        box.Visible = box.Opened = box.waitingForInput = true;
+        box.ease = 1;
+        box.text = new FancyText.Text { Nodes = new() { new FancyText.Char {
+            Character = '提', Fade = 1, Color = Microsoft.Xna.Framework.Color.White,
+        } } };
+        box.runRoutine = new Coroutine(box.RunRoutine());
+        AddHintFixtureEntity(box);
+        say.GetType().GetFields(flags).Single(field => field.FieldType == typeof(Textbox)).SetValue(say, box);
+        say.GetType().GetField("<>1__state", flags)!.SetValue(say, 1);
+        Check(StoryText.InputNode(level) == "dialogue" && StoryText.PlaybackState(level) == ("input", "pause_hint"),
+            "Owned paused dialogue did not become an input node");
+        using (var bytes = new MemoryStream()) {
+            using (var writer = new System.Text.Json.Utf8JsonWriter(bytes)) {
+                writer.WriteStartObject();
+                StoryText.Write(writer, level);
+                writer.WriteEndObject();
+            }
+            using var json = System.Text.Json.JsonDocument.Parse(bytes.ToArray());
+            Check(json.RootElement.GetProperty("pauseHint").GetBoolean() &&
+                json.RootElement.GetProperty("story")[0].GetProperty("text").GetString() == "提", "Visible hint text did not reach observation");
+        }
+        box.Opened = false;
+        coroutine.Update();
+        coroutine.Update();
+        Check(!level.Paused, "The native hint did not return to gameplay once the textbox closed");
+        var again = OpenHintTestMenu();
+        var disabled = again.Items.OfType<TextMenu.Button>().Single(button => button.Label == "提示");
+        Check(disabled.Disabled, "Single-use hint lost the native disabled state");
+        Feed("");
+        again.Selection = again.Items.IndexOf(disabled) - 1;
+        Job();
+        Feed("D");
+        again.orig_Update();
+        Check(again.Current != disabled && level.PauseMainMenuOpen && !CampaignMods.TryGetPauseHint(level, out _),
+            "Native menu navigation selected a used single-use hint");
+    } finally {
+        Everest.Events.Level.OnCreatePauseMenuButtons -= addHint;
+        modules.Remove(module);
+    }
+    Console.WriteLine("PASS: Strawberry Jam's real pause hint menu, input hook, tracked dialogue, and single-use flag");
 }
 SaveData.Instance = previousSaveForRetry;
 AreaData.Areas = previousAreasForRetry;

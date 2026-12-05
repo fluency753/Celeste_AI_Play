@@ -30,7 +30,9 @@ Bridge 1.26.1 起在原生房间「重试」调用 `Item.Pressed` 的位置，�
 
 **设置类子菜单**（Bridge 1.18.0）：暂停菜单里的「选项」（`Level.orig_Pause` 的 `menu_pause_options`）、Everest 的「Mod 选项」（`CoreModule.CreatePauseMenuButtons` 的 `menu_pause_modoptions`，已对照官方 6642 源码）以及「辅助」「变体」（`menu_pause_assist`、`menu_pause_variant`）同样按原生回调识别。新主控在 `action_policy` 里发送 `settings_menus: false`，这四项在任何权限组合下都拦下（`rule_id: menu.settings`，`action: settings_menu`）；它们能改按键绑定、抓取方式和本系统自己的 Mod 设置。没有这个字段的旧客户端保持原行为。四个回调都识别到时 `hello.settings_menu_guard` 为 true；Mod 选项的构造方法找不到只让这项拦截不可用，章节重置门禁照常。三项权限全部允许时（速通模式固定如此）主控要求这项能力。原生检查（`calibration/chapter_reset`）覆盖四个按钮在全部允许／部分允许／旧客户端下的放行与拦截、原生确认不触发回调，以及线上格式的解析。
 
-在 **Level／IntroVignette 且三项权限没有全部允许**时，未知菜单项一律拦下（`rule_id: menu.unknown_item`，`action: menu_item`，`actual` 是按钮文字）；继续、重试、跳过剧情、取消以及获准的原生动作正常执行。选项、辅助、变体和其他未知按钮也受此限制。通关状态或当前关卡离开许可只豁免已认证的返回地图／保存退出，不豁免未知动作或重启；防止危险回调变成 unknown 后反而放行。三项全允许时，以及地图与主菜单里，未知项按原游戏逻辑处理。只在主控的 step 执行期间生效，用户自己操作菜单不受影响。
+在 **Level／IntroVignette 且三项权限没有全部允许**时，未知菜单项一律拦下（`rule_id: menu.unknown_item`，`action: menu_item`，`actual` 是按钮文字）；继续、重试、跳过剧情、取消、已识别的地图提示以及获准的原生动作正常执行。选项、辅助、变体和其他未知按钮也受此限制。通关状态或当前关卡离开许可只豁免已认证的返回地图／保存退出，不豁免未知动作或重启；防止危险回调变成 unknown 后反而放行。三项全允许时，以及地图与主菜单里，未知项按原游戏逻辑处理。只在主控的 step 执行期间生效，用户自己操作菜单不受影响。
+
+Bridge 1.26.4 识别 StrawberryJam2021 1.0.13 的暂停菜单「提示」。桥接核对该 Mod 的回调及其捕获的当前关卡、主暂停菜单和提示实体，正常运行原游戏效果。只有该 Mod 原生添加按钮的房间会显示提示，单次使用由游戏处理。提示协程在物理暂停期间显示对白，主控依据 `pauseHint` 识别这一阶段并交回可见正文与确认节点。智能体可用 `act` 选择菜单项，用 `advance` 或 `act` 的 C 逐页确认，最后一页结束后按游戏逻辑返回房间。出入关卡的导航宏遇到提示时会交回处理。地图与设置权限以及暂停期间的计量沿用既有规则。
 
 地图入口在 `OuiChapterPanel.Start(checkpoint)` 方法入口核验；方向切换、按键边沿和重复均由原生面板处理。按原生 `StartRoutine` 规则纯解析检查点前缀的目的地图，再核验实际 SID/存档槽位；拒绝时不改变 Focused、Area，不播放启动音效或创建启动协程。因此方向优先时不会误拦，而方向到边界后实际触发的错误入场仍会被拒绝。
 
@@ -43,6 +45,8 @@ Bridge 1.16.1 起，新主控在 step 中声明支持原生章节交接。已完
 ```powershell
 dotnet run --project calibration/chapter_reset "-p:CelestePrefix=<游戏目录>" -- "<游戏目录>"
 ```
+
+草莓酱提示回归可在上面的游戏目录参数后加 `--sj-hint <解包的 StrawberryJam2021.dll>`，使用已核验的 1.0.13 程序集。
 
 检查在独立进程安装生产菜单 ILHook 与入场 Hook，执行真实 TextMenu/Panel 更新、虚拟按钮、StepJob 和推进场景观察路径；仅外部场景加载效果替换为计数器、音频输出静音，不读取或修改存档。覆盖跨加载/同 Session 替换 Level、二级确认、菜单起始不授予未来关卡权限、全部八种权限组合、原生/TAS 复合输入、方向边界、按住确认、检查点跨图及错误存档；Python 覆盖配置/控制/恢复和 UI 混合权限。模型自主解题另需独立试玩。
 

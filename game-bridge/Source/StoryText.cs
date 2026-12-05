@@ -20,6 +20,8 @@ internal static class StoryText {
         if (CampaignMods.InGameChapterPanel(scene) != null) return StoryHudKind.MapMenu;
         if (StoryPlayback.HasVisibleStoryHud(scene)) return StoryHudKind.Story;
         if (scene is not Level level) return StoryHudKind.None;
+        if (CampaignMods.TryGetPauseHint(level, out var hint) && hint is { Visible: true, ease: > 0f })
+            return StoryHudKind.Story;
         if (HasVisibleModCutsceneHud(level)) return StoryHudKind.Story;
         if (CompleteMiniTextboxes(level, includePendingRemoval: true).Any())
             return StoryHudKind.MiniDialogue;
@@ -185,6 +187,8 @@ internal static class StoryText {
     }
 
     internal static (string State, string Source) PlaybackState(Scene? scene) {
+        if (scene is Level paused && CampaignMods.TryGetPauseHint(paused, out var hint))
+            return PauseHintPlayback(hint);
         if (InputNode(scene) is { } input) return ("input", input);
         if (scene is IntroVignette intro) return IntroPlayback(intro);
         if (scene is Level level) {
@@ -264,6 +268,10 @@ internal static class StoryText {
         }
         return scene is LevelEnter ? ("unknown", "unrecognized_story_scene") : ("none", "no_cutscene");
     }
+
+    private static (string State, string Source) PauseHintPlayback(Textbox? box) =>
+        (DialogueReady(box) ? "input" : "playing", "pause_hint");
+
     // Textbox sets waitingForInput before yielding a 0.1s debounce. During that
     // coroutine wait a confirm press is discarded, although the page is visible.
     internal static bool DialogueReady(Textbox? box) => box is { Visible: true, waitingForInput: true, disableInput: false }
@@ -271,6 +279,8 @@ internal static class StoryText {
         && box.runRoutine is { Finished: false, waitTimer: <= 0f };
 
     public static string? InputNode(Scene? scene) {
+        if (scene is Level paused && paused.Paused)
+            return CampaignMods.TryGetPauseHint(paused, out var hint) && DialogueReady(hint) ? "dialogue" : null;
         if (scene is Level level && !level.FrozenOrPaused && !level.SkippingCutscene && level.RetryPlayerCorpse == null) {
             var campfire = SceneEntity<CS06_Campfire>(level);
             if (campfire?.currentOptions is { Count: > 0 })
@@ -351,18 +361,19 @@ internal static class StoryText {
     }
 
     public static void Write(Utf8JsonWriter w, Scene? scene) {
-        var playback = PlaybackState(scene);
+        Textbox? hint = null;
+        bool pauseHint = scene is Level paused && CampaignMods.TryGetPauseHint(paused, out hint);
+        var playback = pauseHint ? PauseHintPlayback(hint) : PlaybackState(scene);
         w.WriteStartObject("storyPlaybackState");
         w.WriteString("state", playback.State);
         w.WriteString("source", playback.Source);
         w.WriteEndObject();
+        if (pauseHint) w.WriteBoolean("pauseHint", true);
         w.WriteStartArray("story");
-        if (scene is Level level && !level.FrozenOrPaused && !level.SkippingCutscene && level.RetryPlayerCorpse == null) {
-            var box = SceneEntity<Textbox>(level);
-            if (box is { Visible: true } && Ease.CubeInOut(box.ease) >= 0.05f) {
-                Entry(w, "dialogue", ReadPage(box.text, box.Start, Ease.CubeInOut(box.ease)), DialogueReady(box),
-                    box.Page, box.portraitExists ? box.portrait : null);
-            }
+        if (pauseHint) {
+            WriteDialogue(w, hint);
+        } else if (scene is Level level && !level.FrozenOrPaused && !level.SkippingCutscene && level.RetryPlayerCorpse == null) {
+            WriteDialogue(w, SceneEntity<Textbox>(level));
             // The native reveal advances index across all pages; after it
             // finishes, the agent can read the whole message in one result.
             foreach (var mini in CompleteMiniTextboxes(level))
@@ -394,6 +405,13 @@ internal static class StoryText {
         }
         w.WriteEndArray();
         WriteUi(w, scene);
+    }
+
+    private static void WriteDialogue(Utf8JsonWriter w, Textbox? box) {
+        if (box is { Visible: true } && Ease.CubeInOut(box.ease) >= 0.05f) {
+            Entry(w, "dialogue", ReadPage(box.text, box.Start, Ease.CubeInOut(box.ease)), DialogueReady(box),
+                box.Page, box.portraitExists ? box.portrait : null);
+        }
     }
 
     // UI observation supplies facts only. It does not press keys or assume a

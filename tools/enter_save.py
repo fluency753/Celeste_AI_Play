@@ -93,6 +93,11 @@ def _enter_save(c: BridgeClient, save_name: str, max_actions: int = 120, chapter
                 return obs
             if not wrong_save and scene == 'Overworld' and not menu.get('next') and menu.get('current') in {'OuiChapterSelect','OuiChapterPanel'}:
                 return obs  # 原生载入没有在玩章节；保留地图，不代选一章。
+        if obs.get('pauseHint'):
+            matches_chapter = chapter is None or area_id((obs.get('level') or {}).get('sid')) == chapter
+            if destination == 'play' and not teleport and not wrong_save and matches_chapter and (side is None or level_side(obs) == side):
+                return obs
+            raise MenuPromptRequired({'obs': obs, 'result': {'consumed': 0, 'planned': 0}})
         if teleport and not wrong_save and loaded is not None and (
                 scene == "Level" or (scene == "Overworld" and not menu.get("next")
                                      and menu.get("panelReady") is not False

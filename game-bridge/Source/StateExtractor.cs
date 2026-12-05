@@ -120,7 +120,7 @@ internal static class StateExtractor {
 
         // 暂停菜单（关卡内或序章开场）：主控据此像玩家一样"暂停 → 下移 → 跳过剧情"
         TextMenu? pauseMenu = Engine.Scene switch {
-            Level { Paused: true } paused => paused.Entities.FindFirst<TextMenu>(),
+            Level { Paused: true } paused => StoryText.SceneEntity<TextMenu>(paused),
             IntroVignette vignette => vignette.menu,
             _ => null,
         };
@@ -261,7 +261,9 @@ internal static class StateExtractor {
             w.WriteStartObject();
             w.WriteNumber("index", i);
             w.WriteString("label", label);
-            if (label != null && ids.TryGetValue(label, out string? id)) {
+            if (CampaignMods.IsPauseHintItem(item)) {
+                w.WriteString("id", CampaignMods.PauseHintMenuId);
+            } else if (label != null && ids.TryGetValue(label, out string? id)) {
                 w.WriteString("id", id);
             }
             w.WriteBoolean("selectable", item.Selectable);

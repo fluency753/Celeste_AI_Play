@@ -545,6 +545,49 @@ class StoryFlowTests(unittest.TestCase):
     setUp=CutsceneTests.setUp
     tearDown=CutsceneTests.tearDown
 
+    def test_mod_pause_hint_watches_without_confirming_then_advances_to_gameplay(self):
+        opening = dialog()
+        opening.update(pauseHint=True, storyInput=None, storyPlaybackState={'state': 'playing', 'source': 'pause_hint'})
+        opening['level'].update(paused=True, inCutscene=False, dialogOpen=False, dialogWaiting=False)
+        ready = copy.deepcopy(opening)
+        ready.update(storyInput='dialogue', storyPlaybackState={'state': 'input', 'source': 'pause_hint'},
+                     story=[{'kind': 'dialogue', 'text': '测试提示', 'waitingForInput': True}])
+        ready['level'].update(dialogOpen=True, dialogWaiting=True)
+        resumed = dialog()
+        resumed.update(controllable=True, storyInput=None)
+        resumed['level'].update(paused=False, inCutscene=False, dialogOpen=False, dialogWaiting=False)
+        self.s.client = ScriptClient([opening, ready, resumed])
+        obs, _, info = self.s.cutscene('watch')
+        self.assertEqual(obs['story'][0]['text'], '测试提示')
+        self.assertEqual(info['story_input'], 'dialogue')
+        self.assertEqual(self.s.client.steps, [['30']])
+        obs, _, info = self.s.cutscene('advance')
+        self.assertTrue(obs['controllable'])
+        self.assertFalse(obs['level']['paused'])
+        self.assertEqual(self.s.client.steps, [['30'], ['1,C', '1']])
+
+    def test_pause_menu_still_refuses_dialogue_confirmation(self):
+        obs = dialog()
+        obs.update(pauseHint=True, pauseMenu={'focused': True})
+        obs['level']['paused'] = True
+        self.s.client = SceneClient(obs)
+        with self.assertRaisesRegex(ActError, '暂停菜单尚未关闭'):
+            self.s.cutscene('advance')
+        self.assertEqual(self.s.client.steps, [])
+
+    def test_auto_story_mode_observes_a_pause_hint_without_confirming(self):
+        self.s.cfg.cutscene_mode = 'auto'
+        ready = dialog()
+        ready.update(pauseHint=True, storyPlaybackState={'state': 'input', 'source': 'pause_hint'})
+        ready['level'].update(paused=True, inCutscene=False)
+        opening = copy.deepcopy(ready)
+        opening.update(storyInput=None, storyPlaybackState={'state': 'playing', 'source': 'pause_hint'})
+        self.s.client = ScriptClient([opening, ready])
+        final, _ = self.s.observe()
+        self.assertEqual(final['storyInput'], 'dialogue')
+        self.assertIn('地图提示已显示', self.s.observe_notes[0])
+        self.assertEqual(self.s.client.steps, [['30']])
+
     def test_loader_postcard_watch_reaches_input_without_ending_or_confirming(self):
         self.s.client = ScriptClient([loader_postcard(False), loader_postcard()])
         obs, _, _ = self.s.cutscene('watch')

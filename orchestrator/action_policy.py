@@ -4,7 +4,7 @@ from contextlib import contextmanager
 
 VERSION = 1
 LABELS = {'restart_chapter': '重启章节', 'return_to_map': '返回地图', 'save_quit': '保存并退出'}
-MENU_WHITELIST = '权限受限时，关卡／序章菜单只能选继续、重试、跳过剧情或取消，或执行已明确获准的原生菜单动作；未知按钮不放行'
+MENU_WHITELIST = '权限受限时，关卡／序章菜单可选继续、重试、跳过剧情、取消和已识别的地图提示，也可执行已明确获准的原生菜单动作；未知按钮不放行'
 SETTINGS_MENUS = '暂停菜单里的「选项」「Mod 选项」（以及辅助、变体）始终由主控拦截：它们会改按键绑定、抓取方式和本系统依赖的 Mod 设置'
 FULL_CONTROL = ('操作权限：速通模式开放全部游戏操作。可以使用全部按键（含 P 暂停、B 返回、C 确认、N 日志），'
                 '以及暂停菜单里的继续、重试、跳过剧情、重启章节、返回地图、保存并退出；'
