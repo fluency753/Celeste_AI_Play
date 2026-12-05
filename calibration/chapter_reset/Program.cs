@@ -296,6 +296,9 @@ using (var registration = new ILHook(nativePause, registerRetry)) {
         ConfirmRetry(PauseWithRetry(), false, "A decorator reached the same forwarding call twice through a loop");
     using (var mutated = new ILHook(nativePause, DecorateRetry(native => new MutatingRetryReceiver(native).Invoke)))
         ConfirmRetry(PauseWithRetry(), false, "A decorator reassigned its captured callback before forwarding");
+    var valueReplacement = new ValueRetryReceiver(() => throw new Exception("Replacement value receiver ran"));
+    using (var boxed = new ILHook(nativePause, DecorateRetry(native => new ValueRetryReceiver(native, [valueReplacement]).Invoke)))
+        ConfirmRetry(PauseWithRetry(), false, "A value-type decorator replaced its receiver before forwarding");
 
     Action? originalRetry = null;
     using var captured = new ILHook(nativePause, DecorateRetry(native => {
@@ -1244,6 +1247,14 @@ sealed class MutatingRetryReceiver(Action action) {
     private Action continuation = action;
     public void Invoke() {
         continuation = () => throw new Exception("New callback ran");
+        continuation();
+    }
+}
+
+struct ValueRetryReceiver(Action action, ValueRetryReceiver[]? receiver = null) {
+    private Action continuation = action;
+    public void Invoke() {
+        this = receiver![0];
         continuation();
     }
 }

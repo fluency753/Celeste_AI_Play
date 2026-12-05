@@ -178,13 +178,15 @@ internal static class ChapterResetGuard {
     }
 
     private static bool CallsCapturedRetry(MethodInfo wrapper, FieldInfo continuation) {
-        if (wrapper.IsStatic) return false;
+        if (wrapper.IsStatic || wrapper.DeclaringType?.IsValueType != false) return false;
         try {
             using var body = new DynamicMethodDefinition(wrapper);
             var code = body.Definition.Body;
             if (code.HasExceptionHandlers) return false;
             Instruction? load = null;
             foreach (var instruction in code.Instructions) {
+                // The delegate receiver must stay the same throughout the wrapper.
+                if (instruction.OpCode.Code is Code.Starg or Code.Starg_S or Code.Ldarga or Code.Ldarga_S) return false;
                 if (instruction.Operand is not FieldReference field ||
                         field.Name != continuation.Name || field.ResolveReflection() != continuation) continue;
                 if (instruction.OpCode != OpCodes.Ldfld || load != null) return false;
