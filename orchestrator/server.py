@@ -480,7 +480,8 @@ def build_server(session: GameSession, study: KbStudy | None = None, *, catalog:
                 finally:
                     metrics.decision_end(result)
                 save_context = bool(getattr(session.cfg, "save_context", False))
-                parts = [describe_step(outcome.result, max_rows=8, brief=save_context)]
+                parts = [describe_step(outcome.result, max_rows=8, brief=save_context,
+                                       one_map_completion=bool(getattr(session, 'map_task', None)))]
                 if accounting is not None:
                     accounting.on_death(metrics.state.deaths - deaths_before)
                     credit(outcome.obs)

@@ -1346,7 +1346,7 @@ class GameSession:
             if may_advance and not notes and self.cfg.cutscene_mode == 'agent':
                 if note := _manual_transition_note(obs):
                     notes.append(note)
-            if note := self._completion_panel_note(obs):
+            if (note := self._completion_panel_note(obs)) and note not in notes:
                 notes.append(note)
         if self.cfg.play_scope == 'visited':
             from .free_roam import instructions
@@ -1750,8 +1750,10 @@ class GameSession:
             raise ActError(f"未知的截断条件 {bad}；可用：{sorted(VALID_STOP_ON)}")
         # Completed remains true throughout the heart prompt and results. Once
         # reported, it must not truncate every subsequent agent confirmation.
+        obs = self.last_obs or {}
+        map_settlement = getattr(self, 'map_task', None) and (obs.get('level') or {}).get('completed')
         ending = ((self.cfg.cutscene_mode == 'agent' and self._pending_complete) or self._ending_agent
-                  or self._speedrun_retry_ending(self.last_obs or {})
+                  or map_settlement or self._speedrun_retry_ending(obs)
                   or self._detour_completed())
         if ending:
             stop = [item for item in stop if item != 'complete']
@@ -1772,7 +1774,7 @@ class GameSession:
 
     def _requires_single_run(self) -> bool:
         piece = getattr(self, 'piece', None)
-        return (not is_explore(self.cfg) and getattr(self.cfg, 'play_scope', 'chapter') != 'visited'
+        return (not is_explore(self.cfg) and getattr(self.cfg, 'play_scope', 'chapter') not in ('visited', 'map_task')
                 and not (getattr(self.cfg, 'speedrun_summit_epilogue', False) and piece == Piece(8))
                 and (piece is None or piece.whole()))
 
@@ -2030,7 +2032,7 @@ class GameSession:
             if result.get('block'):
                 from .action_policy import block_note
                 notes.append(block_note(result['block'], detour=detour_enabled(self.cfg)))
-            if note := self._completion_panel_note(obs):
+            if (note := self._completion_panel_note(obs)) and note not in notes:
                 notes.append(note)
 
         self.metrics.update(last_stop=result["stop"])
@@ -2268,6 +2270,8 @@ class GameSession:
         auto模式跳过剧情；agent模式在决策机会、实际输入节点或恢复控制时交回。
         显式 watch/advance/choose 后忽略本段的跳过机会，播至下一实际输入节点。"""
         mode = story_mode or self.cfg.cutscene_mode
+        map_task = getattr(self, 'map_task', None)
+        map_boundary = False
         self._note_first_goal_entry(obs)
         total, notes = 0, []
         history = []
@@ -2301,13 +2305,16 @@ class GameSession:
         t0 = time.monotonic()
 
         def log_step(inputs: list[str], result: dict, observation=None) -> None:
-            nonlocal total
+            nonlocal total, map_boundary
             total += result["consumed"] + result.get("loadingFrames", 0)
             self.metrics.add(frames_auto=result["consumed"])
             self._log_frames(result, expand_inputs(inputs, 10_000, LETTERS), "(自动推进)", auto=True)
             self._handle_events(result, observation)
+            map_boundary = map_boundary or bool(map_task and result.get('stop') == 'map_task_boundary')
 
         for _ in range(600):
+            if map_boundary:
+                break
             if self._summit_source(obs):
                 self._commit_completion(obs)
             if self.done or obs.get('mapPanel') or (mode != 'agent' and self.chapter_finished) or self.goals.stop_motion.is_set():
@@ -2354,6 +2361,10 @@ class GameSession:
                 break
             self._commit_completion(obs)
             if self.done or (mode != 'agent' and self.chapter_finished):break
+            if (map_task and (scene == 'AreaComplete' or level.get('completed'))
+                    and not (story_pending(obs) or automatic_transition or skipping)):
+                notes.append(self._completion_panel_note(obs))
+                break
             if mode == 'agent' and (self._pending_complete or scene in END_SCENES) and not (
                     story_pending(obs) or automatic_transition or skipping):
                 notes.append('结尾或结算由你操作：观察当前界面，用 act 发送确认 C、返回 B 或所需的空帧。以主控结算反馈为准。'
@@ -2421,7 +2432,7 @@ class GameSession:
             if (scene == "Level" and obs.get("controllable")
                     and (mode == 'agent' or not level.get('inCutscene')) and not watching_while_controllable):
                 break
-            if level.get("completed") and not story_pending(obs):
+            if not map_task and level.get("completed") and not story_pending(obs):
                 self._chapter_complete()
                 break
             if seeker_control(obs):
@@ -2566,6 +2577,8 @@ class GameSession:
                 frozen_frames += reply["result"]["consumed"]
             if idle:
                 idle_frames += reply["result"]["consumed"]
+        if map_boundary:
+            self._commit_map_task(obs)
         if (obs.get('level') or {}).get('skippingCutscene') and total >= wait_budget:
             notes.append('剧情跳过达到等待预算，已交回当前观测。')
         if confirms and not awaiting_confirm(obs):
@@ -2836,7 +2849,7 @@ class GameSession:
             if playback:obs['storyPlayback']=playback
             self._commit_completion(obs)
             auto_notes.extend(self._take_detour_notes())
-            if note := self._completion_panel_note(obs):
+            if (note := self._completion_panel_note(obs)) and note not in auto_notes:
                 auto_notes.append(note)
             self._update_metrics_from_obs(obs);self._write_workspace(obs)
             info={'action':action,'frames':used,'auto_frames':auto_frames,'auto_notes':auto_notes,
@@ -3697,6 +3710,10 @@ class GameSession:
             self._save_chapter_plan()
 
     def _completion_panel_note(self, obs):
+        if (getattr(self, 'map_task', None) and not self.done
+                and (obs.get('scene') == 'AreaComplete' or (obs.get('level') or {}).get('completed'))):
+            return ('当前地图的结算由你操作，余下地图目标仍由主控核验。'
+                    '可用 act 按画面确认，或用空帧推进淡出，stop_on 可用 story_input 和 controllable。')
         if (self.cfg.cutscene_mode == 'agent' and self._pending_complete and not self.done
                 and self._at_chapter_menu(obs) and not self._at_chapter_select(obs)):
             if obs.get('saving'):
@@ -3711,6 +3728,8 @@ class GameSession:
         """当前章节通关：记下分段成绩；还有下一章就等进入下一章，否则本次运行完成。
         主控托管模式的最终章：先不结束，片尾在这次动作里走完（_finish_ending），走不完交给智能体。
         计划外地图（--allow-detour）的通关另记一条绕行成绩，不动分段成绩与计划（_detour_complete）。"""
+        if getattr(self, 'map_task', None):
+            return  # Only observed map-task facts can close a campaign task.
         if self._in_detour():
             if not self.done:
                 self._detour_complete()

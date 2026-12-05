@@ -365,6 +365,126 @@ class MapTaskRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.session._map_task_scope_map, Map.read(MAP_B))
         self.assertIn('范围外地图', self.session._map_task_scope_fault)
 
+    async def test_midplan_native_clear_keeps_session_running_through_settlement(self):
+        self.task = self.session.map_task = MapTask({'goals': [goal('clear', MAP_B), goal('clear', SIDE)]},
+                                                    CATALOG, self.session.run_dir, 4)
+        first_clear = fact(1, 'clear', MAP_B)
+        finished_level = {**self.observations(live={**MAP_B, 'completed': True}, facts=[first_clear]),
+                          'controllable': False, 'saving': False}
+        self.session._commit_completion(finished_level)
+        self.assertEqual(self.task.state['index'], 1)
+        self.assertEqual(self.task.admission()['transit'], [MAP_B])
+
+        # A subsequent act can see a second native complete stop during the fade.
+        self.session._handle_events({'events': [{'type': 'complete'}]}, finished_level)
+        obs, _, used, notes = self.session._auto_advance(finished_level, None)
+        self.assertFalse(self.session.done, 'the first map must not end a two-map task')
+        self.assertIs(obs, finished_level)
+        self.assertEqual(used, 0)
+        self.assertTrue(any('余下地图目标' in note for note in notes))
+        self.assertFalse(self.session.metrics.state.splits)
+
+        results = {**self.observations(scene='AreaComplete', facts=[first_clear]), 'saving': False}
+        self.session._auto_advance(results, None, story_mode='auto')
+        self.assertFalse(self.session.done)
+        self.assertFalse(any(c.args[0] == 'step' for c in self.session.client.call.call_args_list))
+
+        settled = {**self.observations(live=LOBBY), 'controllable': True, 'saving': False}
+        self.session._commit_completion(settled)
+        self.assertEqual(self.task.admission()['transit'], [])
+        self.session._commit_completion({**self.observations(live={**SIDE, 'completed': True},
+                                                             facts=[fact(2, 'clear', SIDE)]), 'saving': False})
+        self.assertFalse(self.session.done)
+        self.session._commit_completion(settled)
+        self.assertTrue(self.session.done)
+        self.assertEqual(self.session.done_reason, '地图目标达成')
+
+    async def test_player_act_does_not_stop_on_each_frame_of_map_settlement(self):
+        self.task = self.session.map_task = MapTask({'goals': [goal('clear', MAP_B), goal('clear', SIDE)]},
+                                                    CATALOG, self.session.run_dir, 4)
+        self.session.cfg.thought_lead_s = 0
+        self.runner.turn_id = 'fixture-turn'
+        self.runner.turn_active = True
+        self.runner.turn_done.clear()
+        clear = fact(1, 'clear', MAP_B)
+        level = {**MAP_B, 'room': 'heart', 'chapterTimeTicks': 120_000_000, 'deaths': 0, 'deathsInRoom': 0,
+                 'camera': [0, 0], 'bounds': [0, 0, 320, 180]}
+        before = {**self.observations(live={**level, 'completed': False}),
+                  'controllable': False, 'saving': False}
+        finished = {**self.observations(live={**level, 'completed': True}, facts=[clear]),
+                    'frame': 17, 'controllable': False, 'saving': False}
+        ready = {**finished, 'frame': 57, 'storyInput': 'confirm'}
+        results = {**self.observations(scene='AreaComplete', facts=[clear]), 'frame': 97, 'saving': False}
+        lobby = {**self.observations(live={**level, **LOBBY, 'room': 'lobby', 'completed': False}),
+                 'frame': 137, 'controllable': True, 'saving': False}
+        self.session.last_obs = before
+        stop_lists = []
+
+        def bridge(command, **args):
+            if command != 'step':
+                return {'obs': self.session.last_obs}
+            stop = args['stop_on']
+            stop_lists.append(stop)
+            if len(stop_lists) == 1:
+                outcome, consumed, obs = 'map_task_boundary', 1, finished
+            elif 'complete' in stop and self.session.last_obs.get('scene') == 'Level':
+                outcome, consumed, obs = 'complete', 1, finished
+            elif len(stop_lists) == 2:
+                outcome, consumed, obs = 'story_input', 40, ready
+            elif len(stop_lists) == 3:
+                outcome, consumed, obs = 'done', 40, results
+            else:
+                outcome, consumed, obs = 'done', 40, lobby
+            events = ([{'type': 'complete', 'frame': frame} for frame in range(obs['frame'] - consumed + 1, obs['frame'] + 1)]
+                      if obs is not lobby else [])
+            return {'obs': obs, 'result': {'consumed': consumed, 'planned': 40, 'stop': outcome,
+                                           'events': events, 'deviation': None}}
+
+        self.session.client.call.side_effect = bridge
+        replies = []
+        for i, inputs in enumerate((['40'], ['40'], ['1,C', '39'], ['1,C', '39'])):
+            response = await self.runner._rpc_request('item/tool/call', {
+                'threadId': self.runner.session_id, 'turnId': self.runner.turn_id, 'callId': f'settle-{i}',
+                'tool': 'celeste_act', 'arguments': {
+                'inputs': inputs, 'thought': '推进水晶心结算', 'stop_on': ['story_input', 'controllable']}})
+            self.assertTrue(response['success'], response)
+            replies.append('\n'.join(item['text'] for item in response['contentItems'] if item['type'] == 'inputText'))
+        self.assertEqual(len(stop_lists), 4)
+        self.assertIn('complete', stop_lists[0])
+        self.assertNotIn('complete', stop_lists[1])
+        self.assertIn('本次未执行的输入：["39"]', replies[0])
+        self.assertIn('余下地图目标', replies[0])
+        self.assertIn('当前剧情输入节点：confirm', replies[1])
+        self.assertIn('执行了 40/40 帧', replies[2])
+        self.assertNotIn('帧 58 章节完成；帧 59 章节完成', replies[2])
+        self.assertIn('房间 lobby', replies[3])
+        self.assertEqual(self.session.metrics.state.frames_played, 121)
+        self.assertEqual(self.task.state['index'], 1)
+        self.assertFalse(self.session.done)
+
+    async def test_automatic_wait_reports_first_map_boundary_before_advancing_again(self):
+        self.task = self.session.map_task = MapTask({'goals': [goal('clear', MAP_B), goal('clear', SIDE)]},
+                                                    CATALOG, self.session.run_dir, 4)
+        level = {**MAP_B, 'room': 'heart', 'inCutscene': True, 'completed': False}
+        before = {**self.observations(live=level), 'frame': 16, 'saving': False,
+                  'storyPlaybackState': {'state': 'playing', 'source': 'fixture'}}
+        finished = {**before, 'frame': 17, 'level': {**level, 'completed': True},
+                    'map_task_facts': [fact(1, 'clear', MAP_B)]}
+
+        def bridge(command, **args):
+            if command == 'step':
+                return {'obs': finished, 'result': {'consumed': 1, 'planned': 30, 'stop': 'map_task_boundary',
+                                                    'events': [{'type': 'complete', 'frame': 17}]}}
+            return {'obs': finished}
+
+        self.session.client.call.side_effect = bridge
+        obs, _, used, _ = self.session._auto_advance(before, None)
+        self.assertEqual(used, 1)
+        self.assertEqual(obs['frame'], 17)
+        self.assertEqual(sum(c.args[0] == 'step' for c in self.session.client.call.call_args_list), 1)
+        self.assertEqual(self.task.state['index'], 1)
+        self.assertFalse(self.session.done)
+
     async def test_map_task_cannot_enable_official_chapter_detour(self):
         self.session.action_policy_supported = 1
         self.session.map_entry_set_supported = True

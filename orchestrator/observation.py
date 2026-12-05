@@ -499,7 +499,7 @@ def describe_attempts(attempts: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def describe_step(result: dict, max_rows: int = 30, brief: bool = False) -> str:
+def describe_step(result: dict, max_rows: int = 30, brief: bool = False, *, one_map_completion: bool = False) -> str:
     """brief（节省上下文）：实体按位移从大到小列出，起止位置相同的只计数；轨迹不写列名（列名在 act 的工具说明里）。"""
     stop = result.get("stop", "?")
     reason = ('Token 菜单恢复检查边界' if result.get('token_boundary_limited') and stop == 'done'
@@ -513,6 +513,8 @@ def describe_step(result: dict, max_rows: int = 30, brief: bool = False) -> str:
     if stop == 'recording_boundary':
         lines.append('动作停在离开章节的分章录像边界。后续输入没有执行；请以当前菜单观测和主控结算反馈为准。')
         lines.append('本次未执行的输入：' + json.dumps(result.get('remaining_inputs',[]),ensure_ascii=False))
+    if stop == 'map_task_boundary' and 'remaining_inputs' in result and not result.get('input_cursor'):
+        lines.append('本次未执行的输入：' + json.dumps(result['remaining_inputs'], ensure_ascii=False))
     if result.get('input_cursor'):
         lines.append('TAS输入游标（按实际消耗帧推进）：' + json.dumps(result['input_cursor'], ensure_ascii=False))
         lines.append('本次未执行的输入：' + json.dumps(result.get('remaining_inputs', []), ensure_ascii=False))
@@ -521,6 +523,9 @@ def describe_step(result: dict, max_rows: int = 30, brief: bool = False) -> str:
     if result.get("deviation"):
         lines.append(describe_deviation(result["deviation"], result.get("tolerance", 1)))
     events = result.get("events") or []
+    if one_map_completion:
+        first = next((event for event in events if event['type'] == 'complete'), None)
+        events = [event for event in events if event['type'] != 'complete' or event is first]
     if events:
         lines.append("事件：" + "；".join(
             f"帧 {e['frame']} {STOP_TEXT.get(e['type'], e['type'])}{('(' + e['detail'] + ')') if e.get('detail') else ''}"
