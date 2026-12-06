@@ -3,7 +3,7 @@
 副本是从个人安装复制出来的一份完整游戏目录（默认 local/instances/<名字>，不入库），不带个人的 Mods 与 Saves：
 - Mods 里只有 CelesteAIRuntime 与 CelesteAIBridge（从源安装复制，之后用 tools/deploy_bridge.ps1 -CelesteDir 副本目录 更新）；
 - Saves 从空开始，只把源安装的 settings.celeste 与 modsettings-Everest.celeste 作为初始设置复制一份；
-  需要已有进度时用 copy_saves 复制指定的存档槽（之后只写副本，不回写个人存档）；
+  关闭副本的 FMOD Live Update，避免和个人游戏争用端口；需要已有进度时用 copy_saves 复制指定的存档槽；
 - steam_appid.txt 默认写 480（Valve 公开的 Spacewar 测试程序）：Steam 版《蔚蓝》启动时必须连上正在运行的 Steam，
   写 480 时 Steam 把副本当成 Spacewar，你自己的《蔚蓝》仍能从 Steam 正常启动，AI 也不会给账号解锁《蔚蓝》成就；
 - 目录里的 celeste-ai-instance.json 标记它是副本（名字、窗口标题、来源）。
@@ -17,11 +17,14 @@
 """
 from __future__ import annotations
 
+import codecs
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -29,6 +32,7 @@ from pathlib import Path
 from .config import REPO_ROOT
 
 MARKER = 'celeste-ai-instance.json'
+PROCESS_LOCK = '.celeste-ai-instance.lock'
 DEFAULT_TITLE = 'Celeste AI Play'
 DEFAULT_APPID = '480'
 INSTANCES_ROOT = REPO_ROOT / 'local' / 'instances'
@@ -37,9 +41,9 @@ SETTING_TEMPLATES = ('settings.celeste', 'modsettings-Everest.celeste')
 # 不复制的顶层目录与文件：个人的 Mod 与存档、备份与日志、外部工具（副本只需要能运行的游戏本体）
 SKIP_DIRS = {'mods', 'saves', 'backups', 'loghistory', 'crashlogs', 'celemod_yaml_cache',
              'celemod_blacklist_profiles', 'celestestudio', 'consistencytracker', 'external-tools',
-             'celesteai-backups', 'moddump'}
+             'celesteai-backups', 'moddump', 'modsettings', 'modsettings-obsolete'}
 SKIP_FILES = {'log.txt', 'celeste.tas', 'imgui.ini', 'miniinstaller-log.txt', 'steam_appid.txt',
-              'error_log.txt', MARKER}
+              'error_log.txt', 'everestxdgflag', MARKER, PROCESS_LOCK}
 
 
 def _is_game_dir(path: Path) -> bool:
@@ -110,9 +114,174 @@ def _write_marker(target: Path, data: dict) -> None:
     write_json(target / MARKER, data, indent=2)
 
 
+_XML_OPEN_TAG = re.compile(rb'''<(?:[^>"']|"[^"]*"|'[^']*')*>''')
+_YAML_TRUE = {'true', 'yes', 'on', 'y'}
+_YAML_TRUE_LINE = re.compile(r'^([ \t]+)(?i:true|yes|on|y)([ \t]*\r?)$', re.MULTILINE)
+
+
+def _text_encoding(data, *, xml=False):
+    for marker, encoding in ((codecs.BOM_UTF32_LE, 'utf-32-le'), (codecs.BOM_UTF32_BE, 'utf-32-be'),
+                             (codecs.BOM_UTF16_LE, 'utf-16-le'), (codecs.BOM_UTF16_BE, 'utf-16-be')):
+        if data.startswith(marker):
+            return encoding
+    if xml:
+        for signature, encoding in ((b'\0\0\0<', 'utf-32-be'), (b'<\0\0\0', 'utf-32-le'),
+                                    (b'\0<', 'utf-16-be'), (b'<\0', 'utf-16-le')):
+            if data.startswith(signature):
+                return encoding
+    return 'utf-8'
+
+
+def _disable_vanilla_fmod(settings):
+    from xml.etree import ElementTree
+    from xml.parsers import expat
+
+    field = 'LaunchWithFMODLiveUpdate'
+    if field not in settings:
+        return settings
+    try:
+        value = (ElementTree.fromstring(settings).findtext(field) or '').strip()
+    except ElementTree.ParseError as exc:
+        raise ValueError(f'无法读取游戏设置 XML：{exc}') from exc
+    if value not in {'true', '1'}:
+        return settings
+
+    # Locate the direct settings element without reserializing unrelated XML.
+    raw = settings.encode('utf-8')
+    parser = expat.ParserCreate(encoding='UTF-8', namespace_separator=' ')
+    depth, start, end = 0, None, None
+
+    def begin(name, _attributes):
+        nonlocal depth, start
+        depth += 1
+        if depth == 2 and name == field and start is None:
+            start = _XML_OPEN_TAG.match(raw, parser.CurrentByteIndex).end()
+
+    def finish(name):
+        nonlocal depth, end
+        if depth == 2 and name == field and end is None:
+            end = parser.CurrentByteIndex
+        depth -= 1
+
+    parser.StartElementHandler = begin
+    parser.EndElementHandler = finish
+    parser.Parse(raw, True)
+    if start is None or end is None or start > end:
+        raise ValueError(f'无法改写 {field}')
+    off = re.sub(rb'^(\s*).*?(\s*)$', rb'\g<1>false\g<2>', raw[start:end], flags=re.DOTALL)
+    return (raw[:start] + off + raw[end:]).decode('utf-8')
+
+
+def _disable_everest_fmod(settings):
+    field = 'LaunchWithFMODLiveUpdateInEverest'
+    try:
+        import yaml
+    except ImportError as exc:
+        raise RuntimeError('缺少 PyYAML，请运行 .venv 的 python -m pip install -r requirements.txt') from exc
+    try:
+        root = yaml.compose(settings, Loader=yaml.SafeLoader)
+    except yaml.YAMLError as exc:
+        raise ValueError(f'无法读取 Everest YAML：{exc}') from exc
+    if not isinstance(root, yaml.MappingNode):
+        return settings
+    for key, value in reversed(root.value):
+        if (not isinstance(key, yaml.ScalarNode) or key.value != field or not isinstance(value, yaml.ScalarNode)
+                or value.value.removesuffix('\n').casefold() not in _YAML_TRUE):
+            continue
+        start, end = value.start_mark.index, value.end_mark.index
+        original = settings[start:end]
+        if start < key.end_mark.index or any(isinstance(token, yaml.AnchorToken)
+                                             for token in yaml.scan(original, Loader=yaml.SafeLoader)):
+            raise ValueError(f'{field} 使用了 YAML 锚点或引用，无法单独改写')
+        replacement = 'false'
+        if value.style in {'|', '>'}:
+            replacement, count = _YAML_TRUE_LINE.subn(r'\g<1>false\g<2>', original, count=1)
+            if count != 1:
+                raise ValueError(f'无法改写 {field} 的多行值')
+        settings = settings[:start] + replacement + settings[end:]
+    return settings
+
+
+def _everest_settings(target: Path, saves: Path) -> Path:
+    settings = saves / 'modsettings-Everest.celeste'
+    if settings.exists() or settings.is_symlink():
+        return settings
+    # Everest still reads this legacy file when its current settings are absent.
+    legacy = target / 'ModSettings-OBSOLETE'
+    return (legacy if legacy.exists() else target / 'ModSettings') / 'Everest.yaml'
+
+
+def _disable_fmod_live_update(target: Path, saves: Path, log) -> None:
+    """Everest enables Live Update if either of its two settings is true."""
+    from .session_store import replace_file
+
+    everest = _everest_settings(target, saves)
+    changes = []
+    for path, disable in ((saves / 'settings.celeste', _disable_vanilla_fmod), (everest, _disable_everest_fmod)):
+        if not _same(path.resolve(), path):
+            raise RuntimeError(f'AI 副本的设置指向其他路径，未改动设置：{path}')
+        try:
+            original = path.read_bytes()
+        except FileNotFoundError:
+            continue
+        encoding = _text_encoding(original, xml=path.name == 'settings.celeste')
+        try:
+            changed = disable(original.decode(encoding)).encode(encoding)
+        except ValueError as exc:
+            raise RuntimeError(f'无法关闭 AI 副本的 FMOD Live Update（{path}）：{exc}') from exc
+        if changed != original:
+            changes.append((path, changed))
+
+    for path, changed in changes:
+        pending = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + '.', suffix='.tmp', delete=False) as stream:
+                pending = Path(stream.name)
+                stream.write(changed)
+            replace_file(pending, path)
+        finally:
+            if pending is not None:
+                pending.unlink(missing_ok=True)
+        log(f'[instance] 已关闭副本的 FMOD Live Update：{path.name}')
+
+
+def _instance_saves(target: Path, *, staged: Path | None = None) -> Path:
+    """Check the save directory Everest will actually use at launch."""
+    setting = 'EVEREST_SAVEPATH'
+    save_root = os.environ.get(setting, '')
+    files = staged or target
+    env_file = files / 'everest-env.txt'
+    if env_file.is_file():
+        contents = env_file.read_bytes()
+        for line in contents.decode(_text_encoding(contents)).lstrip('\ufeff').splitlines():
+            key, separator, value = line.partition('=')
+            if line.startswith('#') or not separator:
+                continue
+            key, value = key.strip(), value.strip()
+            if len(key) >= 2 and key[0] == key[-1] == "'":
+                key = key[1:-1]
+            if len(value) >= 2 and value[0] == value[-1] == "'":
+                value = value[1:-1]
+            if key.removesuffix('!').upper() == setting:
+                save_root = value if key.endswith('!') else value.replace('\\r', '\r').replace('\\n', '\n').replace(f'${{{key}}}', save_root)
+    save_root = (target / save_root).resolve()
+    if not inside(save_root, target):
+        raise RuntimeError(f'{setting} 指向副本外的存档目录：{target}')
+    if staged is not None and not _same(save_root, target):
+        raise RuntimeError(f'新建副本使用根目录的 Saves，请检查 {setting}：{target}')
+    saves = (staged if staged is not None else save_root) / 'Saves'
+    if (files / 'EverestXDGFlag').is_file():
+        raise RuntimeError(f'副本的 EverestXDGFlag 会启用共享 Mod 目录，请关闭副本的 Everest 共享模式后再启动：{target}')
+    if not inside((files / 'Mods').resolve(), files):
+        raise RuntimeError(f'AI 副本的 Mods 指向副本外的目录：{target}')
+    return saves
+
+
 def create(name: str = 'main', source=None, target=None, *, title: str = DEFAULT_TITLE,
            steam_appid: str = DEFAULT_APPID, log=print) -> dict:
     """从 source（默认现在用的游戏目录）复制出副本。目标目录必须不存在或为空；不改动源安装的任何文件。"""
+    from .session_store import rename_directory
+
     if not isinstance(name, str) or not name or not all(c.isalnum() or c in '-_' for c in name) or len(name) > 40:
         raise ValueError('副本名字只能用字母、数字、- 和 _（最多 40 个字符）')
     if ':' in title or not title.strip() or len(title) > 80:
@@ -133,24 +302,33 @@ def create(name: str = 'main', source=None, target=None, *, title: str = DEFAULT
     if target.exists() and any(target.iterdir()):
         raise ValueError(f'{target} 已存在且不为空；更新已有副本请用 update')
     log(f'[instance] 从 {source} 复制到 {target}（不复制 Mods、Saves、日志与备份）')
-    _copy_game(source, target, log)
-    mods, saves = target / 'Mods', target / 'Saves'
-    mods.mkdir(exist_ok=True)
-    saves.mkdir(exist_ok=True)
-    missing = []
-    for module in AI_MODS:
-        installed = source / 'Mods' / module
-        if (installed / 'everest.yaml').is_file():
-            shutil.copytree(installed, mods / module, dirs_exist_ok=True)
-        else:
-            missing.append(module)
-    for name_ in SETTING_TEMPLATES:     # 只是初始设置（画面、按键、语言、Everest 选项），不是存档
-        if (source / 'Saves' / name_).is_file():
-            shutil.copy2(source / 'Saves' / name_, saves / name_)
-    (target / 'steam_appid.txt').write_text(str(steam_appid), encoding='ascii')
     data = {'format': 1, 'name': name, 'window_title': title, 'source': str(source),
             'steam_appid': str(steam_appid), 'created': time.strftime('%Y-%m-%d %H:%M:%S')}
-    _write_marker(target, data)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    missing = []
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix='.celeste-ai-create-') as temporary:
+        staging = Path(temporary) / 'game'
+        _copy_game(source, staging, log)
+        mods, saves = staging / 'Mods', staging / 'Saves'
+        mods.mkdir(exist_ok=True)
+        saves.mkdir(exist_ok=True)
+        for module in AI_MODS:
+            installed = source / 'Mods' / module
+            if (installed / 'everest.yaml').is_file():
+                shutil.copytree(installed, mods / module, dirs_exist_ok=True)
+            else:
+                missing.append(module)
+        for name_ in SETTING_TEMPLATES:     # 只是初始设置（画面、按键、语言、Everest 选项），不是存档
+            source_settings = (source / 'Saves' / name_ if name_ == 'settings.celeste'
+                               else _everest_settings(source, source / 'Saves'))
+            if source_settings.is_file():
+                shutil.copy2(source_settings, saves / name_)
+        _disable_fmod_live_update(staging, _instance_saves(target, staged=staging), log)
+        (staging / 'steam_appid.txt').write_text(str(steam_appid), encoding='ascii')
+        _write_marker(staging, data)
+        if target.is_dir():
+            target.rmdir()  # 明确提供的空目录，也必须等整个副本准备好后再替换。
+        rename_directory(staging, target)
     if missing:
         log(f'[instance] 源安装里没有 {"、".join(missing)}：请运行 .\\tools\\deploy_bridge.ps1 -CelesteDir "{target}" 安装桥接')
     log(f'[instance] 副本已创建：{target}')
@@ -159,6 +337,8 @@ def create(name: str = 'main', source=None, target=None, *, title: str = DEFAULT
 
 def update(game_dir=None, source=None, log=print) -> dict:
     """用源安装（默认标记里记下的来源）刷新副本的游戏本体；不动副本的 Mods、Saves、标记与 steam_appid.txt。"""
+    from .session_store import locked_write
+
     marker = info(game_dir) if game_dir else current()
     if marker is None:
         raise ValueError('不是 AI 副本目录（缺少 celeste-ai-instance.json）')
@@ -166,12 +346,13 @@ def update(game_dir=None, source=None, log=print) -> dict:
     source = Path(source or marker.get('source') or '')
     if not _is_game_dir(source) or info(source):
         raise ValueError(f'来源 {source} 不是个人的《蔚蓝》安装目录')
-    if game_processes(target):
-        raise RuntimeError('AI 副本的游戏正在运行，请先关闭它再更新')
-    _copy_game(source, target, log)
-    marker = {k: v for k, v in marker.items() if k != 'dir'}
-    marker.update(source=str(source.resolve()), updated=time.strftime('%Y-%m-%d %H:%M:%S'))
-    _write_marker(target, marker)
+    with locked_write(target / PROCESS_LOCK):
+        if game_processes(target):
+            raise RuntimeError('AI 副本的游戏正在运行，请先关闭它再更新')
+        _copy_game(source, target, log)
+        marker = {k: v for k, v in marker.items() if k != 'dir'}
+        marker.update(source=str(source.resolve()), updated=time.strftime('%Y-%m-%d %H:%M:%S'))
+        _write_marker(target, marker)
     return {**marker, 'dir': str(target)}
 
 
@@ -242,7 +423,7 @@ def select(game_dir) -> None:
 # ---------------------------------------------------------------- 进程、Steam 与启动
 
 def game_processes(game_dir) -> list[int]:
-    """game_dir 里的 Celeste.exe 正在运行的进程号（只在 Windows 上查；别的系统返回空）。"""
+    """游戏进程及其私有 .NET 启动宿主的进程号（只在 Windows 上查）。"""
     if sys.platform != 'win32':
         return []
     from .gamewindow import process_path
@@ -261,9 +442,10 @@ def game_processes(game_dir) -> list[int]:
             break
         size *= 2
     found = []
+    dotnet = Path(game_dir) / 'piton-runtime/dotnet.exe'
     for pid in pids[:used.value // ctypes.sizeof(wt.DWORD)]:
         path = process_path(pid)
-        if path and os.path.basename(path).lower() == 'celeste.exe' and inside(path, game_dir):
+        if path and ((os.path.basename(path).lower() == 'celeste.exe' and inside(path, game_dir)) or _same(path, dotnet)):
             found.append(int(pid))
     return found
 
@@ -394,19 +576,27 @@ def apply_title(pid: int, title: str, wait_s: float = 0) -> bool:
 
 def launch(game_dir=None, *, background: bool = False, log=print) -> dict:
     """启动副本的游戏（需要时先启动 Steam），窗口出现后改标题。background=True 时立即返回，其余在后台线程里做。"""
+    from .session_store import locked_write
+
     marker = info(game_dir) if game_dir else current()
     if marker is None:
         raise ValueError('现在的游戏位置不是 AI 副本；先创建副本并把游戏位置设为它')
     if sys.platform != 'win32':
         raise RuntimeError('启动 AI 副本只支持 Windows')
-    target = Path(marker['dir'])
-    running = game_processes(target)
-    if running:
-        return {'started': False, 'running': running, 'dir': str(target)}
+    target = Path(marker['dir']).resolve()
+
+    def prepare():
+        running = game_processes(target)
+        if running:
+            return {'started': False, 'running': running, 'dir': str(target)}
+        _disable_fmod_live_update(target, _instance_saves(target), log)
 
     def work():
         ensure_steam(log=log)
-        process = _detached([str(target / 'Celeste.exe')], cwd=str(target), env=launch_env(target, marker))
+        with locked_write(target / PROCESS_LOCK):
+            if already_running := prepare():
+                return already_running
+            process = _detached([str(target / 'Celeste.exe')], cwd=str(target), env=launch_env(target, marker))
         deadline = time.monotonic() + 180
         while True:     # 桥接 1.11.0 起模组加载时就改好标题；这里核对，旧桥接时补改
             if process.poll() is not None:
@@ -417,7 +607,7 @@ def launch(game_dir=None, *, background: bool = False, log=print) -> dict:
                 break
             time.sleep(0.5)
         log(f'[instance] AI 副本已启动（进程 {process.pid}）' + ('' if titled else '；窗口标题没能改好，主控接管时会再改'))
-        return process.pid
+        return {'started': True, 'pid': process.pid, 'dir': str(target)}
 
     def background_work():
         try:
@@ -425,10 +615,14 @@ def launch(game_dir=None, *, background: bool = False, log=print) -> dict:
         except (RuntimeError, OSError) as exc:
             log(f'[instance] 启动 AI 副本失败：{exc}')
 
+    # The console can report settings errors before returning a background launch.
+    with locked_write(target / PROCESS_LOCK):
+        if already_running := prepare():
+            return already_running
     if background:
         threading.Thread(target=background_work, name='celeste-instance-launch', daemon=True).start()
         return {'started': True, 'dir': str(target)}
-    return {'started': True, 'pid': work(), 'dir': str(target)}
+    return work()
 
 
 # ---------------------------------------------------------------- 主控接管前的身份核验

@@ -5,10 +5,20 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import DEFAULT, patch
 
 from orchestrator import game_instance, gamepaths
 from orchestrator.bridge_requirements import validate_bridge
+
+
+VANILLA_SETTINGS = b'\xef\xbb\xbf<Settings>\r\n  <LaunchWithFMODLiveUpdate>true</LaunchWithFMODLiveUpdate>\r\n  <!-- <LaunchWithFMODLiveUpdate>true</LaunchWithFMODLiveUpdate> -->\r\n  <LaunchInDebugMode>true</LaunchInDebugMode>\r\n</Settings>\r\n'
+EVEREST_SETTINGS = b'\xef\xbb\xbfLaunchWithFMODLiveUpdateInEverest: true # audio work\r\nDebugModeInEverest: true\r\n'
+
+
+def setUpModule():
+    setting = patch.dict(os.environ, {'EVEREST_SAVEPATH': ''})
+    setting.start()
+    unittest.addModuleCleanup(setting.stop)
 
 
 def fake_game(root: Path) -> Path:
@@ -76,6 +86,57 @@ class CreateTests(unittest.TestCase):
         made = game_instance.create('copy', self.source, self.root / 'instances/copy', log=lambda _: None)
         with self.assertRaisesRegex(ValueError, '本身就是 AI 副本'):
             game_instance.create('again', made['dir'], self.root / 'instances/again', log=lambda _: None)
+
+    def test_creation_turns_off_both_live_update_settings_in_the_copy(self):
+        source_saves = self.source / 'Saves'
+        vanilla = source_saves / 'settings.celeste'
+        everest = source_saves / 'modsettings-Everest.celeste'
+        vanilla.write_bytes(VANILLA_SETTINGS)
+        everest.write_bytes(EVEREST_SETTINGS)
+        marker = game_instance.create('ai', self.source, self.root / 'instance', log=lambda _: None)
+        saves = Path(marker['dir']) / 'Saves'
+        self.assertEqual((saves / vanilla.name).read_bytes(), VANILLA_SETTINGS.replace(b'>true<', b'>false<', 1))
+        self.assertEqual((saves / everest.name).read_bytes(), EVEREST_SETTINGS.replace(b': true', b': false', 1))
+        self.assertEqual(vanilla.read_bytes(), VANILLA_SETTINGS)
+        self.assertEqual(everest.read_bytes(), EVEREST_SETTINGS)
+
+    def test_creation_can_retry_after_an_unreadable_setting(self):
+        everest = self.source / 'Saves/modsettings-Everest.celeste'
+        everest.write_bytes(b'LaunchWithFMODLiveUpdateInEverest: [')
+        target = self.root / 'instance'
+        target.mkdir()
+        with self.assertRaisesRegex(RuntimeError, '无法读取 Everest YAML'):
+            game_instance.create('ai', self.source, target, log=lambda _: None)
+        self.assertEqual(list(target.iterdir()), [])
+        everest.write_bytes(EVEREST_SETTINGS)
+        marker = game_instance.create('ai', self.source, target, log=lambda _: None)
+        self.assertEqual(Path(marker['dir']), target.resolve())
+
+    def test_creation_does_not_inherit_shared_everest_paths(self):
+        target = self.root / 'instance'
+        (self.source / 'EverestXDGFlag').touch()
+        env_file = self.source / 'everest-env.txt'
+        env_file.write_text("EVEREST_SAVEPATH!=..\n", encoding='utf-8')
+        with self.assertRaisesRegex(RuntimeError, 'EVEREST_SAVEPATH'):
+            game_instance.create('ai', self.source, target, log=lambda _: None)
+        self.assertFalse(target.exists())
+        env_file.write_text("EVEREST_LOG_FILENAME=game.log\n", encoding='utf-8')
+        game_instance.create('ai', self.source, target, log=lambda _: None)
+        self.assertFalse((target / 'EverestXDGFlag').exists())
+        self.assertEqual((target / env_file.name).read_bytes(), env_file.read_bytes())
+
+    def test_creation_copies_legacy_everest_preferences_without_other_mod_settings(self):
+        (self.source / 'Saves/modsettings-Everest.celeste').unlink()
+        legacy = self.source / 'ModSettings-OBSOLETE'
+        legacy.mkdir()
+        (legacy / 'Everest.yaml').write_bytes(EVEREST_SETTINGS)
+        (legacy / 'PrivateMod.yaml').write_text('private', encoding='utf-8')
+        target = self.root / 'instance'
+        game_instance.create('ai', self.source, target, log=lambda _: None)
+        self.assertEqual((target / 'Saves/modsettings-Everest.celeste').read_bytes(),
+                         EVEREST_SETTINGS.replace(b': true', b': false', 1))
+        self.assertEqual((legacy / 'Everest.yaml').read_bytes(), EVEREST_SETTINGS)
+        self.assertFalse((target / legacy.name).exists())
 
     def test_missing_ai_mods_are_reported(self):
         for module in ('CelesteAIRuntime', 'CelesteAIBridge'):
@@ -160,7 +221,7 @@ class LaunchTests(unittest.TestCase):
             game_instance.ensure_steam(log=lambda _: None)
         start.assert_called_once_with(['steam.exe', '-silent'])
 
-    def launch(self, poll):
+    def launch(self, poll, *, on_spawn=None, running=(), background=False):
         class Process:
             pid = 99
             returncode = 1
@@ -169,13 +230,151 @@ class LaunchTests(unittest.TestCase):
                 return poll
 
         with patch.object(game_instance.sys, 'platform', 'win32'), \
-                patch.object(game_instance, 'game_processes', return_value=[]), \
+                patch.object(game_instance, 'game_processes', return_value=list(running)), \
                 patch.object(game_instance, 'ensure_steam'), \
-                patch.object(game_instance, '_detached', return_value=Process()) as start, \
+                patch.object(game_instance, '_detached', side_effect=on_spawn, return_value=Process()) as start, \
                 patch.object(game_instance, 'apply_title', return_value=True), \
                 patch.object(game_instance.time, 'sleep'):
             self.start = start
-            return game_instance.launch(self.marker['dir'], log=lambda _: None)
+            return game_instance.launch(self.marker['dir'], background=background, log=lambda _: None)
+
+    def test_launch_updates_existing_settings_before_the_game_starts(self):
+        saves = Path(self.marker['dir']) / 'Saves'
+        vanilla = saves / 'settings.celeste'
+        everest = saves / 'modsettings-Everest.celeste'
+        vanilla.write_bytes(VANILLA_SETTINGS)
+        everest.write_bytes(EVEREST_SETTINGS)
+
+        def check_settings(*args, **kwargs):
+            self.assertEqual(vanilla.read_bytes(), VANILLA_SETTINGS.replace(b'>true<', b'>false<', 1))
+            self.assertEqual(everest.read_bytes(), EVEREST_SETTINGS.replace(b': true', b': false', 1))
+            return DEFAULT
+
+        self.assertTrue(self.launch(None, on_spawn=check_settings)['started'])
+        self.start.assert_called_once()
+        with patch('orchestrator.session_store.replace_file') as replace:
+            self.assertTrue(self.launch(None, on_spawn=check_settings)['started'])
+        replace.assert_not_called()
+
+    def test_launch_turns_off_legacy_everest_settings_only_if_they_are_used(self):
+        target = Path(self.marker['dir'])
+        modern = target / 'Saves/modsettings-Everest.celeste'
+        legacy = target / 'ModSettings/Everest.yaml'
+        legacy.parent.mkdir()
+        setting = b'LaunchWithFMODLiveUpdateInEverest: "TRUE"\nDebugModeInEverest: true\n'
+        legacy.write_bytes(setting)
+        self.assertTrue(self.launch(None)['started'])
+        self.assertEqual(legacy.read_bytes(), setting)
+        modern.unlink()
+        self.assertTrue(self.launch(None)['started'])
+        self.assertEqual(legacy.read_bytes(), setting.replace(b'"TRUE"', b'false'))
+        self.assertFalse(modern.exists())
+
+    def test_launch_understands_valid_edited_xml_and_yaml_settings(self):
+        saves = Path(self.marker['dir']) / 'Saves'
+        xml = ('<Settings><Unrelated><LaunchWithFMODLiveUpdate>true</LaunchWithFMODLiveUpdate></Unrelated>'
+               '<LaunchWithFMODLiveUpdate >tr<!-- note -->ue</LaunchWithFMODLiveUpdate></Settings>')
+        (saves / 'settings.celeste').write_bytes(xml.encode('utf-16'))
+        everest = saves / 'modsettings-Everest.celeste'
+        for text in ("  'LaunchWithFMODLiveUpdateInEverest': true\r\n  DebugModeInEverest: true\r\n",
+                     "{LaunchWithFMODLiveUpdateInEverest: true, DebugModeInEverest: true}\n"):
+            with self.subTest(text=text):
+                everest.write_bytes(text.encode('utf-8-sig'))
+                self.assertTrue(self.launch(None)['started'])
+                self.assertEqual(everest.read_bytes(), text.replace(': true', ': false', 1).encode('utf-8-sig'))
+        self.assertEqual((saves / 'settings.celeste').read_text(encoding='utf-16'),
+                         xml.replace('tr<!-- note -->ue', 'false'))
+
+    def test_launch_preserves_other_keys_after_a_multiline_everest_setting(self):
+        everest = Path(self.marker['dir']) / 'Saves/modsettings-Everest.celeste'
+        for style in ('|', '|-', '>'):
+            with self.subTest(style=style):
+                text = f'LaunchWithFMODLiveUpdateInEverest: {style} # audio\r\n  true\r\nDebugModeInEverest: true\r\n'
+                everest.write_bytes(text.encode('utf-8'))
+                self.assertTrue(self.launch(None)['started'])
+                self.assertEqual(everest.read_bytes(), text.replace('  true', '  false').encode('utf-8'))
+
+    def test_launch_handles_utf16_game_settings_without_a_bom(self):
+        vanilla = Path(self.marker['dir']) / 'Saves/settings.celeste'
+        xml = '<Settings><LaunchWithFMODLiveUpdate>true</LaunchWithFMODLiveUpdate></Settings>'
+        for encoding in ('utf-16-le', 'utf-16-be'):
+            with self.subTest(encoding=encoding):
+                vanilla.write_bytes(xml.encode(encoding))
+                self.assertTrue(self.launch(None)['started'])
+                self.assertEqual(vanilla.read_bytes(), xml.replace('>true<', '>false<').encode(encoding))
+
+    def test_launch_refuses_a_shared_everest_save_root_before_spawning(self):
+        target = Path(self.marker['dir'])
+        everest = target / 'Saves/modsettings-Everest.celeste'
+        everest.write_bytes(EVEREST_SETTINGS)
+        (target / 'everest-env.txt').write_text("'EVEREST_SAVEPATH!'= '..'\n", encoding='utf-16')
+        with self.assertRaisesRegex(RuntimeError, 'EVEREST_SAVEPATH'):
+            self.launch(None)
+        self.start.assert_not_called()
+        self.assertEqual(everest.read_bytes(), EVEREST_SETTINGS)
+
+    def test_background_launch_returns_settings_error_to_the_caller(self):
+        everest = Path(self.marker['dir']) / 'Saves/modsettings-Everest.celeste'
+        everest.write_bytes(b'LaunchWithFMODLiveUpdateInEverest: [')
+        with patch.object(game_instance.threading, 'Thread') as worker, \
+                self.assertRaisesRegex(RuntimeError, '无法读取 Everest YAML'):
+            self.launch(None, background=True)
+        worker.assert_not_called()
+        self.start.assert_not_called()
+
+    def test_launch_uses_an_existing_save_root_inside_the_instance(self):
+        target = Path(self.marker['dir'])
+        (target / 'everest-env.txt').write_text('EVEREST_SAVEPATH=profile\n', encoding='utf-8')
+        default_settings = target / 'Saves/modsettings-Everest.celeste'
+        default_settings.write_bytes(EVEREST_SETTINGS)
+        settings = target / 'profile/Saves/modsettings-Everest.celeste'
+        settings.parent.mkdir(parents=True)
+        settings.write_bytes(EVEREST_SETTINGS)
+        self.assertTrue(self.launch(None)['started'])
+        self.assertEqual(settings.read_bytes(), EVEREST_SETTINGS.replace(b': true', b': false', 1))
+        self.assertEqual(default_settings.read_bytes(), EVEREST_SETTINGS)
+
+    def test_launch_refuses_an_old_copy_that_loads_shared_everest_mods(self):
+        target = Path(self.marker['dir'])
+        (target / 'EverestXDGFlag').touch()
+        everest = target / 'Saves/modsettings-Everest.celeste'
+        everest.write_bytes(EVEREST_SETTINGS)
+        with self.assertRaisesRegex(RuntimeError, 'EverestXDGFlag'):
+            self.launch(None, background=True)
+        self.start.assert_not_called()
+        self.assertEqual(everest.read_bytes(), EVEREST_SETTINGS)
+
+    def test_failed_settings_replace_blocks_game_and_can_be_retried(self):
+        from orchestrator import session_store
+
+        saves = Path(self.marker['dir']) / 'Saves'
+        vanilla = saves / 'settings.celeste'
+        everest = saves / 'modsettings-Everest.celeste'
+        vanilla.write_bytes(VANILLA_SETTINGS)
+        everest.write_bytes(EVEREST_SETTINGS)
+        replace = session_store.replace_file
+
+        def replace_only_first(pending, destination):
+            if destination == everest:
+                raise PermissionError('settings are locked')
+            return replace(pending, destination)
+
+        with patch.object(session_store, 'replace_file', side_effect=replace_only_first), \
+                self.assertRaisesRegex(PermissionError, 'settings are locked'):
+            self.launch(None)
+        self.start.assert_not_called()
+        self.assertEqual(vanilla.read_bytes(), VANILLA_SETTINGS.replace(b'>true<', b'>false<', 1))
+        self.assertEqual(everest.read_bytes(), EVEREST_SETTINGS)
+        self.assertFalse(list(saves.glob('*.tmp')))
+        self.assertTrue(self.launch(None)['started'])
+        self.assertEqual(everest.read_bytes(), EVEREST_SETTINGS.replace(b': true', b': false', 1))
+
+    def test_running_copy_is_not_reconfigured(self):
+        everest = Path(self.marker['dir']) / 'Saves/modsettings-Everest.celeste'
+        everest.write_bytes(EVEREST_SETTINGS)
+        self.assertFalse(self.launch(None, running=[99])['started'])
+        self.start.assert_not_called()
+        self.assertEqual(everest.read_bytes(), EVEREST_SETTINGS)
 
     def registry(self, values):
         """假的 winreg：values = {(HKCU|HKLM, 程序路径): 兼容性设置}。"""

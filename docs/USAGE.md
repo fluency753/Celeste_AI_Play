@@ -190,6 +190,8 @@ agent 操作触发关卡街机或主菜单 PICO-8 入口时，在切场景及解
 
 控制台“存档与章节”页的“游戏位置”里也有「创建 AI 专用副本」「启动 AI 副本」两个按钮。
 
+创建副本和通过控制台或 `tools/game_instance.py launch` 启动副本时，会关闭副本的原版与 Everest **FMOD Live Update**，给个人游戏保留音频实时调试端口。已有副本在下次通过这些入口启动时生效。已有副本若启用了 `EverestXDGFlag` 的共享 Mod 目录，或将 `EVEREST_SAVEPATH` 指向副本外，控制台会显示相关配置错误。首次升级到此版本时，在项目虚拟环境中运行 `python -m pip install -r requirements.txt`。
+
 - **复制什么**：游戏本体（约 2～3 GB）；Mods 里只放 `CelesteAIRuntime` 与 `CelesteAIBridge`；Saves 从空开始，只把 `settings.celeste` 与 `modsettings-Everest.celeste` 作为初始设置复制一份。你的存档、个人 Mod、日志与备份都不复制，源安装的文件一律不改。之后副本有自己的存档、设置、Mod 环境和桥接连接；在副本里新建 AI 用的存档（`--create-save`）。
 - **已有的 AI 存档**：要在副本里接着用个人安装里的存档，关掉两边的游戏后运行 `tools\game_instance.py copy-saves 7 8`（存档槽号，游戏里第一个存档是 0），把这些槽的存档连同 Everest 的 `<槽>-modsave-*` 等文件原样复制进副本。只读个人安装；副本里已有同号存档槽时拒绝，不覆盖副本的进度。之后进度只写副本，不回写个人存档。
 - **Steam**：Steam 版《蔚蓝》启动时必须连上正在运行的 Steam。副本的 `steam_appid.txt` 默认写 480（Valve 公开的 Spacewar 测试程序），Steam 把副本当成 Spacewar：你仍能从 Steam 正常启动自己的《蔚蓝》，AI 也不会给你的账号解锁《蔚蓝》成就。写 504230（`create --steam-appid 504230`）时 Steam 会认为《蔚蓝》已在运行，就不能再从 Steam 启动个人的游戏。
