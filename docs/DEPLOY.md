@@ -167,7 +167,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-依赖：`mcp`（游戏工具服务）、`pillow`（截图放大、MOD 形式 HUD 的绘制）、`uvicorn`（本机 HTTP 服务）、`pywebview`（HUD 窗口）、`numpy`（规划回放、纯享版）。
+依赖：`mcp`（游戏工具服务）、`pillow`（截图放大、MOD 形式 HUD 的绘制）、`uvicorn`（本机 HTTP 服务）、`pywebview`（HUD 窗口）、`numpy`（规划回放、纯享版）、`PyYAML`（创建、启动 AI 副本时读写副本的 Everest 设置）。
 
 ### 4.4 预编译组件与源码编译
 

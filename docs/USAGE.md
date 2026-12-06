@@ -65,7 +65,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-之后所有 `python` 命令都可以用 `.\.venv\Scripts\python.exe` 代替，或先执行 `.\.venv\Scripts\Activate.ps1` 激活虚拟环境。依赖见 `requirements.txt`：`mcp`（游戏工具服务）、`pillow`（截图放大、游戏内 HUD 的绘制）、`uvicorn`（本机 HTTP 服务）、`numpy`（规划回放挑选路线）、`pywebview`（网页 HUD 的独立窗口，只在 Windows 上安装）。
+之后所有 `python` 命令都可以用 `.\.venv\Scripts\python.exe` 代替，或先执行 `.\.venv\Scripts\Activate.ps1` 激活虚拟环境。依赖见 `requirements.txt`：`mcp`（游戏工具服务）、`pillow`（截图放大、游戏内 HUD 的绘制）、`uvicorn`（本机 HTTP 服务）、`numpy`（规划回放挑选路线）、`pywebview`（网页 HUD 的独立窗口，只在 Windows 上安装）、`PyYAML`（创建、启动 AI 副本时读写副本的 Everest 设置）。
 
 ### 2.3 安装 Docker Desktop
 
