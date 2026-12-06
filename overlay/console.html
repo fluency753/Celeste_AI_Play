@@ -2732,7 +2732,7 @@ function renderChapterPlan(c, plan) {
 
 async function sendControl(kind, text = "") {
   if (!ui.controlRun) return toast("还没有连上这次运行", true);
-  try { await postJSON("/api/control", { run: ui.controlRun, kind, text }); await refreshRun(); }
+  try { await postJSON("/api/control", { run: ui.controlRun, kind, text, chat_only: Boolean(ui.control?.chat_only) }); await refreshRun(); }
   catch (e) { toast(e.message, true); }
 }
 
@@ -2764,7 +2764,7 @@ async function sendMessage(event) {
   const text = $("message").value.trim();
   if (!text) return;
   $("send").disabled = true;
-  try { await postJSON("/api/control", { run: ui.controlRun, kind: "message", text }); $("message").value = ""; toast("已发给智能体。"); }
+  try { await postJSON("/api/control", { run: ui.controlRun, kind: "message", text, chat_only: Boolean(ui.control?.chat_only) }); $("message").value = ""; toast("已发给智能体。"); }
   catch (e) { toast(e.message, true); }
   finally { renderControls(); refreshFeed(); }
 }

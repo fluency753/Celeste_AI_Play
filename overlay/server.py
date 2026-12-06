@@ -449,15 +449,19 @@ def make_handler(pinned: Path | None):
                     from orchestrator.background import launch
                     with _wake_lock:
                         if not can_wake(directory):
-                            raise ValueError("本次试玩尚未完成，不能唤起结束后的聊天")
+                            raise ValueError("当前运行尚未进入可唤起聊天的状态")
                         if not control.snapshot()["connected"] and not waking(directory):
                             host, status = launch(["--run", str(directory)], service="chat")
                             (directory / "chat_host.json").write_text(json.dumps({
                                 "directory": str(host), "wall": time.time()}), encoding="utf-8")
                     self._send(200, b'{"waking":true}', "application/json")
                     return
-                if not control.snapshot()["connected"]:
+                connection = control.snapshot()
+                if not connection["connected"]:
                     raise ValueError("主控未连接，消息尚未发送")
+                connected_mode = data.get('chat_only', bool(connection.get('chat_only')))
+                if type(connected_mode) is not bool:
+                    raise ValueError('主控连接模式须为布尔值')
                 if data.get('kind') == 'effort':
                     if not control.snapshot().get('effort_control'):
                         raise ValueError('当前主控还不支持手动推理强度，请更新主控后重试')
@@ -494,7 +498,8 @@ def make_handler(pinned: Path | None):
                     raise ValueError("当前没有进行中的地图任务")
                 if data.get("kind") == "chapters" and not control.snapshot().get("chapters_control"):
                     raise ValueError("这次运行不能在运行中改章节（已经结束，或主控版本较旧）")
-                ident = control.enqueue(data.get("kind"), data.get("text", ""))
+                ident = control.enqueue(data.get("kind"), data.get("text", ""),
+                                        connected_mode=connected_mode)
                 self._send(200, json.dumps({"id": ident}).encode(), "application/json")
             except (ValueError, TypeError, RuntimeError, OSError) as exc:
                 self._send(400, json.dumps({"error": str(exc)}, ensure_ascii=False).encode("utf-8"), "application/json")

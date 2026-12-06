@@ -7,9 +7,10 @@ from contextlib import asynccontextmanager
 from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 from orchestrator.chat import can_wake, can_wake_frozen, chat
+from orchestrator.control import RunControl
 from orchestrator.map_task import validate_task
 from orchestrator.prompt_guide import guide_document
 from calibration.isolation import generated_dirs_fixture
@@ -34,9 +35,21 @@ class ChatFrozenTests(unittest.TestCase):
 
     def test_interrupted_frozen_run_can_chat(self):
         with tempfile.TemporaryDirectory() as folder:
-            run = make_run(folder, completed=False, user_stopped=False, game_released=False)
+            run = make_run(folder, status='stopped', completed=False, user_stopped=False,
+                           game_released=False, retained_for_resume=True)
             self.assertTrue(can_wake_frozen(run))
             self.assertFalse(can_wake(run))       # 会话管理仍不允许
+
+    def test_stopped_run_retained_for_resume_does_not_enable_hud_wake(self):
+        with tempfile.TemporaryDirectory() as folder:
+            run = make_run(folder, status='stopped', completed=False, user_stopped=False,
+                           game_released=True, retained_for_resume=True)
+            self.assertFalse(can_wake(run))
+
+    def test_controller_error_without_completion_does_not_enable_hud_wake(self):
+        with tempfile.TemporaryDirectory() as folder:
+            run = make_run(folder, status='stopped', game_released=True, error='bridge failure')
+            self.assertFalse(can_wake(run))
 
     def test_released_or_completed_runs_are_not_frozen(self):
         for summary in ({"completed": False, "user_stopped": False, "game_released": True},
@@ -69,17 +82,29 @@ class ChatFrozenTests(unittest.TestCase):
 
     def test_map_task_restores_the_original_session_in_chat_only_mode(self):
         task = validate_task({'goals': [{'map': {'sid': 'Collab/Lobby/Map', 'mode': 0}, 'kind': 'clear'}]})
-        run_agent = AsyncMock()
         attached = []
+        observed_queues = []
 
         @asynccontextmanager
         async def fake_host(cfg, directory, metrics, container, **options):
             attached.append((cfg, options))
+
+            async def run_agent():
+                observed_queues.append(RunControl(directory).pending())
+
             yield SimpleNamespace(run=run_agent)
 
-        for engine, completed in product(('codex', 'claude'), (True, False)):
-            with self.subTest(engine=engine, completed=completed), tempfile.TemporaryDirectory() as folder:
-                directory = make_run(folder, completed=completed, game_released=completed)
+        endings = (('done', True, True), (None, True, None), ('stopped', False, False), ('stopped', False, True))
+        for engine, (status, completed, released) in product(('codex', 'claude'), endings):
+            with self.subTest(engine=engine, completed=completed, released=released), tempfile.TemporaryDirectory() as folder:
+                control = RunControl(Path(folder))
+                queued = control.enqueue('message', '原主控尚未处理')
+                waiting = control.enqueue('note', '原模型尚未接收')
+                control.mark(waiting, 'waiting', '等待提交')
+                summary = {'completed': completed}
+                if status is not None:
+                    summary.update(status=status, game_released=released, retained_for_resume=not released)
+                directory = make_run(folder, **summary)
                 state = {'engine': engine, 'agent': 'map-test', 'model': 'gpt-6.2-sol' if engine == 'codex' else 'opus',
                          'effort': 'medium',
                          'session_id': 'existing-session', 'play_scope': 'map_task', 'completion_policy': 'stop',
@@ -101,7 +126,14 @@ class ChatFrozenTests(unittest.TestCase):
                 self.assertIn(task_section, chat_guide['omitted_task_sections'])
                 self.assertNotIn('Collab/Lobby/Map', chat_guide['documents']['guide.md'])
                 self.assertEqual(json.loads(state_path.read_text(encoding='utf-8')), state)
-        self.assertEqual(run_agent.await_count, 4)
+                statuses = {row['id']: row['status'] for row in control.snapshot()['actions']}
+                if released is not False:
+                    self.assertEqual(observed_queues[-1], [])
+                    self.assertEqual(statuses, {queued: 'error', waiting: 'error'})
+                else:
+                    self.assertEqual([row['id'] for row in observed_queues[-1]], [queued])
+                    self.assertEqual(statuses, {queued: 'queued', waiting: 'waiting'})
+        self.assertEqual(len(observed_queues), 8)
 
 
 if __name__ == "__main__":

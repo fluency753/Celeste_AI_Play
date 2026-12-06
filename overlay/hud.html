@@ -1167,7 +1167,7 @@ async function sendControl(kind, text='', onAccepted=null) {
   controlError = '';
   try {
     const response = await fetch(CONTROL_URL, {method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({run:controlData.run,kind,text})});
+      body:JSON.stringify({run:controlData.run,kind,text,chat_only:Boolean(controlData.control?.chat_only)})});
     const result = await response.json();
     if (!response.ok) throw Error(result.error || '提交失败');
     if(onAccepted) onAccepted(result);

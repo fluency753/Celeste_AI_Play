@@ -1,4 +1,4 @@
-"""通关后按需唤起原 agent 会话，仅聊天，不建立游戏桥接或录制连接。
+"""试玩结束后按需唤起原 agent 会话，仅聊天，不建立游戏桥接或录制连接。
 
 具备工作区工具通道时，始终可以读写文件和运行程序，不需要 --allow-programs。
 --allow-programs 保留为兼容参数。--sim：Claude 执行器挂载只读模拟器（/sim），以保存快照做离线验证，仍不连接游戏；
@@ -23,6 +23,14 @@ from .session_store import load_json, write_json
 from . import run_log
 
 
+def _can_wake_after_play(summary):
+    return (summary.get("completed") is True or summary.get("user_stopped") is True
+            or (summary.get("parked") is True and summary.get("game_released") is True)
+            or (summary.get("status") in ("done", "stopped") and summary.get("game_released") is True
+                and not summary.get("retained_for_resume") and not summary.get("error"))
+            or bool((summary.get("goal") or {}).get("completion_report")))
+
+
 def can_wake(directory, *, state=None):
     if directory is None:
         return False
@@ -38,10 +46,7 @@ def can_wake(directory, *, state=None):
                     and preparation.get("kb_study", {}).get("complete") is True
                     and not preparation.get("quick_check") and preparation.get("success") is not False)
         summary = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
-        return bool(state.get("session_id")) and (
-            summary.get("completed") is True or summary.get("user_stopped") is True
-            or (summary.get("parked") is True and summary.get("game_released") is True)
-            or bool((summary.get("goal") or {}).get("completion_report")))
+        return bool(state.get("session_id")) and _can_wake_after_play(summary)
     except (OSError, ValueError):
         return False
 
@@ -118,7 +123,7 @@ async def chat(directory, name_request=None, allow_programs=False, sim=False, fr
     if name_request and fresh_session:
         raise ValueError('存档命名不开接班会话')
     if not (can_wake(directory) or (not name_request and can_wake_frozen(directory))):
-        raise ValueError("只能唤起已准备、已完成试玩，或中断后保持冻结的会话")
+        raise ValueError("只能唤起已准备、试玩已结束，或中断后保持冻结的会话")
     if fresh_session:
         directory = successor_run(directory)
     run_log.attach(directory)
@@ -151,7 +156,14 @@ async def chat(directory, name_request=None, allow_programs=False, sim=False, fr
     cfg.autocompact = state.get("autocompact") or None    # 原运行显式设的压缩窗口（没设过的按模型档案等取默认）
     runtime(cfg.engine).token(cfg)
     from .control import RunControl
-    cfg.cutscene_mode=RunControl(directory).cutscene_preference() or state.get('cutscene_mode','auto')
+    control = RunControl(directory)
+    if state.get('session_kind') != 'ready':
+        summary_path = directory / 'summary.json'
+        summary = load_json(summary_path)
+        if (summary.get('game_released') is not False and not summary.get('retained_for_resume')
+                and _can_wake_after_play(summary)):
+            control.close_play_queue_for_chat(summary.get('written_wall') or summary_path.stat().st_mtime)
+    cfg.cutscene_mode=control.cutscene_preference() or state.get('cutscene_mode','auto')
     cfg.sim, cfg.live, cfg.chapters = bool(sim), True, []   # 只有 Claude 能走到这里带 sim：挂 /sim
     if name_request:
         cfg.max_minutes = 3

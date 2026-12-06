@@ -269,7 +269,7 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         self.runner.control.heartbeat(stopped=True,fast_pending=True,fast=False)
         self.assertFalse(self.runner.control.snapshot()['fast_pending'])
 
-    def test_wake_requires_completed_native_run(self):
+    def test_wake_requires_finished_native_run(self):
         from orchestrator.chat import can_wake
         self.assertFalse(can_wake(self.root))
         (self.root / "run_state.json").write_text(json.dumps({"engine":"codex", "session_id":"thread"}), encoding='utf-8')
@@ -277,6 +277,81 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(can_wake(self.root))
         (self.root / "summary.json").write_text(json.dumps({"completed":True}), encoding='utf-8')
         self.assertTrue(can_wake(self.root))
+
+    def test_hud_can_wake_after_wall_budget_expires(self):
+        (self.root / 'run_state.json').write_text(json.dumps({'engine': 'codex', 'session_id': 'thread'}), encoding='utf-8')
+        (self.root / 'summary.json').write_text(json.dumps({
+            'status': 'stopped', 'completed': False, 'user_stopped': False, 'game_released': True,
+            'retained_for_resume': False, 'wall_budget_remaining_s': 0,
+        }), encoding='utf-8')
+        http = ThreadingHTTPServer(('127.0.0.1', 0), make_handler(self.root))
+        thread = threading.Thread(target=http.serve_forever, daemon=True)
+        thread.start()
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        url = f'http://127.0.0.1:{http.server_port}/api/control'
+        try:
+            with opener.open(url) as response:
+                state = json.load(response)
+            self.assertFalse(state['control']['connected'])
+            self.assertTrue(state['can_wake'])
+            post = urllib.request.Request(url, data=json.dumps({'run': str(self.root), 'kind': 'wake'}).encode(),
+                                          headers={'Content-Type': 'application/json'})
+            with patch('orchestrator.background.launch', return_value=(self.root / 'chat-host', {})) as launch:
+                with opener.open(post) as response:
+                    self.assertEqual(json.load(response), {'waking': True})
+            launch.assert_called_once_with(['--run', str(self.root)], service='chat')
+            control = RunControl(self.root)
+            self.assertEqual(control.pending(), [])
+            control.heartbeat(chat_only=True)
+            post = urllib.request.Request(url, data=json.dumps({
+                'run': str(self.root), 'kind': 'message', 'text': '试玩时发送', 'chat_only': False,
+            }).encode(), headers={'Content-Type': 'application/json'})
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                opener.open(post)
+            with error.exception as rejection:
+                self.assertEqual(rejection.code, 400)
+                self.assertIn('主控连接已变化', json.load(rejection)['error'])
+            post = urllib.request.Request(url, data=json.dumps({
+                'run': str(self.root), 'kind': 'message', 'text': '你好', 'chat_only': True,
+            }).encode(), headers={'Content-Type': 'application/json'})
+            with opener.open(post) as response:
+                message_id = json.load(response)['id']
+            self.assertEqual([(row['id'], row['text']) for row in control.pending()], [(message_id, '你好')])
+        finally:
+            http.shutdown()
+            http.server_close()
+            thread.join()
+
+    def test_late_hud_send_cannot_cross_from_play_into_chat(self):
+        sender = RunControl(self.root)
+        controller = RunControl(self.root)
+        controller.heartbeat(chat_only=False)
+        play_mode = sender.snapshot()['chat_only']
+        controller.heartbeat(stopped=True)
+        with self.assertRaisesRegex(ValueError, '主控连接已变化'):
+            sender.enqueue('message', '试玩期间发出的消息', connected_mode=play_mode)
+        controller.heartbeat(chat_only=True)
+        with self.assertRaisesRegex(ValueError, '主控连接已变化'):
+            sender.enqueue('message', '试玩期间发出的消息', connected_mode=play_mode)
+        self.assertEqual(sender.pending(), [])
+
+    def test_repeated_chat_attachment_preserves_messages_for_chat(self):
+        control = RunControl(self.root)
+        with patch('orchestrator.control.time.time', return_value=100):
+            old_message = control.enqueue('message', '未送达的试玩消息')
+        finished_wall = 110
+        with patch('orchestrator.control.time.time', return_value=120):
+            control.heartbeat(chat_only=True)
+            message = control.enqueue('message', '新的聊天消息', connected_mode=True)
+        with self.assertRaisesRegex(ValueError, '主控仍在线'):
+            with patch('orchestrator.control.time.time', return_value=121):
+                control.close_play_queue_for_chat(finished_wall)
+        self.assertEqual([row['id'] for row in control.pending()], [old_message, message])
+        control.heartbeat(stopped=True)
+        control.close_play_queue_for_chat(finished_wall)
+        self.assertEqual([row['id'] for row in control.pending()], [message])
+        control.close_play_queue_for_chat(finished_wall + 20)  # 维护可能重新写入结束摘要。
+        self.assertEqual([row['id'] for row in control.pending()], [message])
 
     def test_server_rejects_wrong_run_and_cross_site_posts(self):
         control = RunControl(self.root)
