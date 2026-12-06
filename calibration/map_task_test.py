@@ -3,6 +3,8 @@ import json
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
@@ -185,7 +187,9 @@ class MapTaskTest(unittest.TestCase):
     def test_map_task_prompt_builds_and_explains_level_set_switching(self):
         import itertools
         from orchestrator.config import RunConfig
+        from orchestrator.prompt_guide import guide_document
         from orchestrator.prompting import play_prompt
+        from orchestrator.run import restore_task_flags
 
         def prompt(**extra):
             cfg = RunConfig(agent='fixture', save='fixture', model='opus')
@@ -205,6 +209,12 @@ class MapTaskTest(unittest.TestCase):
                 plain = prompt(mode=mode, engine=engine)
                 self.assertNotIn(hint, plain)
                 self.assertNotIn('申请范围外地图', plain)
+                cfg = RunConfig(agent='fixture', save='fixture', model='opus', engine=engine,
+                                mode=mode, map_task=task, play_scope='map_task', cutscene_mode='agent')
+                flags = restore_task_flags(cfg, previous={'state': {'map_task': task}})
+                resumed = guide_document(cfg, include_task=flags['include_task'])
+                self.assertIn(hint, resumed['documents']['guide.md'])
+                self.assertIn(MAP_B['sid'], resumed['documents']['guide.md'])
 
     def test_console_launch_to_run_config_without_legacy_target(self):
         spec = {'goals': [goal('clear', MAP_B)]}
@@ -217,6 +227,7 @@ class MapTaskTest(unittest.TestCase):
             cfg, _ = parse_args()
         self.assertEqual(cfg.map_task, json.loads(argv[argv.index('--map-task') + 1]))
         self.assertEqual(cfg.play_scope, 'map_task')
+        self.assertEqual(cfg.completion_policy, 'stop')
         self.assertEqual(cfg.cutscene_mode, 'agent')
         self.assertEqual(cfg.action_permissions, {'restart_chapter': True, 'return_to_map': True, 'save_quit': False})
 
@@ -226,6 +237,31 @@ class MapTaskTest(unittest.TestCase):
         with patch.object(sys, 'argv', ['orchestrator.run', *build(options)]):
             overridden, _ = parse_args()
         self.assertEqual(overridden.action_permissions, {'restart_chapter': True, **options['action_permissions']})
+
+        error = StringIO()
+        with patch.object(sys, 'argv', ['orchestrator.run', *argv, '--completion-policy', 'continue']), \
+             redirect_stderr(error), self.assertRaises(SystemExit):
+            parse_args()
+        self.assertIn('地图任务须在全部目标达成后结束试玩', error.getvalue())
+
+    def test_resume_requires_the_saved_map_task(self):
+        task = validate_task({'goals': [goal('clear', MAP_B)]})
+        state = {'agent': 'fixture', 'save': 'fixture', 'save_slot': 4, 'engine': 'codex', 'sim': False,
+                 'mode': 'explore', 'play_scope': 'map_task', 'cutscene_mode': 'agent'}
+        with tempfile.TemporaryDirectory() as folder:
+            argv = ['orchestrator.run', '--agent', 'fixture', '--save', 'fixture', '--resume', folder, '--no-agent']
+            previous = {'state': {**state, 'map_task': task}, 'metrics': {}, 'dir': Path(folder)}
+            with patch.object(sys, 'argv', argv), patch('orchestrator.run.load_previous', return_value=previous):
+                cfg, _ = parse_args()
+                self.assertEqual(cfg.map_task, task)
+                for damaged, message in (({}, '地图任务须提供 goals'),
+                                         ({'map_task': None}, '地图任务须提供 goals'),
+                                         ({'map_task': {}}, '须选 1～100 个顺序地图目标')):
+                    previous['state'] = {**state, **damaged}
+                    error = StringIO()
+                    with self.subTest(damaged=damaged), redirect_stderr(error), self.assertRaises(SystemExit):
+                        parse_args()
+                    self.assertIn(message, error.getvalue())
 
 
 class MapTaskRecoveryTests(unittest.IsolatedAsyncioTestCase):

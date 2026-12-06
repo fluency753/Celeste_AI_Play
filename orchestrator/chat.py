@@ -164,7 +164,8 @@ async def chat(directory, name_request=None, allow_programs=False, sim=False, fr
     metrics.restore(previous, str(directory))
     try:
         async with host_runner(cfg, directory, metrics, container, session_id=state['session_id'],
-                               resume=not pending, chat_only=True, naming_only=bool(name_request)) as runner:
+                               resume=not pending, chat_only=True, naming_only=bool(name_request),
+                               include_task=cfg.map_task is None) as runner:
             runner.ready_to_play = state.get('session_kind') == 'ready'
             if name_request:
                 from .save_naming import name_prompt

@@ -3,9 +3,15 @@ import asyncio
 import json
 import tempfile
 import unittest
+from contextlib import asynccontextmanager
+from itertools import product
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 from orchestrator.chat import can_wake, can_wake_frozen, chat
+from orchestrator.map_task import validate_task
+from orchestrator.prompt_guide import guide_document
 from calibration.isolation import generated_dirs_fixture
 
 setUpModule, tearDownModule = generated_dirs_fixture()  # never write real workspaces/ or local/kb_views/
@@ -61,6 +67,42 @@ class ChatFrozenTests(unittest.TestCase):
                 asyncio.run(chat(run, allow_programs=True))
             self.assertIn("中断后保持冻结", str(caught.exception))
 
+    def test_map_task_restores_the_original_session_in_chat_only_mode(self):
+        task = validate_task({'goals': [{'map': {'sid': 'Collab/Lobby/Map', 'mode': 0}, 'kind': 'clear'}]})
+        run_agent = AsyncMock()
+        attached = []
+
+        @asynccontextmanager
+        async def fake_host(cfg, directory, metrics, container, **options):
+            attached.append((cfg, options))
+            yield SimpleNamespace(run=run_agent)
+
+        for engine, completed in product(('codex', 'claude'), (True, False)):
+            with self.subTest(engine=engine, completed=completed), tempfile.TemporaryDirectory() as folder:
+                directory = make_run(folder, completed=completed, game_released=completed)
+                state = {'engine': engine, 'agent': 'map-test', 'model': 'gpt-6.2-sol' if engine == 'codex' else 'opus',
+                         'effort': 'medium',
+                         'session_id': 'existing-session', 'play_scope': 'map_task', 'completion_policy': 'stop',
+                         'cutscene_mode': 'agent', 'map_task': task}
+                state_path = directory / 'run_state.json'
+                state_path.write_text(json.dumps(state), encoding='utf-8')
+                (directory / 'metrics.json').write_text('{}', encoding='utf-8')
+                with patch('orchestrator.chat.host_runner', fake_host), \
+                     patch('orchestrator.chat.ensure_container', return_value='isolated-container'), \
+                     patch('orchestrator.runtimes.Runtime.token', return_value='t'):
+                    asyncio.run(chat(directory))
+                cfg, options = attached[-1]
+                self.assertEqual((cfg.play_scope, cfg.completion_policy, cfg.map_task), ('map_task', 'stop', task))
+                self.assertEqual(options, {'session_id': 'existing-session', 'resume': True,
+                                           'chat_only': True, 'naming_only': False, 'include_task': False})
+                task_section = '运行时地图任务:1'
+                self.assertIn(task_section, {section['id'] for section in guide_document(cfg)['sections']})
+                chat_guide = guide_document(cfg, include_task=options['include_task'])
+                self.assertIn(task_section, chat_guide['omitted_task_sections'])
+                self.assertNotIn('Collab/Lobby/Map', chat_guide['documents']['guide.md'])
+                self.assertEqual(json.loads(state_path.read_text(encoding='utf-8')), state)
+        self.assertEqual(run_agent.await_count, 4)
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -102,9 +144,6 @@ class SuccessorSessionTests(unittest.TestCase):
             self.assertNotEqual(successor_run(run), new)          # 同一秒再开一次也不覆盖
 
     def test_fresh_chat_starts_a_new_session_then_resumes_it(self):
-        from contextlib import asynccontextmanager
-        from types import SimpleNamespace
-        from unittest.mock import patch
         calls, configs = [], []
 
         @asynccontextmanager

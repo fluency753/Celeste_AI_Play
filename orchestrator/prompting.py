@@ -513,6 +513,7 @@ TASK_SECTION_LABELS = {
     'speedrun_chapters': '本次的章节（多章时自动加）',
     'explore_segments': '本次指定范围（按段通关时自动加）',
     'explore_chapters': '本次指定章节（自动加）',
+    'map_task': '运行时地图任务',
 }
 
 
@@ -660,14 +661,14 @@ def prompt_parts(cfg) -> list[PromptPart]:
     else:
         parts = _speedrun_parts(cfg)
     if map_task := getattr(cfg, 'map_task', None):
-        parts.append(PromptPart('运行时地图任务',
+        parts.append(_task_part('map_task',
                                 '按顺序完成地图目标，只在获准范围内使用游戏原生菜单、入口与触发器。'
                                 '以实际 SID 和 mode 核对目的地，菜单预选和存档历史不算验收。'
                                 '主控根据入场、到房或完成事件核验。完成结算、片尾和正常返回，按需要继续下一个目标。'
                                 '需要进入范围外地图时，用 request_map_entry 申请对应 SID 和 mode，并等待用户批准。'
                                 '选章界面里 L/R 在当前地图集内选章，U/D 切换到上一个或下一个地图集（Everest 的地图集切换）；'
                                 'collab 的投稿图通常不在选章界面单独列出，要从所属大厅进入。'
-                                '任务配置 ' + json.dumps(map_task, ensure_ascii=False), None, '\n\n'))
+                                '任务配置 ' + json.dumps(map_task, ensure_ascii=False), '\n\n'))
     if (target_ticks := getattr(cfg, 'speedrun_target_ticks', None)) is not None:
         from .speedrun_goal import target_seconds_text
         recording_requirement = ''

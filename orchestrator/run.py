@@ -349,25 +349,30 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
         value=getattr(args,key)
         setattr(cfg,key, value if value is not None else previous['state'].get(key,False) if previous else default)
     from .action_policy import ActionPermissions, configure, permissions_from_state
-    cfg.play_scope=args.scope or (previous['state'].get('play_scope','chapter') if previous else 'chapter')
+    saved_scope = previous['state'].get('play_scope', 'chapter') if previous else 'chapter'
+    cfg.play_scope = args.scope or saved_scope
     saved_task = previous['state'].get('map_task') if previous else None
-    if args.map_task or saved_task:
+    if args.map_task is not None or saved_task is not None or saved_scope == 'map_task':
         from .map_task import validate_task
         try:
-            cfg.map_task = validate_task(json.loads(args.map_task) if args.map_task else saved_task)
+            cfg.map_task = validate_task(json.loads(args.map_task) if args.map_task is not None else saved_task)
         except ValueError as exc:
             ap.error(str(exc))
         if previous and saved_task != cfg.map_task:
             ap.error('地图任务续跑须沿用原任务')
         if (args.scope or args.chapter is not None or args.chapters or args.segments or args.create_save
                 or args.allow_detour or args.cutscene_mode == 'auto' or args.goal or args.goal_file
-                or args.speedrun_target_ticks is not None or args.completion_policy == 'continue'):
+                or args.speedrun_target_ticks is not None):
             ap.error('地图任务使用独立范围与条件，导航与剧情由智能体自理')
         cfg.play_scope = 'map_task'
-    choosing_visited = cfg.play_scope == 'visited' and (not previous or previous['state'].get('play_scope') != 'visited')
+    choosing_visited = cfg.play_scope == 'visited' and saved_scope != 'visited'
     from .play_scope import completion_policy
-    cfg.completion_policy = completion_policy("chapter" if cfg.map_task else cfg.play_scope, args.completion_policy if args.completion_policy is not None else
-        previous['state'].get('completion_policy') if previous and not choosing_visited else None)
+    saved_policy = previous['state'].get('completion_policy') if previous and not choosing_visited else None
+    try:
+        cfg.completion_policy = completion_policy(
+            cfg.play_scope, args.completion_policy if args.completion_policy is not None else saved_policy)
+    except ValueError as exc:
+        ap.error(str(exc))
     permissions = ActionPermissions()
     if previous:
         from .control import RunControl
@@ -1862,9 +1867,10 @@ def publish_user_note(run_dir: Path, text: str | None) -> None:
 
 def restore_task_flags(cfg, previous, initial_goal=None) -> dict:
     """恢复试玩时规则里是否带任务目标、开场是否重述已登记目标。省略只用于 Codex（运行说明、配置 targets、
-    指南补读与已登记目标都从会话和工作区记录恢复）；Claude 续跑照旧带上，与原来相同。首次开局和用户新登记的目标两者都带。"""
+    指南补读与已登记目标都从会话和工作区记录恢复）；Claude 续跑照旧带上。地图任务的完整顺序通过指南交付，
+    正式续跑仍提供这一节。首次开局和用户新登记的目标两者都带。"""
     codex = getattr(cfg, 'engine', 'claude') == 'codex'
-    return {'include_task': previous is None or not codex,
+    return {'include_task': previous is None or not codex or getattr(cfg, 'map_task', None) is not None,
             'announce_goal': previous is None or initial_goal is not None or not codex}
 
 
