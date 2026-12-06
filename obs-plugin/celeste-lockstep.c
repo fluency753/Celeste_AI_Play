@@ -2,7 +2,7 @@
  * Celeste AI 锁步录制插件（OBS 32，Windows x64）
  *
  * 1. 锁步：录制期间，OBS 每个视频节拍（tick 回调，渲染这一帧之前）向桥接 Mod 的时钟端口发一个令牌，
- *    等桥接推进一帧并把它呈现到屏幕（最多等 WAIT_MS 毫秒），这一帧渲染时就采到了这个游戏帧。
+ *    等桥接推进一帧并把它呈现到屏幕，再合成这一拍的画面。独立游戏音频给游戏更多时间完成逐帧混音。
  * 2. 只录游玩帧：插件自带一个原始画面输出（celeste_gameplay_output），只把"刚采到一个新游戏帧"的视频帧
  *    交给 ffmpeg 编码；每个保留的视频帧配上同一时段（加音频偏移）的 1/fps 秒音频，写进 WAV，结束时合成 MP4。
  *    思考期间、桥接空闲时的视频帧都不写，所以成片的帧数等于游玩帧数。
@@ -15,6 +15,8 @@
  *   桥接 → 插件：F <id> <帧号> <章节计时>（这一帧已呈现）  N <id>（没有要推进的帧）  R <json>（录制指令）
  */
 #include <obs-module.h>
+#include <sys/stat.h>
+#include <util/platform.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -29,7 +31,9 @@ OBS_DECLARE_MODULE()
 #define PLUGIN "celeste-lockstep"
 static int clock_port = 47776;
 static char audio_mapping_name[64];
-#define WAIT_MS 10
+#define OBS_MIX_WAIT_MS 10
+#define GAME_NRT_WAIT_MS 17
+#define NS_PER_MS 1000000ULL
 #define KEEP_RING 1024
 #define AUDIO_RING_SECONDS 6
 /* 声音对齐：录制（锁步）时桥接在游戏停住后的第一个节拍就暂停全部声音、推进前恢复，所以每段动作开头的声音都是
@@ -52,6 +56,7 @@ static struct {
 	volatile LONG lockstep;
 	volatile LONG stopping;
 	HANDLE net_thread;
+	DWORD wait_ms;
 	/* 令牌 */
 	long long next_id;
 	long long outstanding;
@@ -208,12 +213,14 @@ static void on_tick(void *param, float seconds)
 		send_line("T %lld", g.outstanding);
 		EnterCriticalSection(&g.lock);
 	}
-	ULONGLONG deadline = GetTickCount64() + WAIT_MS;
+	uint64_t deadline = os_gettime_ns() + g.wait_ms * NS_PER_MS;
 	while (!(g.reply_kind && g.reply_id == g.outstanding) && g.connected) {
-		ULONGLONG now = GetTickCount64();
+		uint64_t now = os_gettime_ns();
 		if (now >= deadline)
 			break;
-		SleepConditionVariableCS(&g.reply_cv, &g.lock, (DWORD)(deadline - now));
+		DWORD remaining_ms = (DWORD)((deadline - now + NS_PER_MS - 1) / NS_PER_MS);
+		if (!SleepConditionVariableCS(&g.reply_cv, &g.lock, remaining_ms))
+			break;
 	}
 	if (g.reply_kind && g.reply_id == g.outstanding) {
 		if (g.reply_kind == 'F') {
@@ -1076,6 +1083,9 @@ static void start_task(void *param)
 	keep.head = keep.count = 0;
 	ReleaseSRWLockExclusive(&keep.lock);
 	EnterCriticalSection(&g.lock);
+	/* Both PCM tracks must be ready before the bridge can acknowledge this frame. */
+	bool game_audio = strcmp(obs_data_get_string(settings, "audio_source"), "game_nrt") == 0;
+	g.wait_ms = game_audio ? GAME_NRT_WAIT_MS : OBS_MIX_WAIT_MS;
 	g.tokens = g.kept = g.late_ticks = 0;
 	g.outstanding = 0;
 	g.reply_kind = 0;
