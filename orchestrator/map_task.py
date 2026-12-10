@@ -81,7 +81,7 @@ def validate_task(value):
 
 
 class MapTask:
-    def __init__(self, spec, catalog, directory, slot):
+    def __init__(self, spec, catalog, directory, slot, *, save_state=True):
         self.spec = validate_task(spec)
         self.maps = {Map.read(row): row for row in catalog['maps']}
         self.slot = slot
@@ -128,7 +128,8 @@ class MapTask:
             self.native_routes = {summit: epilogue} if epilogue in self.maps else {}
         else:
             self.native_routes = {}
-        self.persist()
+        if save_state:
+            self.persist()
 
     def _require(self, key):
         if key not in self.maps:
@@ -263,8 +264,10 @@ class MapTask:
         settled_menu = settled_chapter_menu(obs)
         if previous and not obs.get('saving') and (settled_menu
                 or live is not None and live != Map.read(previous) and obs.get('controllable')):
+            returning_lobby = live in self._map_scope(Map.read(previous), broad=False)
             continuing_native_exit = (state['index'] < len(self.goals) and live is not None
-                                      and obs.get('summitEpilogue') and live not in self.allowed(state))
+                                      and (returning_lobby or obs.get('summitEpilogue'))
+                                      and live not in self.allowed({**state, 'settling': None}))
             state['settling'] = live.json() if continuing_native_exit else None
             updated = True
         if 'heart_pending_at' in state:

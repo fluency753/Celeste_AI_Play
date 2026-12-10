@@ -69,7 +69,7 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
     goal_args = ap.add_mutually_exclusive_group()
     goal_args.add_argument("--goal", metavar="TEXT", help="启动时登记本次试玩的文字目标")
     goal_args.add_argument("--goal-file", type=Path, metavar="JSON", help="从 UTF-8 JSON 登记试玩目标和自动停止条件")
-    goal_args.add_argument("--map-task", help="按已加载地图设置范围与顺序目标（JSON）")
+    goal_args.add_argument("--map-task", help="按已加载地图设置范围与顺序目标（JSON）；续跑只允许在原目标之后追加")
     ap.add_argument("--mode", choices=["speedrun", "explore"], default=None,
                     help="游玩模式（二选一）：speedrun 速通模式（Claude 执行器默认）：完整知识库，可选是否开放预置模拟器；"
                          "explore 探索模式（原生 GPT 默认）：只有基本操作与工具说明，不开放模拟器文件，可选限额短路线预测。"
@@ -352,14 +352,28 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
     saved_scope = previous['state'].get('play_scope', 'chapter') if previous else 'chapter'
     cfg.play_scope = args.scope or saved_scope
     saved_task = previous['state'].get('map_task') if previous else None
+    args.append_map_task = False
     if args.map_task is not None or saved_task is not None or saved_scope == 'map_task':
         from .map_task import validate_task
         try:
             cfg.map_task = validate_task(json.loads(args.map_task) if args.map_task is not None else saved_task)
-        except ValueError as exc:
+            if previous and args.map_task is not None:
+                original = validate_task(saved_task)
+                prefix = cfg.map_task['goals'][:len(original['goals'])]
+                if {**cfg.map_task, 'goals': prefix} != original:
+                    raise ValueError('地图任务续跑只能在原目标之后追加，须保持原目标顺序与范围')
+                if len(prefix) < len(cfg.map_task['goals']):
+                    progress = load_json(previous['dir'] / 'map_task.json')
+                    index = progress.get('index') if isinstance(progress, dict) else None
+                    if type(index) is not int or not 0 <= index <= len(prefix):
+                        raise ValueError('原地图任务的进度记录无效')
+                    if index == len(prefix) or progress.get('completed'):
+                        raise ValueError('原地图目标已全部登记完成，请另开任务')
+                    if len(cfg.map_task['goals']) > 100:
+                        raise ValueError('追加后的地图目标（含自动尾声）最多 100 项')
+                    args.append_map_task = True
+        except (OSError, ValueError) as exc:
             ap.error(str(exc))
-        if previous and saved_task != cfg.map_task:
-            ap.error('地图任务续跑须沿用原任务')
         if (args.scope or args.chapter is not None or args.chapters or args.segments or args.create_save
                 or args.allow_detour or args.cutscene_mode == 'auto' or args.goal or args.goal_file
                 or args.speedrun_target_ticks is not None):
@@ -2029,6 +2043,19 @@ def _main(cfg, args) -> int:
     if (args.record and getattr(cfg,'recording_mode','continuous') == 'chapter' or any(getattr(cfg,key,False) for key in
             ('freeze_chapter_select','freeze_file_select','freeze_main_menu'))) and hello.get('chapter_recording') != 1:
         raise SystemExit('按章录制与菜单冻结设置需要桥接 1.9.0；请先更新 Bridge，未启动录制或游戏输入')
+    if getattr(cfg, 'map_task', None):
+        from tools.bridge_client import BridgeClient
+        from .campaign_catalog import read_catalog
+        from .map_task import MapTask
+        if hello.get('map_task') is not True:
+            raise RuntimeError('地图任务需要支持持久范围和原生目标事件的 Bridge')
+        client = BridgeClient(port=cfg.bridge_port, timeout=30)
+        try:
+            catalog = read_catalog(client)
+        finally:
+            client.close()
+        if getattr(args, 'append_map_task', False):
+            MapTask(cfg.map_task, catalog, previous['dir'], cfg.save_slot, save_state=False)
     saved_recording = None
     try:
         parked_source = getattr(cfg, '_parked_source', None)
@@ -2082,17 +2109,6 @@ def _main(cfg, args) -> int:
     token = None if args.no_agent or cfg.external_player else runtime(cfg.engine).token(cfg)
     run_dir = make_run_dir(cfg.agent, hud_port=None if args.no_hud else args.hud_port)
     if getattr(cfg, 'map_task', None):
-        from tools.bridge_client import BridgeClient
-        from .campaign_catalog import read_catalog
-        from .map_task import MapTask
-        if hello.get('map_task') is not True:
-            raise RuntimeError('地图任务需要支持持久范围和原生目标事件的 Bridge')
-        client = BridgeClient(port=cfg.bridge_port, timeout=30)
-        try:
-            catalog = read_catalog(client)
-        finally:
-            client.close()
-        run_dir.mkdir(parents=True, exist_ok=True)
         write_json(run_dir / 'campaign_catalog.json', catalog, indent=2)
         if previous:
             shutil.copyfile(previous['dir'] / 'map_task.json', run_dir / 'map_task.json')

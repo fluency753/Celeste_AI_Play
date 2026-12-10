@@ -174,6 +174,35 @@ class MapTaskTest(unittest.TestCase):
         self.observe(task, live=LOBBY, epoch='new')
         self.assertTrue(task.state['completed'])
 
+    def test_appending_keeps_the_current_map_scope_and_prior_evidence(self):
+        task = self.task(goal('enter', MAP_A), goal('clear', MAP_B), allow=[OTHER_LOBBY])
+        first = fact(8, 'enter', MAP_A)
+        self.observe(task, first, live=MAP_A)
+        self.observe(task, live=LOBBY)
+        prior = task.state.copy()
+
+        task = self.task(*task.goals, goal('clear', OTHER), allow=[OTHER_LOBBY])
+        self.assertEqual(task.status()['goal']['map'], MAP_B)
+        self.assertEqual(task.allowed(), {Map.read(m) for m in (LOBBY, MAP_B, OTHER_LOBBY)})
+        self.assertEqual({k: task.state[k] for k in ('owner', 'epoch', 'sequence', 'index', 'events')},
+                         {k: prior[k] for k in ('owner', 'epoch', 'sequence', 'index', 'events')})
+        self.assertFalse(task.state['completed'])
+        self.observe(task, first, live=LOBBY)
+        self.assertEqual(task.state['index'], 1)
+        self.observe(task, fact(9, 'clear', MAP_B), live=MAP_B)
+        self.assertIn(Map.read(OTHER), task.allowed())
+        self.observe(task, fact(10, 'enter', LOBBY), live=LOBBY)
+        self.assertEqual(task.admission()['transit'], [LOBBY])
+        self.assertNotIn(Map.read(LOBBY), task.allowed())
+        self.observe(task, live=LOBBY)
+        self.assertEqual(task.admission()['transit'], [LOBBY])
+        self.observe(task, fact(11, 'enter', OTHER_LOBBY), live=OTHER_LOBBY)
+        self.assertEqual(task.admission()['transit'], [])
+        self.observe(task, fact(12, 'clear', OTHER), live=OTHER)
+        self.observe(task, live=OTHER_LOBBY)
+        self.assertTrue(task.state['completed'])
+        self.assertEqual(task.state['index'], 3)
+
     def test_summit_defaults_to_epilogue_but_explicit_skip_keeps_native_route(self):
         self.assertEqual(validate_task({'goals': [goal('clear', SUMMIT)]})['goals'],
                          [goal('clear', SUMMIT), goal('clear', EPILOGUE)])
@@ -262,6 +291,30 @@ class MapTaskTest(unittest.TestCase):
                     with self.subTest(damaged=damaged), redirect_stderr(error), self.assertRaises(SystemExit):
                         parse_args()
                     self.assertIn(message, error.getvalue())
+
+    def test_resume_only_allows_appending_to_original_map_task(self):
+        task = validate_task({'start': LOBBY, 'goals': [goal('clear', MAP_B)], 'allow': [OTHER_LOBBY]})
+        extended = {**task, 'goals': [*task['goals'], goal('clear', OTHER)]}
+        state = {'agent': 'fixture', 'save': 'fixture', 'save_slot': 4, 'engine': 'codex', 'sim': False,
+                 'mode': 'explore', 'play_scope': 'map_task', 'cutscene_mode': 'agent', 'map_task': task}
+        argv = ['orchestrator.run', '--agent', 'fixture', '--save', 'fixture', '--resume', str(self.dir), '--no-agent']
+        previous = {'state': state, 'metrics': {}, 'dir': self.dir}
+        progress = self.task(*task['goals'], start=LOBBY, allow=[OTHER_LOBBY])
+        with patch('orchestrator.run.load_previous', return_value=previous):
+            with patch.object(sys, 'argv', [*argv, '--map-task', json.dumps(extended)]):
+                cfg, _ = parse_args()
+            self.assertEqual(cfg.map_task, extended)
+            for changed in ({**extended, 'goals': list(reversed(extended['goals']))},
+                            {**extended, 'allow': [OTHER]}, {**extended, 'start': OTHER_LOBBY}):
+                with self.subTest(changed=changed), patch.object(sys, 'argv', [*argv, '--map-task', json.dumps(changed)]), \
+                     redirect_stderr(StringIO()) as error, self.assertRaises(SystemExit):
+                    parse_args()
+                self.assertIn('地图任务续跑只能在原目标之后追加', error.getvalue())
+            self.observe(progress, fact(1, 'enter', LOBBY), fact(2, 'clear', MAP_B), live=MAP_B)
+            with patch.object(sys, 'argv', [*argv, '--map-task', json.dumps(extended)]), \
+                 redirect_stderr(StringIO()) as error, self.assertRaises(SystemExit):
+                parse_args()
+            self.assertIn('原地图目标已全部登记完成', error.getvalue())
 
 
 class MapTaskRecoveryTests(unittest.IsolatedAsyncioTestCase):
