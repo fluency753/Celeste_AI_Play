@@ -2,6 +2,15 @@
 
 按日期倒序；同一天的条目也按时间倒序（新的在上）。原生 GPT、直播、可交互网页 HUD 等改动的细节另见 [docs/LIVE_ADAPTATION.md](docs/LIVE_ADAPTATION.md)。
 
+## 2026-12-10
+
+- **项目 1.65.0：智能体镜像的 Claude Code 升到 2.1.332，`fable` 用上 Fable 5.2。**只改智能体容器镜像（`agent-container/Dockerfile`）、模型显示名与文档；主控逻辑、桥接与常驻核心不变。
+  - Fable 5.2 需要 Claude Code 2.1.321 及以上。镜像原来固定的 2.1.309 自带的模型表里没有 claude-fable-5-2，别名 `fable` 对应的是 claude-fable-5-1，所以 `--model fable` 只能用到 Fable 5.1。镜像改为固定 npm 上标为 stable 的 2.1.332（2026-11-24 发布），它自带的别名表里 `fable` 对应 claude-fable-5-2。
+  - 模型档案与 HUD 的显示名改为 Fable 5.2（`configs/providers.json`、`configs/hud.json`）。HUD 另按具体模型名区分 claude-fable-5-1 与 claude-fable-5-2，标签 `fable5.1` 照旧，新增 `fable5.2`。已有运行记录里存下的显示名不变。
+  - 主控启动 Claude Code 用到的参数（`-p`、stream-json 输入输出、`--include-partial-messages`、`--effort`、`--autocompact`、`--strict-mcp-config`、`--permission-mode`、`--resume`／`--session-id`，以及隔离验收用的 `--restricted`）在 2.1.332 的 `claude --help` 里都还在。服务模型核对（1.11.0 起）照旧：续跑运行记录里记着 claude-fable-5-1 的会话时，主控仍按它核对，新版把别名解析成 5.2 会被拦下并用具体模型名换回。
+  - 部署：拉取后在仓库根目录重新 `docker build -t celeste-agent:0.1 agent-container`（会重新下载 Claude Code 的 npm 包，其后的各层跟着重建）；下次开跑或续跑时主控发现镜像变了，按重建流程重建容器（工作区、会话与 `/tmp` 保留）。
+  验证：新回归（镜像固定的 Claude Code 不低于 Fable 5.2 要求的 2.1.321、模型档案与 HUD 的显示名、HUD 按具体模型名区分 5.1 与 5.2）在修改前失败；全量回归 2541 项通过（跳过 34），静态检查通过；在云端分别安装 2.1.309 与 2.1.332 对比了 `claude --help` 与两版自带的别名表。启动器文件版本为 1.65.0.0。在 Windows 上用这份 Dockerfile 重建了镜像（容器里 `claude --version` 为 2.1.332），隔离验收（`orchestrator.verify`：认证、防火墙、Bash 沙箱、重算程序沙箱、权限）全部通过；实机冒烟没有另做。
+
 ## 2026-12-06
 
 - **项目 1.64.1：修复 AI 副本与个人游戏双开的 FMOD 启动崩溃。** 主控原样复制了个人安装的音频实时调试设置，两边开启时会请求同一默认端口。副本创建时和下次受管理启动前会关闭副本的原版与 Everest 两个 Live Update 开关，保留其余设置。通过控制台或命令行启动即可生效，正在运行的实例会在下一次启动时应用。升级时更新 `requirements.txt` 中的依赖，新增 PyYAML 用于判断 Everest 实际读取的值。验证覆盖新建及已有副本、旧设置、重复启动、文件写入失败后重试和源安装隔离。

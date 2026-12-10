@@ -7,6 +7,7 @@
 - 续跑沿用原运行显式设的压缩窗口。
 """
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -83,10 +84,26 @@ class ModelListTests(unittest.TestCase):
     def test_shipped_labels_are_display_names(self):
         rows = {m["id"]: m for m in runtime("claude").models("anthropic")["models"]}
         self.assertEqual((rows["opus"]["label"], rows["fable"]["label"], rows["haiku"]["label"]),
-                         ("Opus 5.5", "Fable 5.1", "Haiku 5.5"))
+                         ("Opus 5.5", "Fable 5.2", "Haiku 5.5"))
         deepseek = runtime("claude").models("deepseek")
         self.assertEqual(deepseek["autocompact"], "786432")
         self.assertEqual(deepseek["models"][0]["label"], "DeepSeek V4.1 Flash")
+
+    def test_fable_label_matches_pinned_claude_code(self):
+        # 模型档案把 fable 标成 Fable 5.2：镜像里固定的 Claude Code 不得低于它要求的 2.1.321
+        # （更早的版本自带的模型表里没有 claude-fable-5-2，fable 只能到 Fable 5.1）
+        dockerfile = (REPO / "agent-container" / "Dockerfile").read_text(encoding="utf-8")
+        pinned = re.search(r"^ARG CLAUDE_CODE_VERSION=(\d+)\.(\d+)\.(\d+)$", dockerfile, re.M)
+        self.assertIsNotNone(pinned)
+        self.assertGreaterEqual(tuple(int(part) for part in pinned.groups()), (2, 1, 321))
+        names = HUD["names"]
+        self.assertEqual(names["fable"], "Fable 5.2")
+        # 具体模型名各显示各的；旧标签 fable5.1 照旧
+        self.assertEqual((names["claude-fable-5-1"], names["claude-fable-5-2"]), ("Fable 5.1", "Fable 5.2"))
+        self.assertEqual((names["fable5.1"], names["fable5.2"]), ("Fable 5.1", "Fable 5.2"))
+        # HUD 按具体模型名取显示名：没有模型档案显示名时，Fable 5.1 的记录不会被别名表盖成 5.2
+        self.assertEqual(modhud.display_name({"model": "claude-fable-5-1"}, HUD), "Fable 5.1")
+        self.assertEqual(modhud.display_name({"model": "claude-fable-5-2[1m]"}, HUD), "Fable 5.2")
 
     def test_model_rows_carry_their_profile(self):
         with tempfile.TemporaryDirectory() as folder:

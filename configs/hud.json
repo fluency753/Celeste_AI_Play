@@ -2,8 +2,11 @@
   "names": {
     "opus": "Opus 5.5",
     "opus5.5": "Opus 5.5",
-    "fable": "Fable 5.1",
+    "fable": "Fable 5.2",
     "fable5.1": "Fable 5.1",
+    "fable5.2": "Fable 5.2",
+    "claude-fable-5-1": "Fable 5.1",
+    "claude-fable-5-2": "Fable 5.2",
     "haiku": "Haiku 5.5",
     "sonnet": "Sonnet 5.5",
     "deepseek-flash": "DeepSeek V4.1 Flash",
