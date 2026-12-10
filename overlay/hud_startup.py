@@ -1,15 +1,18 @@
 """Desktop HUD startup: resolve the current service and own one window per checkout."""
 from __future__ import annotations
 
+import argparse
 import ctypes
 import ctypes.wintypes as wt
 import hashlib
+from http.client import HTTPException
 import json
 from pathlib import Path
 import urllib.error
+from urllib.parse import urlsplit
 import urllib.request
 
-from orchestrator.session_store import load_json
+from orchestrator.session_store import idle_anchor, latest_run, load_json
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PORTS = (47790, 47792)
@@ -52,8 +55,28 @@ def _object(path):
         return {}
 
 
-def _state(port):
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def loopback_opener():
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+
+
+def loopback_status(port, path):
+    try:
+        with loopback_opener().open(f'http://127.0.0.1:{port}{path}', timeout=1) as response:
+            return response.status
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        return exc.code
+    except (OSError, HTTPException):
+        return None
+
+
+def probe_state(port):
+    opener = loopback_opener()
     try:
         with opener.open(f'http://127.0.0.1:{port}/hud/state', timeout=1) as response:
             data = json.loads(response.read(128 * 1024).decode('utf-8-sig'))
@@ -61,59 +84,88 @@ def _state(port):
     except urllib.error.HTTPError as exc:
         exc.close()
         return None
-    except (OSError, ValueError):
+    except (OSError, ValueError, HTTPException):
         return None
+
+
+def run_hud_url(port, run):
+    data = probe_state(port)
+    target = data.get('run') if data is not None else None
+    try:
+        if (isinstance(target, str) and Path(target).resolve() == run.resolve()
+                and loopback_status(port, '/hud') == 200):
+            return f'http://127.0.0.1:{port}/hud'
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _recording_hud_port(root):
+    hud = {}
+    for name in ('recording.json', 'local.recording.json'):
+        overrides = _object(root / 'configs' / name).get('hud')
+        if isinstance(overrides, dict):
+            hud.update(overrides)
+    url = hud.get('url')
+    if hud.get('local_file') or not isinstance(url, str):
+        return None
+    try:
+        address = urlsplit(url)
+        if (address.scheme == 'http' and address.hostname in ('127.0.0.1', 'localhost')
+                and address.path in ('', '/', '/hud', '/hud/')):
+            return 80 if address.port is None else address.port
+    except ValueError:
+        pass
+    return None
+
+
+def _legacy_hud_port(arguments):
+    if not isinstance(arguments, list) or not all(isinstance(argument, str) for argument in arguments):
+        return None
+    parser = argparse.ArgumentParser(add_help=False, exit_on_error=False)
+    parser.add_argument('--hud-port', type=int)
+    parser.add_argument('--no-hud', action='store_true')
+    # Match the play CLI's HUD option prefixes without running its argument handling.
+    parser.add_argument('--hud-mod', '--no-hud-mod', '--no-hud-window', action='store_true')
+    try:
+        parsed, _ = parser.parse_known_args(arguments)
+    except (argparse.ArgumentError, SystemExit):
+        return None
+    if not parsed.no_hud and parsed.hud_port is not None and 1 <= parsed.hud_port <= 65535:
+        return parsed.hud_port
+    return None
 
 
 def current_hud_url(root=ROOT):
     """Only use a service after verifying its actual selected run; never restart one."""
-    try:
-        value = (root / 'runs/latest.txt').read_text(encoding='utf-8-sig').strip()
-        anchor = Path(value) if Path(value).is_absolute() else root / value
-        anchor = anchor.resolve() if value and anchor.is_dir() else None
-    except OSError:
-        anchor = None
+    anchor = latest_run(root) or idle_anchor(root, create=False)
     from orchestrator.conversations import selected_run
     selected = selected_run(anchor)
-    state = _object(anchor / 'run_state.json') if anchor else {}
+    recorded_port = _object(anchor / 'hud_endpoint.json').get('port')
+    if type(recorded_port) is not int or not 1 <= recorded_port <= 65535:
+        recorded_port = None
+    ports = [recorded_port] if recorded_port else []
+    state = _object(anchor / 'run_state.json')
     host = state.get('controller_host')
     arguments = _object(Path(host) / 'launch.json').get('arguments', []) if isinstance(host, str) and host else []
-    ports = []
-    if isinstance(arguments, list):
-        for index, argument in enumerate(arguments):
-            candidate = arguments[index + 1] if argument == '--hud-port' and index + 1 < len(arguments) else \
-                argument.split('=', 1)[1] if isinstance(argument, str) and argument.startswith('--hud-port=') else None
-            try:
-                port = int(candidate)
-                if 1 <= port <= 65535:
-                    ports.append(port)
-            except (TypeError, ValueError):
-                pass
-    ports += DEFAULT_PORTS
-
-    def matches(data):
-        if data is None:
-            return False
-        actual = data.get('run')
-        if selected is None:
-            return True
-        try:
-            return isinstance(actual, str) and Path(actual).resolve() == selected.resolve()
-        except (OSError, ValueError):
-            return False
+    if legacy_port := _legacy_hud_port(arguments):
+        ports.append(legacy_port)
+    if obs_port := _recording_hud_port(root):
+        ports.append(obs_port)
+    ports.extend(DEFAULT_PORTS)
 
     for port in dict.fromkeys(ports):
-        if matches(_state(port)):
-            return f'http://127.0.0.1:{port}/hud'
+        if url := run_hud_url(port, selected):
+            return url
     from .console import ensure_service
-    default_port = DEFAULT_PORTS[0]
+    port = recorded_port or legacy_port or obs_port or DEFAULT_PORTS[0]
     try:
-        ensure_service(default_port)
+        ensure_service(port)
     except SystemExit as exc:
         raise RuntimeError(str(exc)) from exc
-    if not matches(_state(default_port)):
-        raise RuntimeError('默认 HUD 服务显示的是其他运行，未修改该服务。请使用 --url 显式指定 HUD 地址。')
-    return f'http://127.0.0.1:{default_port}/hud'
+    if url := run_hud_url(port, selected):
+        return url
+    raise RuntimeError(f'端口 {port} 的 HUD 服务显示的是其他运行，请使用 --url 显式指定 HUD 地址。')
 
 
 class HudInstance:

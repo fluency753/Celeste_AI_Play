@@ -77,7 +77,7 @@ class ChapterRecordingTests(unittest.TestCase):
         Recorder.abandon_saved(saved,'test abandonment')
         cfg=RunConfig(agent='test',save='test',model='test',recording_mode='continuous')
         args=SimpleNamespace(prepared=None,previous={'dir':self.run,'state':{'recording_mode':'chapter'}},
-                             record=True,new_recording=True,no_agent=True)
+                             record=True,new_recording=True,no_agent=True,no_hud=True)
         with patch.object(run,'parse_args',return_value=(cfg,args)), \
              patch.object(run,'port_free',return_value=True), \
              patch('orchestrator.bridge_requirements.preflight_bridge',return_value=self.hello), \
@@ -85,7 +85,7 @@ class ChapterRecordingTests(unittest.TestCase):
              patch('tools.bridge_client.BridgeClient') as bridge:
             with self.assertRaisesRegex(RuntimeError,'new run reached'):
                 run.main()
-        create.assert_called_once_with('test')
+        create.assert_called_once_with('test',hud_port=None)
         bridge.assert_not_called()
 
     def test_first_start_ack_loss_recognizes_same_capture_after_reconstruction(self):
@@ -351,7 +351,7 @@ class ChapterRecordingTests(unittest.TestCase):
         next_run=self.run/'next-run';next_run.mkdir()
         cfg=RunConfig(agent='test',save='test',model='test',recording_mode='chapter')
         args=SimpleNamespace(prepared=None,previous={'dir':self.run,'state':{'recording_mode':'chapter'},'metrics':{}},
-                             record=True,new_recording=False,no_agent=True,keep_obs_open=False)
+                             record=True,new_recording=False,no_agent=True,keep_obs_open=False,no_hud=True)
         seen={}
         def bridge_client(*_args,**_kwargs):
             return SimpleNamespace(call=self.call,close=lambda:None,step_options=None)

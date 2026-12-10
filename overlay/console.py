@@ -11,32 +11,22 @@ orchestrator/background.py 的独立宿主），关掉控制台窗口不会让�
 from __future__ import annotations
 
 import argparse
+import shlex
 import subprocess
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 import webbrowser
 from pathlib import Path
+
+from .hud_startup import loopback_status, probe_state
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TITLE = "Celeste AI 控制台"
 
 
-def _status(port: int, path: str) -> int | None:
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    try:
-        with opener.open(f"http://127.0.0.1:{port}{path}", timeout=5) as response:
-            return response.status
-    except urllib.error.HTTPError as exc:
-        return exc.code
-    except OSError:
-        return None
-
-
 def _serving(port: int) -> bool:
-    return _status(port, "/console") == 200
+    return probe_state(port) is not None and loopback_status(port, "/console") == 200
 
 
 def stop_service(port: int) -> None:
@@ -54,28 +44,68 @@ def stop_service(port: int) -> None:
 def ensure_service(port: int, restart: bool = False) -> None:
     """HUD 服务（含控制台接口）在不在；不在就作为独立进程启动，最多等 10 秒。端口上是没有控制台的旧版服务时，
     --restart-service 才结束它，否则提示。"""
+    from orchestrator.background import console_python
+    from orchestrator.session_store import load_json
+
     if _serving(port):
         return
-    if _status(port, "/hud/state") is not None:
+    if probe_state(port) is not None:
         if not restart or sys.platform != "win32":
             raise SystemExit(f"端口 {port} 上是旧版 HUD 服务（没有控制台）：用 python -m overlay.console --restart-service "
                              "结束它并启动新版，或手动结束那个 python -m overlay.server 进程")
         stop_service(port)
+    python = console_python()
+    if sys.platform == "win32":
+        executable = "& '" + python.replace("'", "''") + "'"
+    else:
+        executable = shlex.quote(python)
+    diagnostic = f"可在仓库目录运行\n{executable} -X utf8 -m overlay.server --port {port}"
+    process = None
+    status_path = None
+    log_start = 0
     if sys.platform == "win32":
         from orchestrator.background import launch
-        launch(["--port", str(port)], service="hud")
+        try:
+            directory, _ = launch(["--port", str(port)], service="hud")
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            if _serving(port):
+                return
+            raise SystemExit(f"HUD 服务无法启动（端口 {port}）：{exc}\n{diagnostic}") from exc
+        status_path = directory / "status.json"
+        log = directory / "output.log"
     else:
         log = REPO_ROOT / "build" / "hud-service.log"
         log.parent.mkdir(parents=True, exist_ok=True)
         with log.open("ab") as stream:
-            subprocess.Popen([sys.executable, "-X", "utf8", "-m", "overlay.server", "--port", str(port)],
-                             cwd=REPO_ROOT, stdout=stream, stderr=stream, stdin=subprocess.DEVNULL, start_new_session=True)
+            log_start = stream.tell()
+            process = subprocess.Popen([python, "-X", "utf8", "-m", "overlay.server", "--port", str(port)],
+                                       cwd=REPO_ROOT, stdout=stream, stderr=stream, stdin=subprocess.DEVNULL,
+                                       start_new_session=True)
     deadline = time.monotonic() + 10
+    status = {}
     while time.monotonic() < deadline:
         if _serving(port):
             return
+        if status_path is not None:
+            try:
+                status = load_json(status_path)
+            except (OSError, ValueError):
+                status = {}
+            if status.get("state") in ("failed", "exited"):
+                break
+        elif process.poll() is not None:
+            break
         time.sleep(0.2)
-    raise SystemExit("HUD 服务没有启动起来；可以手动运行 python -m overlay.server 看报错")
+    if _serving(port):
+        return
+    try:
+        with log.open("rb") as stream:
+            stream.seek(max(log_start, log.stat().st_size - 4096))
+            tail = stream.read().decode("utf-8", errors="replace").strip().splitlines()
+    except OSError:
+        tail = []
+    detail = status.get("error") or (tail[-1] if tail else "未收到服务就绪响应")
+    raise SystemExit(f"HUD 服务无法启动（端口 {port}）：{detail}\n日志 {log}\n{diagnostic}")
 
 
 def _watch(port: int, stop: threading.Event) -> None:
@@ -96,7 +126,7 @@ def main() -> int:
     args = ap.parse_args()
     if args.respawn_service:
         deadline = time.monotonic() + 20
-        while time.monotonic() < deadline and _status(args.port, "/console") is not None:
+        while time.monotonic() < deadline and loopback_status(args.port, "/console") is not None:
             time.sleep(0.3)
         ensure_service(args.port)
         return 0

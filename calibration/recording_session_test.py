@@ -531,7 +531,7 @@ class RecordingSessionTests(unittest.TestCase):
         self.start().retain()
         cfg = RunConfig(agent='test', save='test', model='test')
         cfg.hud_mod = False
-        args = SimpleNamespace(prepared=None, previous={'dir': self.first}, record=True, no_agent=True)
+        args = SimpleNamespace(prepared=None, previous={'dir': self.first}, record=True, no_agent=True, no_hud=True)
         runs = self.root/'runs'
         runs.mkdir()
         latest = runs/'latest.txt'

@@ -28,13 +28,18 @@ class HudStartupTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(data), encoding='utf-8')
 
-    def service(self, run):
+    def service(self, run, redirect=None):
         data = {'config': {}, 'metrics': {}, 'run': str(run) if run else None}
         visits = []
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
                 visits.append(self.path)
+                if self.path == '/hud' and redirect:
+                    self.send_response(302)
+                    self.send_header('Location', redirect)
+                    self.end_headers()
+                    return
                 body = json.dumps(data).encode()
                 self.send_response(200 if data else 503)
                 self.send_header('Content-Length', str(len(body)))
@@ -54,10 +59,62 @@ class HudStartupTests(unittest.TestCase):
         port, _, visits = self.service(self.run)
         host = self.root / 'host'
         self.write(self.run / 'run_state.json', {'controller_host': str(host)})
-        self.write(host / 'launch.json', {'arguments': ['--hud-port', str(port)]})
+        self.write(host / 'launch.json', {'arguments': ['--hud-port', '47790', '--hud-p', str(port)]})
         with patch('overlay.hud_startup.DEFAULT_PORTS', ()), patch('overlay.console.ensure_service') as ensure:
             self.assertEqual(current_hud_url(self.root), f'http://127.0.0.1:{port}/hud')
-        self.assertEqual(visits, ['/hud/state'])
+        self.assertEqual(visits, ['/hud/state', '/hud'])
+        ensure.assert_not_called()
+
+    def test_direct_cli_publishes_its_effective_port_before_full_run_state(self):
+        from orchestrator.run import make_run_dir
+        port, data, visits = self.service(self.run)
+        with patch('orchestrator.run.REPO_ROOT', self.root):
+            run = make_run_dir('direct', hud_port=port)
+        data['run'] = str(run)
+        self.assertFalse((run / 'run_state.json').exists())
+        with patch('overlay.console.ensure_service') as ensure:
+            self.assertEqual(current_hud_url(self.root), f'http://127.0.0.1:{port}/hud')
+        self.assertEqual(visits, ['/hud/state', '/hud'])
+        ensure.assert_not_called()
+
+    def test_existing_recording_config_can_locate_legacy_run(self):
+        port, _, visits = self.service(self.run)
+        self.write(self.root / 'configs/recording.json', {'hud': {'local_file': False}})
+        self.write(self.root / 'configs/local.recording.json', {
+            'hud': {'url': f'http://127.0.0.1:{port}/hud/?surface=obs'},
+        })
+        with patch('overlay.console.ensure_service') as ensure:
+            self.assertEqual(current_hud_url(self.root), f'http://127.0.0.1:{port}/hud')
+        self.assertEqual(visits, ['/hud/state', '/hud'])
+        ensure.assert_not_called()
+
+    def test_non_http_listener_does_not_interrupt_hud_discovery(self):
+        from overlay.hud_startup import loopback_status
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.wfile.write(b'NOT-HTTP 200 fake\r\n\r\n')
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        bad = server.server_port
+        self.write(self.run / 'hud_endpoint.json', {'port': bad})
+        good, _, visits = self.service(self.run)
+        with patch('overlay.hud_startup.DEFAULT_PORTS', (good,)), patch('overlay.console.ensure_service') as ensure:
+            self.assertEqual(current_hud_url(self.root), f'http://127.0.0.1:{good}/hud')
+        self.assertEqual(visits, ['/hud/state', '/hud'])
+        self.assertIsNone(loopback_status(bad, '/console'))
+        ensure.assert_not_called()
+
+    def test_matching_state_does_not_authorize_redirecting_hud_page(self):
+        other, _, redirected = self.service(self.root / 'other')
+        wrong, _, _ = self.service(self.run, redirect=f'http://127.0.0.1:{other}/hud')
+        good, _, _ = self.service(self.run)
+        with patch('overlay.hud_startup.DEFAULT_PORTS', (wrong, good)), patch('overlay.console.ensure_service') as ensure:
+            self.assertEqual(current_hud_url(self.root), f'http://127.0.0.1:{good}/hud')
+        self.assertEqual(redirected, [])
         ensure.assert_not_called()
 
     def test_selected_chat_is_preferred_over_an_old_pinned_anchor(self):
@@ -79,7 +136,41 @@ class HudStartupTests(unittest.TestCase):
              patch('overlay.console.ensure_service', side_effect=lambda p: data.update(good)) as ensure:
             self.assertEqual(current_hud_url(self.root), f'http://127.0.0.1:{port}/hud')
         ensure.assert_called_once_with(port)
-        self.assertEqual(visits, ['/hud/state', '/hud/state'])
+        self.assertEqual(visits, ['/hud/state', '/hud/state', '/hud'])
+
+    def test_legacy_host_port_is_used_for_start_when_recording_port_shows_another_run(self):
+        port, data, _ = self.service(self.run)
+        good = dict(data)
+        data.clear()
+        other, _, visits = self.service(self.root / 'other')
+        host = self.root / 'host'
+        self.write(self.run / 'run_state.json', {'controller_host': str(host)})
+        self.write(host / 'launch.json', {'arguments': ['--hud-port', str(port)]})
+        self.write(self.root / 'configs/local.recording.json', {'hud': {'url': f'http://127.0.0.1:{other}/hud'}})
+        with patch('overlay.hud_startup.DEFAULT_PORTS', ()), \
+             patch('overlay.console.ensure_service', side_effect=lambda p: data.update(good)) as ensure:
+            self.assertEqual(current_hud_url(self.root), f'http://127.0.0.1:{port}/hud')
+        ensure.assert_called_once_with(port)
+        self.assertEqual(visits, ['/hud/state'])
+
+    def test_legacy_disabled_dynamic_or_invalid_port_leaves_cold_start_to_config(self):
+        old, _, rejected = self.service(self.run)
+        fallback, ready, _ = self.service(self.run)
+        good = dict(ready)
+        host = self.root / 'host'
+        self.write(self.run / 'run_state.json', {'controller_host': str(host)})
+        for arguments in (['--hud-port', str(old), '--no-hud'],
+                          ['--hud-port', str(old), '--hud-p', '0'],
+                          ['--hud-port', str(old), '--hud', '1'],
+                          ['--hud-port', old + 0.1]):
+            with self.subTest(arguments=arguments):
+                ready.clear()
+                self.write(host / 'launch.json', {'arguments': arguments})
+                with patch('overlay.hud_startup.DEFAULT_PORTS', (fallback,)), \
+                     patch('overlay.console.ensure_service', side_effect=lambda p: ready.update(good)) as ensure:
+                    self.assertEqual(current_hud_url(self.root), f'http://127.0.0.1:{fallback}/hud')
+                ensure.assert_called_once_with(fallback)
+        self.assertEqual(rejected, [])
 
     def test_healthy_default_service_pinned_to_another_run_is_not_silently_accepted(self):
         port, _, visits = self.service(self.root / 'other')
@@ -98,9 +189,12 @@ class HudStartupTests(unittest.TestCase):
 
     def test_invalid_manifest_port_and_empty_history_use_available_default(self):
         (self.root / 'runs/latest.txt').unlink()
-        port, _, _ = self.service(None)
-        with patch('overlay.hud_startup.DEFAULT_PORTS', (port,)), patch('overlay.console.ensure_service') as ensure:
+        other, _, rejected = self.service(self.root / 'elsewhere' / 'local' / 'hud-idle')
+        port, _, _ = self.service(self.root / 'local' / 'hud-idle')
+        with patch('overlay.hud_startup.DEFAULT_PORTS', (other, port)), patch('overlay.console.ensure_service') as ensure:
             self.assertEqual(current_hud_url(self.root), f'http://127.0.0.1:{port}/hud')
+        self.assertEqual(rejected, ['/hud/state'])
+        self.assertFalse((self.root / 'local' / 'hud-idle').exists())
         ensure.assert_not_called()
         (self.root / 'runs/latest.txt').write_text(str(self.run), encoding='utf-8')
         host = self.root / 'host'
@@ -160,20 +254,54 @@ class HudStartupTests(unittest.TestCase):
 
     def test_automatic_start_uses_shared_window_identity_and_only_owns_its_new_process(self):
         from orchestrator.run import start_hud_window
+        port, data, _ = self.service(self.root)
         with patch('orchestrator.run.sys.platform', 'win32'), \
              patch('overlay.hud_startup.find_hud_window', return_value=None) as find, \
              patch('orchestrator.run.importlib.util.find_spec', return_value=object()), \
              patch('orchestrator.run.subprocess.Popen') as spawn:
-            process = start_hud_window(12345, self.root)
-        find.assert_called_once()
+            process = start_hud_window(port, self.root)
+            data['run'] = str(self.root / 'different')
+            self.assertIsNone(start_hud_window(port, self.root))
+        self.assertEqual(find.call_count, 2)
         self.assertIs(process, spawn.return_value)
-        self.assertIn('http://127.0.0.1:12345/hud', spawn.call_args.args[0])
+        spawn.assert_called_once()
+        self.assertEqual(spawn.call_args.args[0][1:], ['-m', 'overlay.window'])
         spawn.call_args.kwargs['stdout'].close()
         with patch('orchestrator.run.sys.platform', 'win32'), \
              patch('overlay.hud_startup.find_hud_window', return_value=42), \
              patch('orchestrator.run.subprocess.Popen') as spawn:
             self.assertIsNone(start_hud_window(12345, self.root))
         spawn.assert_not_called()
+
+    def test_windows_hud_start_failure_exposes_child_error_and_exact_command(self):
+        from overlay.console import ensure_service
+        host = self.root / 'host'
+        self.write(host / 'status.json', {'state': 'exited', 'exit_code': 1})
+        log = host / 'output.log'
+        log.write_text('HUD 无法监听 127.0.0.1:45001：[WinError 10048] 测试绑定冲突\n', encoding='utf-8')
+        python = r"C:\Python $ env's\python.exe"
+        with patch('overlay.console.sys.platform', 'win32'), patch('overlay.console._serving', return_value=False), \
+             patch('overlay.console.probe_state', return_value=None), \
+             patch('orchestrator.background.console_python', return_value=python), \
+             patch('orchestrator.background.launch', return_value=(host, {})) as launch:
+            with self.assertRaises(SystemExit) as failure:
+                ensure_service(45001)
+        launch.assert_called_once_with(['--port', '45001'], service='hud')
+        message = str(failure.exception)
+        self.assertIn('[WinError 10048] 测试绑定冲突', message)
+        self.assertIn(str(log), message)
+        self.assertIn(r"& 'C:\Python $ env''s\python.exe' -X utf8 -m overlay.server --port 45001", message)
+
+    def test_windows_hud_start_timeout_exposes_exact_diagnostic_command(self):
+        from overlay.console import ensure_service
+        with patch('overlay.console.sys.platform', 'win32'), patch('overlay.console._serving', return_value=False), \
+             patch('overlay.console.probe_state', return_value=None), \
+             patch('orchestrator.background.console_python', return_value=r'C:\Python\python.exe'), \
+             patch('orchestrator.background.launch', side_effect=subprocess.TimeoutExpired('test host', 3)):
+            with self.assertRaises(SystemExit) as failure:
+                ensure_service(45001)
+        self.assertIn('test host', str(failure.exception))
+        self.assertIn(r"& 'C:\Python\python.exe' -X utf8 -m overlay.server --port 45001", str(failure.exception))
 
     @unittest.skipUnless(sys.platform == 'win32', 'Windows callback ABI')
     def test_window_enumeration_skips_the_first_same_title_dialog_then_finds_real_form(self):

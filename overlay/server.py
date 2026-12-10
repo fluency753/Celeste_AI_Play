@@ -70,13 +70,8 @@ def load_config() -> dict:
 def anchor_run(pinned: Path | None) -> Path | None:
     if pinned is not None:
         return pinned
-    try:
-        value=(REPO_ROOT / 'runs/latest.txt').read_text(encoding='utf-8').strip()
-        if value and Path(value).is_dir():return Path(value)
-    except OSError:
-        pass
-    from orchestrator.session_store import idle_anchor
-    return idle_anchor(REPO_ROOT)
+    from orchestrator.session_store import idle_anchor, latest_run
+    return latest_run(REPO_ROOT) or idle_anchor(REPO_ROOT)
 
 
 def current_run(pinned: Path | None) -> Path | None:
@@ -533,7 +528,10 @@ def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     pinned = Path(args.run).resolve() if args.run else None
-    server = HudServer(("127.0.0.1", args.port), make_handler(pinned))
+    try:
+        server = HudServer(("127.0.0.1", args.port), make_handler(pinned))
+    except OSError as exc:
+        raise SystemExit(f"HUD 无法监听 127.0.0.1:{args.port}：{exc}") from exc
     print(f"HUD：http://127.0.0.1:{args.port}/hud（Ctrl+C 结束）", flush=True)
     try:
         server.serve_forever()

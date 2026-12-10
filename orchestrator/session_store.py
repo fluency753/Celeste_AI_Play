@@ -106,8 +106,19 @@ def write_json(path, data, *, indent=None):
                 pass
 
 
-def idle_anchor(root: Path) -> Path:
+def latest_run(root: Path) -> Path | None:
+    try:
+        value = (root / 'runs/latest.txt').read_text(encoding='utf-8-sig').strip()
+        directory = root / value
+        return directory.resolve() if value and directory.is_dir() else None
+    except (OSError, ValueError):
+        return None
+
+
+def idle_anchor(root: Path, *, create: bool = True) -> Path:
     directory = root / 'local' / 'hud-idle'
+    if not create:
+        return directory
     directory.mkdir(parents=True, exist_ok=True)
     for name, value in {
         'run_state.json': {'session_kind': 'idle', 'session_id': None, 'save': '', 'save_slot': None},

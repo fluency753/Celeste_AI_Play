@@ -908,10 +908,12 @@ def check_provider(info: dict) -> None:
             raise SystemExit(f"连不上 {info.get('name')} 的接口转换网关（{url}）：{exc}。先在本机启动这个网关（地址见平台配置的 gateway_check）")
 
 
-def make_run_dir(agent: str) -> Path:
+def make_run_dir(agent: str, *, hud_port: int | None = None) -> Path:
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     run_dir = REPO_ROOT / "runs" / agent / stamp
     run_dir.mkdir(parents=True, exist_ok=True)
+    if hud_port is not None:
+        write_json(run_dir / 'hud_endpoint.json', {'port': hud_port})
     (REPO_ROOT / "runs" / "latest.txt").write_text(str(run_dir), encoding="utf-8")
     return run_dir
 
@@ -1257,7 +1259,7 @@ def start_hud_window(port: int, run_dir: Path) -> subprocess.Popen | None:
     录像里的网页 HUD 来自 OBS 的浏览器源，与它无关；OBS 的游戏采集也采不到这个窗口，所以录像里不会出现两份。"""
     if sys.platform != "win32":
         return None
-    from overlay.hud_startup import find_hud_window
+    from overlay.hud_startup import find_hud_window, run_hud_url
 
     if find_hud_window():
         print("[run] 置顶 HUD 窗口已经开着，沿用", flush=True)
@@ -1265,8 +1267,11 @@ def start_hud_window(port: int, run_dir: Path) -> subprocess.Popen | None:
     if importlib.util.find_spec("webview") is None:
         print("[run] 提示：没装 pywebview，不打开置顶 HUD 窗口（.venv 里 pip install -r requirements.txt）", flush=True)
         return None
+    if not run_hud_url(port, run_dir):
+        print(f"[run] 端口 {port} 没有显示本次运行的 HUD 服务，未打开置顶窗口。", flush=True)
+        return None
     log = open(run_dir / "hud_window.log", "ab")
-    proc = subprocess.Popen([sys.executable, "-m", "overlay.window", "--url", f"http://127.0.0.1:{port}/hud"],
+    proc = subprocess.Popen([sys.executable, "-m", "overlay.window"],
                             cwd=str(REPO_ROOT), stdout=log, stderr=subprocess.STDOUT,
                             creationflags=0x08000000)  # CREATE_NO_WINDOW：不弹出控制台
     print("[run] 已打开 HUD 窗口（--no-hud-window 关闭）", flush=True)
@@ -2075,7 +2080,7 @@ def _main(cfg, args) -> int:
         cfg.hud_mod = False
     from .runtimes import runtime
     token = None if args.no_agent or cfg.external_player else runtime(cfg.engine).token(cfg)
-    run_dir = make_run_dir(cfg.agent)
+    run_dir = make_run_dir(cfg.agent, hud_port=None if args.no_hud else args.hud_port)
     if getattr(cfg, 'map_task', None):
         from tools.bridge_client import BridgeClient
         from .campaign_catalog import read_catalog

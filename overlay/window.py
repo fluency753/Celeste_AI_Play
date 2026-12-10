@@ -21,7 +21,7 @@ import threading
 import time
 from .layout import Layout
 from .placement import PlacementAPI, MIN_HEIGHT, DEFAULT_HEIGHT
-from .hud_startup import HUD_TITLE, HudInstance, current_hud_url, find_hud_window
+from .hud_startup import HUD_TITLE, HudInstance, current_hud_url, find_hud_window, loopback_opener
 
 GWL_EXSTYLE = -20
 WS_EX_TOPMOST = 0x00000008
@@ -339,23 +339,26 @@ def main() -> int:
         if find_hud_window(HUD_TITLE):
             raise RuntimeError('已有未接入此启动器的 HUD 窗口，请先从托盘选择“退出 HUD”，再双击启动器。')
         args.instance = instance
+        args.auto_hud = not args.url
         args.url = args.url or current_hud_url()
         return open_window(args)
 
 
 def open_window(args):
     set_dpi_awareness()
+    from http.client import HTTPException
     import urllib.request
     import webview  # noqa: WPS433（只在 Windows 上需要）
 
     # HUD 服务还没起来时页面会加载失败且不会自动重试：先等服务就绪
     waited = False
     deadline = time.monotonic() + 15
+    open_page = loopback_opener().open if getattr(args, 'auto_hud', False) else urllib.request.urlopen
     while True:
         try:
-            urllib.request.urlopen(args.url, timeout=2).close()
+            open_page(args.url, timeout=2).close()
             break
-        except OSError as exc:
+        except (OSError, HTTPException) as exc:
             if time.monotonic() >= deadline:
                 raise RuntimeError(f'HUD 服务未在 15 秒内就绪：{args.url}') from exc
             if not waited:
