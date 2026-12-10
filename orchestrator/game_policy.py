@@ -65,6 +65,8 @@ def denial(controller, name, arguments=None):
                 '账本保存在主控侧，不需要在工作区查找文件。')
     if getattr(controller, 'model_waiting', False):
         return '模型服务恢复等待中，本次游戏工具未执行。'
+    if getattr(controller, '_model_catalog_fault', False):
+        return controller.metrics.state.model_catalog_error + '。主控已暂停，本次游戏工具未执行。'
     requesting_scope_recovery = name == 'request_map_entry' and getattr(session, '_map_task_scope_fault', None)
     if getattr(controller, 'pausing', False) or (controller.paused and not requesting_scope_recovery):
         return '用户已暂停试玩，不能观察、操作游戏或请求模拟预测；工作区仍可使用。'

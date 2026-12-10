@@ -145,7 +145,10 @@ class CodexChatLoopTests(unittest.IsolatedAsyncioTestCase):
             started = asyncio.Event()
             messages = []
 
-            async def request(method, params):
+            async def request(method, params, **options):
+                if method == 'model/list':
+                    from calibration.model_catalog_test import model
+                    return {'data': [model('model', supportedReasoningEfforts=[{'reasoningEffort': 'medium'}])]}
                 if method == 'thread/start':
                     return {'thread': {'id': 'test'}, 'model': 'model', 'sandbox': {'type': 'readOnly'}, 'activePermissionProfile': {'id': params['permissions']}}
                 if method == 'turn/start':

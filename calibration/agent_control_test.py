@@ -13,6 +13,7 @@ from http.server import ThreadingHTTPServer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from mcp.types import CallToolResult
+from calibration.model_catalog_test import model as catalog_model
 from orchestrator.control import RunControl
 from orchestrator.codex_agent import CodexRunner
 from orchestrator.config import RunConfig
@@ -34,7 +35,13 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         self.runner.session_id = "thread"
         self.runner.turn_id = "turn"
         self.runner.turn_active = True
-        self.runner.rpc.request = AsyncMock(return_value={})
+        self.effort_levels = ['low', 'medium', 'high']
+        async def request(method, params, **options):
+            if method == 'model/list':
+                return {'data': [catalog_model(self.metrics.state.model, supportedReasoningEfforts=[
+                    {'reasoningEffort': effort} for effort in self.effort_levels])]}
+            return {}
+        self.runner.rpc.request = AsyncMock(side_effect=request)
         self.task = None
 
     async def asyncTearDown(self):
@@ -48,16 +55,15 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
             while not condition():
                 await asyncio.sleep(.02)
 
-    async def test_idle_effort_change_waits_for_next_turn_without_calling_model(self):
+    async def test_idle_effort_change_reads_catalog_without_starting_a_turn(self):
         self.runner.turn_active=False;self.runner.turn_id=None
-        with patch('orchestrator.model_catalog.resolve_selection',return_value=('model','high')):
-            self.runner.control.enqueue('effort','high')
-            self.task=asyncio.create_task(self.runner._controls())
-            await self.wait_for(lambda:self.runner.manual_effort=='high')
+        self.runner.control.enqueue('effort','high')
+        self.task=asyncio.create_task(self.runner._controls())
+        await self.wait_for(lambda:self.runner.manual_effort=='high')
         self.assertEqual(self.metrics.state.effort,'medium')
         self.assertEqual(self.metrics.state.effort_pending,'high')
         self.assertEqual(RunControl(self.root).effort_preference(),'high')
-        self.runner.rpc.request.assert_not_called()
+        self.assertEqual([call.args[0] for call in self.runner.rpc.request.await_args_list], ['model/list'])
         self.runner._record_turn_effort('high','high')
         self.assertEqual(self.metrics.state.effort,'high')
         self.assertIsNone(self.metrics.state.effort_pending)
@@ -82,21 +88,19 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_codex_catalog_effort_is_not_blocked_by_shared_controls(self):
         self.runner.turn_active=False;self.runner.turn_id=None
-        with patch('orchestrator.model_catalog.load_models',return_value={
-            'default_model':'model', 'models':[{'id':'model', 'efforts':['minimal','ultra']}]}):
-            self.runner.control.enqueue('effort','ultra')
-            self.task=asyncio.create_task(self.runner._controls())
-            await self.wait_for(lambda:self.runner.manual_effort=='ultra')
+        self.effort_levels = ['medium', 'minimal', 'ultra']
+        self.runner.control.enqueue('effort','ultra')
+        self.task=asyncio.create_task(self.runner._controls())
+        await self.wait_for(lambda:self.runner.manual_effort=='ultra')
         self.assertEqual(self.metrics.state.effort_pending,'ultra')
         self.assertEqual(RunControl(self.root).effort_preference(),'ultra')
-        self.runner.rpc.request.assert_not_called()
+        self.assertEqual([call.args[0] for call in self.runner.rpc.request.await_args_list], ['model/list'])
 
     async def test_active_effort_change_steers_without_interrupting_or_waiting_for_action(self):
-        with patch('orchestrator.model_catalog.resolve_selection',return_value=('model','low')):
-            async with self.runner.action_lock:
-                self.runner.control.enqueue('effort','low')
-                self.task=asyncio.create_task(self.runner._controls())
-                await self.wait_for(lambda:self.runner.rpc.request.await_count>0)
+        async with self.runner.action_lock:
+            self.runner.control.enqueue('effort','low')
+            self.task=asyncio.create_task(self.runner._controls())
+            await self.wait_for(lambda:any(call.args[0] == 'turn/steer' for call in self.runner.rpc.request.await_args_list))
         self.assertEqual(self.runner.rpc.request.await_args.args[0],'turn/steer')
         self.assertFalse(self.runner.paused)
         self.assertNotIn('turn/interrupt',[call.args[0] for call in self.runner.rpc.request.await_args_list])
@@ -108,14 +112,13 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         self.runner.turn_id = None
         self.metrics.update(model='gpt-6.2-astra', effort='xhigh')
         self.runner.control.enqueue('effort', 'ultra')
-        catalog = {'models': [{'id': 'gpt-6.2-astra', 'efforts': ['xhigh', 'max']}]}
-        with patch('orchestrator.model_catalog.load_models', return_value=catalog):
-            self.assertEqual(await self.runner._agent_effort_policy('ultra'), 'xhigh')
-            self.task = asyncio.create_task(self.runner._controls())
-            await self.wait_for(lambda: self.runner.control.effort_preference() == 'xhigh')
+        self.effort_levels = ['xhigh', 'max', 'ultra']
+        self.assertEqual(await self.runner._agent_effort_policy('ultra'), 'xhigh')
+        self.task = asyncio.create_task(self.runner._controls())
+        await self.wait_for(lambda: self.runner.control.effort_preference() == 'xhigh')
         self.assertEqual(self.runner.manual_effort, 'xhigh')
         self.assertIsNone(self.metrics.state.effort_pending)
-        self.runner.rpc.request.assert_not_called()
+        self.assertEqual([call.args[0] for call in self.runner.rpc.request.await_args_list], ['model/list', 'model/list'])
 
     async def test_manual_effort_blocks_agent_changes_until_auto_is_restored(self):
         self.runner.manual_effort='high';self.runner.control.set_effort('high')

@@ -30,6 +30,14 @@ def metrics(now, **extra):
 
 
 class ViewModelTests(unittest.TestCase):
+    def test_model_catalog_fault_shows_pause_without_default_effort_meter(self):
+        now = time.time()
+        state = view_model(metrics(now, status='compacting', activity_status='paused',
+                                   model_catalog_error='目录缺少当前模型'), CONFIG, [], now)
+        self.assertEqual(state.status, '模型目录异常，已暂停')
+        self.assertEqual(state.effort_count, 0)
+        self.assertIsNone(state.effort)
+
     def test_current_campaign_map_uses_the_exported_name_for_its_side(self):
         from overlay.server import read_metrics
 

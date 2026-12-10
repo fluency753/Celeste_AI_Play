@@ -377,6 +377,9 @@ def view_model(m: dict, config: dict, history: list[dict], now: float) -> ViewMo
     text, kind = STATUS["replaying"] if replaying and status not in ("net_wait", "compacting") else STATUS.get(status, (status or "", "idle"))
     if status == 'net_wait' and re.search(r'at capacity|overloaded|modelCapacity', m.get('network_retry_reason') or '', re.I):
         text = '模型容量不足，等待重试'
+    catalog_error = m.get('model_catalog_error')
+    if catalog_error and (m.get('activity_status') or status) == 'paused':
+        text = '模型目录异常，已暂停'
     playing = (m.get("started_wall") or 0) > 0
     counting = playing or (m.get("kb_progress") is not None and m.get("kb_progress") >= 1)
     ended = m.get("status") in ("done", "stopped")
@@ -411,7 +414,9 @@ def view_model(m: dict, config: dict, history: list[dict], now: float) -> ViewMo
 
     effort = m.get("effort")
     # 刻度按所选模型可选的档位画（主控写进统计的 effort_levels）；旧主控没写时按 low～max 五档
-    levels = [str(v) for v in m.get("effort_levels") or []] or EFFORT_LEVELS
+    levels = [str(v) for v in m.get('effort_levels') or []] if not catalog_error else []
+    if not levels and not catalog_error:
+        levels = EFFORT_LEVELS
     level = levels.index(effort) if effort in levels else -1
     effort_names = config.get("effort_names") or {}
     pending = m.get("effort_pending")

@@ -94,6 +94,10 @@ class ReadonlyCheckTests(unittest.IsolatedAsyncioTestCase):
                         runner._event('turn/completed', {'turn': {'id': runner.turn_id, 'status': 'completed'}})
 
                     async def rpc(method, params, **options):
+                        if method == 'model/list':
+                            from calibration.model_catalog_test import model
+                            return {'data': [model('fixture', supportedReasoningEfforts=[
+                                {'reasoningEffort': 'medium'}])]}
                         if method == 'thread/resume':
                             return {'thread': {'id': params['threadId'], 'path': '/fixture/rollout.jsonl'},
                                     'model': 'fixture', 'activePermissionProfile': {'id': params['permissions']}}

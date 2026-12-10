@@ -695,6 +695,9 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
 
             async def rpc_request(method, params, **kwargs):
                 captured[method] = params
+                if method == 'model/list':
+                    from calibration.model_catalog_test import model
+                    return {'data': [model(runner.cfg.model, supportedReasoningEfforts=[{'reasoningEffort': 'xhigh'}])]}
                 if method == 'thread/resume':
                     return {'thread': {'id': 'fixture'}, 'model': runner.cfg.model, 'reasoningEffort': 'ultra',
                             'activePermissionProfile': {'id': params['permissions']}}
@@ -724,6 +727,9 @@ class NativeAgentTests(unittest.IsolatedAsyncioTestCase):
             captured = {}
             async def rpc_request(method, params, **kwargs):
                 captured[method] = deepcopy(params)
+                if method == 'model/list':
+                    from calibration.model_catalog_test import model
+                    return {'data': [model('actual')]}
                 if method == 'thread/start':
                     return {'thread': {'id': 'fixture'}, 'model': 'actual',
                             'activePermissionProfile': {'id': params['permissions']}}

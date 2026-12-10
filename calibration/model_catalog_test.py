@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from orchestrator.model_catalog import normalize_models, load_models, resolve_selection, fetch_models
+from orchestrator.model_catalog import normalize_models, load_models, resolve_selection, fetch_models, read_models
 
 
 def model(ident, **extra):
@@ -72,6 +72,13 @@ class ModelTests(unittest.TestCase):
 
 
 class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_invalid_falsy_cursor_is_not_a_completed_catalog(self):
+        for cursor in (False, 0, [], {}):
+            with self.subTest(cursor=cursor):
+                rpc = SimpleNamespace(request=AsyncMock(return_value={'data': [model('one')], 'nextCursor': cursor}))
+                with self.assertRaisesRegex(RuntimeError, '分页游标无效'):
+                    await read_models(rpc, include_hidden=True)
+
     async def test_read_only_discovery_pages_and_closes_without_creating_threads(self):
         rpc=SimpleNamespace(start=AsyncMock(),close=AsyncMock(),request=AsyncMock(side_effect=[
             {'data':[model('one')],'nextCursor':'page2'},{'data':[model('two')],'nextCursor':None}]))

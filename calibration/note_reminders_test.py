@@ -263,7 +263,10 @@ class NoteReminderRunnerTests(unittest.IsolatedAsyncioTestCase):
             codex_compaction(runner, 'before-chat')
             started = asyncio.Event()
             messages = []
-            async def rpc_request(method, params):
+            async def rpc_request(method, params, **options):
+                if method == 'model/list':
+                    from calibration.model_catalog_test import model
+                    return {'data': [model('stub')]}
                 if method == 'thread/start':
                     return {'thread': {'id': 'test'}, 'model': 'stub', 'sandbox': {'type': 'readOnly'}, 'activePermissionProfile': {'id': params['permissions']}}
                 if method == 'turn/start':

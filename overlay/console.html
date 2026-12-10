@@ -2524,7 +2524,8 @@ function renderRun(m) {
   const [text, color] = (replaying && !["net_wait", "compacting"].includes(m.status)) ? STATUS.replaying : (STATUS[m.status] || [m.status || "—", "var(--muted)"]);
   $("runStatus").textContent = m.status === "studying" ? `${text} ${Math.round((m.kb_progress || 0) * 100)}%` : text;
   if (m.status === 'net_wait' && /at capacity|overloaded|modelCapacity/i.test(m.network_retry_reason || '')) $('runStatus').textContent = '模型容量不足，等待重试';
-  $('runStatus').title = m.network_retry_reason || '';
+  if (m.model_catalog_error && (m.activity_status || m.status) === 'paused') $('runStatus').textContent = '模型目录异常，已暂停';
+  $('runStatus').title = m.model_catalog_error || m.network_retry_reason || '';
   $("runDot").style.background = color;
   const chapterName = m.chapter_display_name || chapterForSid(m.chapter)?.label || (m.chapter || "");
   $("runWhere").replaceChildren(chapterDisplay(chapterName, m.chapter_side), Object.assign(document.createElement("small"), { textContent: m.room || "" }));
@@ -2572,7 +2573,17 @@ function renderControls() {
     effort.dataset.levels = wanted;
   }
   if (document.activeElement !== effort) effort.value = c.effort_manual || "auto";
-  effort.disabled = !connected || !c.effort_control;
+  effort.disabled = !connected || !c.effort_control || !!c.model_catalog_error;
+  const effortAction = (c.actions || []).find(a => a.kind === 'effort');
+  const resumeAction = (c.actions || []).find(a => a.kind === 'resume');
+  effort.title = c.model_catalog_error || (effortAction?.status === 'error' ? effortAction.detail : '');
+  $('pauseToggle').title = resumeAction?.status === 'error' ? resumeAction.detail : (c.model_catalog_error || '');
+  const rejected = (c.actions || []).find(a => (a === effortAction || a === resumeAction) && a.status === 'error');
+  const rejectionKey = rejected && ui.controlRun + ':' + rejected.id;
+  if (connected && rejectionKey && $('pauseToggle').dataset.rejection !== rejectionKey) {
+    $('pauseToggle').dataset.rejection = rejectionKey;
+    toast(rejected.detail, true);
+  }
   const cut = $("liveCutscene");
   if (document.activeElement !== cut) cut.value = c.cutscene_mode || "auto";
   cut.disabled = !connected || !c.cutscene_control;

@@ -14,6 +14,11 @@ _lock = threading.Lock()
 _cached = None
 _loaded = 0.0
 
+
+class RuntimeModelCatalogError(ValueError):
+    """The active Player cannot verify its own model's reasoning options."""
+
+
 # Codex 0.169 model/list omits multi_agent_reasoning_effort. These values
 # come from the provider catalog and the client's Max fallback for these models.
 _ULTRA_SINGLE_AGENT = {
@@ -34,19 +39,23 @@ def canonical_codex_effort(model, effort):
     return effort
 
 
-def normalize_models(rows):
+def normalize_models(rows, *, include_hidden=False):
     models = []
     seen = set()
     for row in rows:
         if not isinstance(row, dict):
             continue
         ident = row.get('model') or row.get('id')
-        if (row.get('hidden') or not isinstance(ident, str) or ident in seen
+        if ((row.get('hidden') and not include_hidden) or not isinstance(ident, str) or ident in seen
                 or not re.fullmatch(r'[A-Za-z0-9._-]{1,100}', ident)):
             continue
-        if row.get('inputModalities') and 'image' not in row['inputModalities']:
+        modalities = row.get('inputModalities')
+        if modalities is not None and (not isinstance(modalities, list) or modalities and 'image' not in modalities):
             continue
-        advertised = normalize_efforts([e.get('reasoningEffort') for e in (row.get('supportedReasoningEfforts') or [])
+        declared = row.get('supportedReasoningEfforts')
+        if not isinstance(declared, list):
+            continue
+        advertised = normalize_efforts([e.get('reasoningEffort') for e in declared
                                         if isinstance(e, dict)])
         aliases = {effort: canonical for effort in advertised
                    if (canonical := canonical_codex_effort(ident, effort)) != effort and canonical in advertised}
@@ -68,27 +77,33 @@ def normalize_models(rows):
     return {'models': models, 'default_model': default, 'source': 'codex_model_list'}
 
 
+async def read_models(rpc, *, include_hidden=False):
+    rows, cursor, cursors = [], None, set()
+    for _ in range(20):
+        params = {'includeHidden': include_hidden, 'limit': 100}
+        if cursor:
+            params['cursor'] = cursor
+        result = await rpc.request('model/list', params, timeout=15)
+        if not isinstance(result, dict) or not isinstance(result.get('data'), list):
+            raise RuntimeError('模型列表响应格式无效，请刷新后重试')
+        rows.extend(result['data'])
+        cursor = result.get('nextCursor')
+        if cursor is not None and not isinstance(cursor, str):
+            raise RuntimeError('模型列表分页游标无效，请刷新后重试')
+        if not cursor:
+            return normalize_models(rows, include_hidden=include_hidden)
+        if cursor in cursors:
+            raise RuntimeError('模型列表分页重复，请刷新后重试')
+        cursors.add(cursor)
+    raise RuntimeError('模型列表分页过多，请刷新后重试')
+
+
 async def fetch_models():
     container = await asyncio.to_thread(ensure_account_container)
     rpc = CodexRPC(REPO_ROOT / 'local/model-catalog', container=container, require_login=False)
-    rows, cursor, cursors = [], None, set()
     try:
         await rpc.start()
-        for _ in range(20):
-            params = {'includeHidden': False, 'limit': 100}
-            if cursor:
-                params['cursor'] = cursor
-            result = await rpc.request('model/list', params, timeout=15)
-            if not isinstance(result, dict) or not isinstance(result.get('data'), list):
-                raise RuntimeError('模型列表响应格式无效，请刷新后重试')
-            rows.extend(result.get('data') or [])
-            cursor = result.get('nextCursor')
-            if not cursor:
-                return normalize_models(rows)
-            if cursor in cursors:
-                raise RuntimeError('模型列表分页重复，请刷新后重试')
-            cursors.add(cursor)
-        raise RuntimeError('模型列表分页过多，请刷新后重试')
+        return await read_models(rpc)
     finally:
         await rpc.close()
 
@@ -108,9 +123,13 @@ def resolve_selection(model, effort):
     selected = next((item for item in catalog['models'] if item['id'] == ident), None)
     if selected is None:
         raise ValueError('模型不在当前列表中，请刷新模型列表后重新选择')
-    canonical = canonical_codex_effort(ident, effort)
+    return ident, resolve_effort(selected, effort)
+
+
+def resolve_effort(selected, effort):
+    canonical = canonical_codex_effort(selected['id'], effort)
     if canonical in selected['efforts']:
         effort = canonical
     if effort not in selected['efforts']:
         raise ValueError('所选模型不支持该推理强度，请重新选择')
-    return ident, effort
+    return effort

@@ -532,12 +532,16 @@ class SessionControls(PlayLifecycle):
     async def _heartbeat(self):
         while True:
             self.metrics.refresh_wall_budget()
-            self.control.heartbeat(paused=self.paused and not self.pausing,
-                phase="pausing" if self.pausing else "chatting" if self.turn_active else "idle",
-                session_id=self.session_id, chat_only=self.chat_only, note_control=not self.external_transport,
-                **self._fast_status(),
-                **self._effort_status(), **self._goal_status(), **self._cutscene_status(), **self._chapter_status(), **self._sim_status(), **self._act_limit_status(), **self._chapter_reset_status(), **self._detour_status(), **self._bridge_reload_status(), **self._playback_status())
+            self._publish_control_state()
             await asyncio.sleep(.5)
+
+    def _publish_control_state(self):
+        self.control.heartbeat(paused=self.paused and not self.pausing,
+            phase="pausing" if self.pausing else "chatting" if self.turn_active else "idle",
+            session_id=self.session_id, chat_only=self.chat_only, note_control=not self.external_transport,
+            **self._fast_status(), **self._effort_status(), **self._goal_status(), **self._cutscene_status(),
+            **self._chapter_status(), **self._sim_status(), **self._act_limit_status(), **self._chapter_reset_status(),
+            **self._detour_status(), **self._bridge_reload_status(), **self._playback_status())
 
     def _applied_control(self, row, note, status):
         if self.external_transport:
@@ -816,7 +820,7 @@ class SessionControls(PlayLifecycle):
                         if row["kind"] == "pause":
                             self.pausing = False
                 self._mark_delivered_notes()
-                if self.turn_active and self.turn_id and not self.turn_done.is_set():
+                if self.turn_active and self.turn_id and not self.turn_done.is_set() and self._can_steer_controls():
                     await self._yield_for_fast_change()
                     for row in list(self.pending_messages):
                         if row.get("attempted_turn") == self.turn_id:
@@ -837,10 +841,7 @@ class SessionControls(PlayLifecycle):
                             # 当前轮次刚结束或暂不能追加输入：下一轮带入，不丢消息。
                             self.control.mark(row["id"], "waiting", "等待下一轮提交")
                             await self._interrupt_user()
-                self.control.heartbeat(paused=self.paused, phase="chatting" if self.turn_active else "idle",
-                    session_id=self.session_id, chat_only=self.chat_only, note_control=not self.external_transport,
-                    **self._fast_status(),
-                    **self._effort_status(), **self._goal_status(), **self._cutscene_status(), **self._chapter_status(), **self._sim_status(), **self._act_limit_status(), **self._chapter_reset_status(), **self._detour_status(), **self._bridge_reload_status(), **self._playback_status())
+                self._publish_control_state()
                 await asyncio.sleep(.1)
         except asyncio.CancelledError:
             raise
@@ -896,7 +897,8 @@ class SessionControls(PlayLifecycle):
                                       else '重载等待已取消，原录像与交接保留，试玩保持暂停')
                     raise
                 self._bridge_reload_failed = False
-                self.paused = True if self.session.done else result.get('owner_was_paused', was_paused)
+                self.paused = (self.session.done or getattr(self, '_model_catalog_fault', False)
+                               or result.get('owner_was_paused', was_paused))
                 if not self.paused and self.pause_at is not None:
                     self.paused_seconds += time.monotonic() - self.pause_at
                     self.pause_at = None
@@ -994,11 +996,15 @@ class SessionControls(PlayLifecycle):
             return  # a turn/start or turn/completed race; recheck state on the next control tick
         self._fast_yield_requested=key
 
+    def _can_steer_controls(self):
+        return True
+
     def _effort_status(self):
         return {'effort_control':not self.external_transport, 'interrupt_control': bool(getattr(self, 'supports_interrupt', False)),'effort':self.metrics.state.effort,
                 'park_control': self._can_park(),
                 'effort_pending':self.metrics.state.effort_pending,'effort_manual':self.manual_effort,
-                'effort_levels':getattr(self, 'runtime_efforts', self.capabilities.effort_levels)}
+                'effort_levels':getattr(self, 'runtime_efforts', self.capabilities.effort_levels),
+                'model_catalog_error':getattr(self.metrics.state, 'model_catalog_error', '')}
 
     def _can_park(self):
         # 挂起以切换：两个执行器相同（原生保存退出到菜单、交还游戏，之后接回原会话续跑）

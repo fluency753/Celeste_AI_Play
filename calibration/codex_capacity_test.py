@@ -204,6 +204,9 @@ class CodexCapacityTests(unittest.IsolatedAsyncioTestCase):
                     session.done_reason = '隔离验证完成'
 
             async def request(method, params, *, timeout=None):
+                if method == 'model/list':
+                    from calibration.model_catalog_test import model
+                    return {'data': [model('test')]}
                 if method == 'thread/start':
                     return {'thread': {'id': 'same-thread'}, 'model': 'test',
                             'activePermissionProfile': {'id': params['permissions']}}
@@ -645,7 +648,10 @@ class CapacityRecordingLifecycleTests(unittest.IsolatedAsyncioTestCase):
             runners = []
             def create_rpc(directory, on_event, on_request, **options):
                 runners.append(on_event.__self__)
-                async def request(method, params):
+                async def request(method, params, **options):
+                    if method == 'model/list':
+                        from calibration.model_catalog_test import model
+                        return {'data': [model('test')]}
                     if method == 'thread/start':
                         return {'thread': {'id': 'retained-thread'}, 'model': 'test',
                                 'activePermissionProfile': {'id': params['permissions']}}

@@ -460,13 +460,6 @@ def make_handler(pinned: Path | None):
                 if data.get('kind') == 'effort':
                     if not control.snapshot().get('effort_control'):
                         raise ValueError('当前主控还不支持手动推理强度，请更新主控后重试')
-                    # 原生 GPT 的档位按 Codex 模型目录预先核对；其他执行器由主控按所选模型声明的档位核对
-                    from orchestrator.session_store import load_json
-                    state_path = directory / 'run_state.json'
-                    engine = (load_json(state_path) if state_path.exists() else {}).get('engine', 'codex')
-                    if data.get('text') != 'auto' and engine == 'codex':
-                        from orchestrator.model_catalog import resolve_selection
-                        _, data['text'] = resolve_selection((read_metrics(directory) or {}).get('model'), data.get('text'))
                 if data.get('kind') in {'chapter_reset', 'action_permissions'} and not control.snapshot().get('chapter_reset_control'):
                     raise ValueError('当前主控不支持实时章节重置策略')
                 if data.get('kind') == 'action_permissions' and control.snapshot().get('action_policy_supported') is not True:
