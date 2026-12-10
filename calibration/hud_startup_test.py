@@ -8,6 +8,7 @@ import threading
 import time
 import shutil
 import subprocess
+from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -255,7 +256,8 @@ class HudStartupTests(unittest.TestCase):
     def test_automatic_start_uses_shared_window_identity_and_only_owns_its_new_process(self):
         from orchestrator.run import start_hud_window
         port, data, _ = self.service(self.root)
-        with patch('orchestrator.run.sys.platform', 'win32'), \
+        windows = SimpleNamespace(platform='win32', executable=sys.executable)
+        with patch('orchestrator.run.sys', windows), \
              patch('overlay.hud_startup.find_hud_window', return_value=None) as find, \
              patch('orchestrator.run.importlib.util.find_spec', return_value=object()), \
              patch('orchestrator.run.subprocess.Popen') as spawn:
@@ -267,7 +269,7 @@ class HudStartupTests(unittest.TestCase):
         spawn.assert_called_once()
         self.assertEqual(spawn.call_args.args[0][1:], ['-m', 'overlay.window'])
         spawn.call_args.kwargs['stdout'].close()
-        with patch('orchestrator.run.sys.platform', 'win32'), \
+        with patch('orchestrator.run.sys', windows), \
              patch('overlay.hud_startup.find_hud_window', return_value=42), \
              patch('orchestrator.run.subprocess.Popen') as spawn:
             self.assertIsNone(start_hud_window(12345, self.root))
