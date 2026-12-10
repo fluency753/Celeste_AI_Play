@@ -16,6 +16,7 @@ from orchestrator.session_store import idle_anchor, latest_run, load_json
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PORTS = (47790, 47792)
+HUD_PORT_IN_USE_EXIT = 3
 HUD_TITLE = 'Celeste AI HUD'
 
 
@@ -75,12 +76,12 @@ def loopback_status(port, path):
         return None
 
 
-def probe_state(port):
+def probe_json(port, path, *, max_bytes=128 * 1024):
     opener = loopback_opener()
     try:
-        with opener.open(f'http://127.0.0.1:{port}/hud/state', timeout=1) as response:
-            data = json.loads(response.read(128 * 1024).decode('utf-8-sig'))
-        return data if isinstance(data, dict) and 'config' in data and 'metrics' in data else None
+        with opener.open(f'http://127.0.0.1:{port}{path}', timeout=1) as response:
+            data = json.loads(response.read(max_bytes).decode('utf-8-sig'))
+        return data if isinstance(data, dict) else None
     except urllib.error.HTTPError as exc:
         exc.close()
         return None
@@ -88,15 +89,22 @@ def probe_state(port):
         return None
 
 
-def run_hud_url(port, run):
-    data = probe_state(port)
+def probe_state(port):
+    data = probe_json(port, '/hud/state')
+    return data if data is not None and 'config' in data and 'metrics' in data else None
+
+
+def matches_run(data, run):
     target = data.get('run') if data is not None else None
     try:
-        if (isinstance(target, str) and Path(target).resolve() == run.resolve()
-                and loopback_status(port, '/hud') == 200):
-            return f'http://127.0.0.1:{port}/hud'
+        return isinstance(target, str) and Path(target).resolve() == run.resolve()
     except (OSError, ValueError):
-        pass
+        return False
+
+
+def run_hud_url(port, run):
+    if matches_run(probe_state(port), run) and loopback_status(port, '/hud') == 200:
+        return f'http://127.0.0.1:{port}/hud'
     return None
 
 
@@ -136,8 +144,7 @@ def _legacy_hud_port(arguments):
     return None
 
 
-def current_hud_url(root=ROOT):
-    """Only use a service after verifying its actual selected run; never restart one."""
+def hud_targets(root=ROOT):
     anchor = latest_run(root) or idle_anchor(root, create=False)
     from orchestrator.conversations import selected_run
     selected = selected_run(anchor)
@@ -153,12 +160,17 @@ def current_hud_url(root=ROOT):
     if obs_port := _recording_hud_port(root):
         ports.append(obs_port)
     ports.extend(DEFAULT_PORTS)
+    return selected, tuple(dict.fromkeys(ports))
 
-    for port in dict.fromkeys(ports):
+
+def current_hud_url(root=ROOT):
+    """Only use a service after verifying its actual selected run; never restart one."""
+    selected, ports = hud_targets(root)
+    for port in ports:
         if url := run_hud_url(port, selected):
             return url
     from .console import ensure_service
-    port = recorded_port or legacy_port or obs_port or DEFAULT_PORTS[0]
+    port = ports[0]
     try:
         ensure_service(port)
     except SystemExit as exc:

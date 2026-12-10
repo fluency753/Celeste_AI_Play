@@ -16,8 +16,10 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import re
+import socket
 import sys
 import threading
 import time
@@ -27,6 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .history import read_history
+from .hud_startup import HUD_PORT_IN_USE_EXIT
 from .layout import Layout
 from .typography import load_font
 from orchestrator.control import RunControl
@@ -275,7 +278,7 @@ def make_handler(pinned: Path | None):
                 metrics = read_metrics(run_dir)
                 config = load_config()
                 payload = {"now": time.time(), "config": config, "metrics": metrics,
-                           "run": str(run_dir) if run_dir else None}
+                           "run": str(run_dir) if run_dir else None, "session_management": pinned is None}
                 self._send(200, json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                            "application/json; charset=utf-8")
             elif path == "/hud/history":
@@ -513,6 +516,20 @@ def start_in_thread(port: int = DEFAULT_PORT, pinned: Path | None = None) -> Thr
     return server
 
 
+def _port_in_use(error: OSError, port: int) -> bool:
+    winerror = getattr(error, "winerror", None)
+    if error.errno == errno.EADDRINUSE or winerror == 10048:
+        return True
+    if winerror != 10013:
+        return False
+    # On Windows an exclusive listener can make a second bind return access denied.
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.25):
+            return True
+    except OSError:
+        return False
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
@@ -524,7 +541,8 @@ def main() -> int:
     try:
         server = HudServer(("127.0.0.1", args.port), make_handler(pinned))
     except OSError as exc:
-        raise SystemExit(f"HUD 无法监听 127.0.0.1:{args.port}：{exc}") from exc
+        print(f"HUD 无法监听 127.0.0.1:{args.port}：{exc}", file=sys.stderr, flush=True)
+        return HUD_PORT_IN_USE_EXIT if _port_in_use(exc, args.port) else 1
     print(f"HUD：http://127.0.0.1:{args.port}/hud（Ctrl+C 结束）", flush=True)
     try:
         server.serve_forever()

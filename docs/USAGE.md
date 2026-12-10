@@ -811,10 +811,10 @@ Codex 开局会在原工作区内完成一轮模型预检，通过后才接管�
 
   ```powershell
   .\.venv\Scripts\python.exe -m overlay.console              # 独立窗口（pywebview，使用系统自带的 WebView2）
-  .\.venv\Scripts\python.exe -m overlay.console --browser    # 用默认浏览器打开 http://127.0.0.1:47790/console
+  .\.venv\Scripts\python.exe -m overlay.console --browser    # 用默认浏览器打开当前 HUD 服务的控制台
   ```
 
-控制台的数据来自 HUD 服务（端口 47790；控制台页面与接口只接受本机访问）。没有 HUD 服务在运行时，控制台把它作为独立后台进程启动；关掉控制台窗口不影响正在进行的运行，窗口开着时每 5 秒检查一次服务，断了就重新启动。端口上是没有控制台的旧版 HUD 服务时，控制台会提示，加 `--restart-service` 让它结束旧服务、启动新版（有主控在运行时不会这样做）。
+控制台使用当前运行的 HUD 服务，页面与接口只接受本机访问。默认会核对服务是否显示当前运行，也可以用 `--port` 指定端口。没有可用服务时，控制台会启动独立后台服务。自动选择遇到端口占用时会尝试备用端口。窗口打开后每 5 秒检查选定的服务，断开后在同一端口恢复。没有主控在运行时，可用 `--restart-service` 替换旧服务。这个选项默认只检查 47790，也可以同时用 `--port` 指定其他端口。
 
 **五个页面**：
 

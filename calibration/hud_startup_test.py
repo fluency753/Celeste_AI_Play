@@ -2,6 +2,7 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import socket
 import sys
 import tempfile
 import threading
@@ -12,7 +13,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
 
-from overlay.hud_startup import HudInstance, current_hud_url, find_hud_window
+from overlay.hud_startup import HUD_PORT_IN_USE_EXIT, HudInstance, current_hud_url, find_hud_window
 from overlay.window import main, open_window
 
 
@@ -29,8 +30,10 @@ class HudStartupTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(data), encoding='utf-8')
 
-    def service(self, run, redirect=None):
+    def service(self, run, redirect=None, *, managed=True, legacy=False, control_text=''):
         data = {'config': {}, 'metrics': {}, 'run': str(run) if run else None}
+        if not legacy:
+            data['session_management'] = managed
         visits = []
 
         class Handler(BaseHTTPRequestHandler):
@@ -41,7 +44,10 @@ class HudStartupTests(unittest.TestCase):
                     self.send_header('Location', redirect)
                     self.end_headers()
                     return
-                body = json.dumps(data).encode()
+                payload = data if self.path != '/api/control' else {
+                    'run': data.get('run'), 'control': {'messages': [control_text]}, 'session_management': managed,
+                }
+                body = json.dumps(payload).encode()
                 self.send_response(200 if data else 503)
                 self.send_header('Content-Length', str(len(body)))
                 self.end_headers()
@@ -205,6 +211,111 @@ class HudStartupTests(unittest.TestCase):
         with patch('overlay.hud_startup.DEFAULT_PORTS', (valid,)):
             self.assertEqual(current_hud_url(self.root), f'http://127.0.0.1:{valid}/hud')
 
+    def test_plain_console_launch_reuses_current_run_on_its_registered_port(self):
+        from overlay.console import main as console_main
+        port, _, visits = self.service(self.run, legacy=True, control_text='x' * 160_000)
+        self.write(self.run / 'hud_endpoint.json', {'port': port})
+        wrong, _, untouched = self.service(self.root / 'elsewhere')
+        with patch('overlay.console.REPO_ROOT', self.root), patch('overlay.hud_startup.DEFAULT_PORTS', (wrong,)), \
+             patch('sys.argv', ['overlay.console', '--browser']), \
+             patch('overlay.console.ensure_service') as ensure, patch('overlay.console.webbrowser.open') as browser:
+            self.assertEqual(console_main(), 0)
+        ensure.assert_not_called()
+        browser.assert_called_once_with(f'http://127.0.0.1:{port}/console')
+        self.assertEqual(visits, ['/hud/state', '/api/control', '/console'])
+        self.assertEqual(untouched, [])
+
+    def test_console_skips_pinned_preview_and_foreign_service(self):
+        from overlay.console import default_console_port
+        from overlay.server import start_in_thread
+        preview = start_in_thread(0, pinned=self.run)
+        self.assertIsNotNone(preview)
+        self.addCleanup(preview.server_close)
+        self.addCleanup(preview.shutdown)
+        other, _, visits = self.service(self.root / 'elsewhere')
+        legacy_preview, _, legacy_visits = self.service(self.run, managed=False, legacy=True)
+        active, _, _ = self.service(self.run)
+        self.write(self.run / 'hud_endpoint.json', {'port': preview.server_port})
+        with patch('overlay.console.REPO_ROOT', self.root), \
+             patch('overlay.hud_startup.DEFAULT_PORTS', (other, legacy_preview, active)), \
+             patch('overlay.console.ensure_service') as ensure:
+            self.assertEqual(default_console_port(), active)
+        ensure.assert_not_called()
+        self.assertEqual(visits, ['/hud/state'])
+        self.assertEqual(legacy_visits, ['/hud/state', '/api/control'])
+
+    def test_console_uses_another_port_only_after_reported_bind_conflict(self):
+        from overlay.console import HudPortInUse, default_console_port
+        blocked, blocked_state, _ = self.service(None)
+        fallback, fallback_state, _ = self.service(None)
+        blocked_state.clear()
+        fallback_state.clear()
+
+        def start(port, **_):
+            if port == blocked:
+                raise HudPortInUse('isolated bind conflict')
+            fallback_state.update(config={}, metrics={}, run=str(self.run), session_management=True)
+
+        with patch('overlay.console.REPO_ROOT', self.root), \
+             patch('overlay.hud_startup.DEFAULT_PORTS', (blocked, fallback)), \
+             patch('overlay.console.ensure_service', side_effect=start) as ensure:
+            self.assertEqual(default_console_port(), fallback)
+        self.assertEqual([call.args[0] for call in ensure.call_args_list], [blocked, fallback])
+
+        fallback_state.clear()
+        with patch('overlay.console.REPO_ROOT', self.root), \
+             patch('overlay.hud_startup.DEFAULT_PORTS', (blocked, fallback)), \
+             patch('overlay.console.ensure_service', side_effect=SystemExit('host launch failed')) as ensure:
+            with self.assertRaisesRegex(SystemExit, 'host launch failed'):
+                default_console_port()
+        ensure.assert_called_once_with(blocked, expected_run=self.run.resolve())
+
+    def test_hud_child_reports_address_in_use_as_a_distinct_exit(self):
+        from overlay.server import main as serve, HudServer
+        with HudServer(('127.0.0.1', 0), BaseHTTPRequestHandler) as occupied:
+            with patch('sys.argv', ['overlay.server', '--port', str(occupied.server_port)]):
+                self.assertEqual(serve(), HUD_PORT_IN_USE_EXIT)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows exclusive socket semantics')
+    def test_hud_child_treats_an_exclusive_windows_listener_as_occupied(self):
+        from overlay.server import main as serve
+        with socket.socket() as occupied:
+            occupied.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            occupied.bind(('0.0.0.0', 0))
+            occupied.listen()
+            with patch('sys.argv', ['overlay.server', '--port', str(occupied.getsockname()[1])]):
+                self.assertEqual(serve(), HUD_PORT_IN_USE_EXIT)
+
+    def test_console_update_restarts_only_the_explicit_port(self):
+        from overlay.console import main as console_main
+        with patch('sys.argv', ['overlay.console', '--respawn-service', '--port', '45002']), \
+             patch('overlay.console.loopback_status', return_value=None) as status, \
+             patch('overlay.console.ensure_service') as ensure, patch('overlay.console.default_console_port') as discover:
+            self.assertEqual(console_main(), 0)
+        status.assert_called_once_with(45002, '/console')
+        ensure.assert_called_once_with(45002)
+        discover.assert_not_called()
+
+    def test_console_restart_without_port_preserves_the_designated_default(self):
+        from overlay.console import main as console_main
+        with patch('sys.argv', ['overlay.console', '--restart-service', '--browser']), \
+             patch('overlay.console.ensure_service') as ensure, patch('overlay.console.default_console_port') as discover, \
+             patch('overlay.console.webbrowser.open'):
+            self.assertEqual(console_main(), 0)
+        ensure.assert_called_once_with(47790, restart=True)
+        discover.assert_not_called()
+
+    def test_automatic_start_refuses_foreign_service_appearing_after_discovery(self):
+        from overlay.console import default_console_port
+        other = {'config': {}, 'metrics': {}, 'run': str(self.root / 'other'), 'session_management': True}
+        with patch('overlay.console.REPO_ROOT', self.root), patch('overlay.hud_startup.DEFAULT_PORTS', (45003,)), \
+             patch('overlay.console.sys.platform', 'win32'), \
+             patch('overlay.console.probe_state', side_effect=[None, None, other]), \
+             patch('overlay.console.stop_service') as stop:
+            with self.assertRaisesRegex(SystemExit, '其他运行'):
+                default_console_port()
+        stop.assert_not_called()
+
     def test_duplicate_opener_only_requests_restore_without_service_or_gui_startup(self):
         instance = MagicMock()
         instance.__enter__.return_value = instance
@@ -276,9 +387,9 @@ class HudStartupTests(unittest.TestCase):
         spawn.assert_not_called()
 
     def test_windows_hud_start_failure_exposes_child_error_and_exact_command(self):
-        from overlay.console import ensure_service
+        from overlay.console import HudPortInUse, ensure_service
         host = self.root / 'host'
-        self.write(host / 'status.json', {'state': 'exited', 'exit_code': 1})
+        self.write(host / 'status.json', {'state': 'exited', 'exit_code': HUD_PORT_IN_USE_EXIT})
         log = host / 'output.log'
         log.write_text('HUD 无法监听 127.0.0.1:45001：[WinError 10048] 测试绑定冲突\n', encoding='utf-8')
         python = r"C:\Python $ env's\python.exe"
@@ -286,7 +397,7 @@ class HudStartupTests(unittest.TestCase):
              patch('overlay.console.probe_state', return_value=None), \
              patch('orchestrator.background.console_python', return_value=python), \
              patch('orchestrator.background.launch', return_value=(host, {})) as launch:
-            with self.assertRaises(SystemExit) as failure:
+            with self.assertRaises(HudPortInUse) as failure:
                 ensure_service(45001)
         launch.assert_called_once_with(['--port', '45001'], service='hud')
         message = str(failure.exception)
