@@ -2,15 +2,18 @@ import asyncio
 import json
 import sys
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stderr
 from io import StringIO
 from pathlib import Path
 from unittest.mock import Mock, call, patch
+from urllib.request import Request, urlopen
 
 from orchestrator.launch_options import build
 from orchestrator.map_task import Map, MapTask, validate_task
 from orchestrator.run import parse_args
+from orchestrator.session_store import load_json, write_json
 
 
 def identity(sid, mode=0):
@@ -309,12 +312,50 @@ class MapTaskTest(unittest.TestCase):
                 with self.subTest(changed=changed), patch.object(sys, 'argv', [*argv, '--map-task', json.dumps(changed)]), \
                      redirect_stderr(StringIO()) as error, self.assertRaises(SystemExit):
                     parse_args()
-                self.assertIn('地图任务续跑只能在原目标之后追加', error.getvalue())
+                self.assertIn('地图任务只能在末尾追加', error.getvalue())
             self.observe(progress, fact(1, 'enter', LOBBY), fact(2, 'clear', MAP_B), live=MAP_B)
             with patch.object(sys, 'argv', [*argv, '--map-task', json.dumps(extended)]), \
                  redirect_stderr(StringIO()) as error, self.assertRaises(SystemExit):
                 parse_args()
             self.assertIn('原地图目标已全部登记完成', error.getvalue())
+
+    def test_resume_adopts_one_checkpoint_even_if_an_append_arrives_after_parsing(self):
+        from orchestrator.run import _main
+
+        original = self.task(goal('clear', MAP_B))
+        state = {'agent': 'fixture', 'save': 'fixture', 'save_slot': 4, 'engine': 'codex', 'sim': False,
+                 'mode': 'explore', 'play_scope': 'map_task', 'cutscene_mode': 'agent', 'map_task': original.spec}
+        write_json(self.dir / 'run_state.json', state)
+        write_json(self.dir / 'metrics.json', {})
+        argv = ['orchestrator.run', '--agent', 'fixture', '--save', 'fixture', '--resume', str(self.dir),
+                '--no-agent', '--no-record']
+        with patch.object(sys, 'argv', argv):
+            cfg, args = parse_args()
+        with patch.object(sys, 'argv', [*argv, '--map-task', json.dumps(original.spec)]):
+            explicit, explicit_args = parse_args()
+
+        target = goal('clear', OTHER)
+        original.append_goal(target, 1)
+        self.observe(original, fact(1, 'clear', MAP_B), live=MAP_B)
+        destination = self.dir / 'resumed'
+        hello = {'map_task': True, 'campaign_catalog': 1, 'chapter_recording': 1}
+        client = Mock()
+        client.call.side_effect = lambda kind: hello if kind == 'hello' else {'catalog_version': 1, **CATALOG}
+
+        with patch('tools.bridge_client.BridgeClient', return_value=client), \
+             patch('orchestrator.bridge_requirements.preflight_bridge', return_value=hello), \
+             patch('orchestrator.run.port_free', return_value=True), \
+             patch('orchestrator.parked_run.check_reserved_slot'), \
+             patch('orchestrator.run.make_run_dir', return_value=destination) as make_run, \
+             patch('orchestrator.run.run_log.attach', side_effect=InterruptedError('fixture before game or recorder')):
+            with self.assertRaisesRegex(ValueError, '须保持原目标顺序'):
+                _main(explicit, explicit_args)
+            make_run.assert_not_called()
+            with self.assertRaisesRegex(InterruptedError, 'fixture before game or recorder'):
+                _main(cfg, args)
+
+        self.assertEqual(cfg.map_task['goals'], [goal('clear', MAP_B), target])
+        self.assertEqual(load_json(destination / 'map_task.json'), load_json(original.path))
 
 
 class MapTaskRecoveryTests(unittest.IsolatedAsyncioTestCase):
@@ -361,7 +402,7 @@ class MapTaskRecoveryTests(unittest.IsolatedAsyncioTestCase):
                     self.control_task.result()
                 rows = self.runner.control.snapshot()['actions']
                 row = next(item for item in rows if item['id'] == ident)
-                if row['status'] != 'queued':
+                if row['status'] not in {'queued', 'working'}:
                     return row
                 await asyncio.sleep(.02)
 
@@ -372,6 +413,162 @@ class MapTaskRecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def resume_from(self, obs):
         self.session.client.call.return_value = {'obs': obs}
         return await self.action('resume')
+
+    async def test_console_appends_to_running_task_and_player_observes_new_queue(self):
+        from overlay.server import start_in_thread
+
+        run = self.session.run_dir
+        write_json(run / 'campaign_catalog.json', CATALOG)
+        write_json(run / 'run_state.json', {'agent': 'fixture', 'save': 'fixture', 'save_slot': 4, 'engine': 'codex',
+                                           'sim': False, 'mode': 'explore', 'play_scope': 'map_task',
+                                           'cutscene_mode': 'agent', 'map_task': self.task.spec})
+        write_json(run / 'metrics.json', {})
+        self.runner._publish_control_state()
+        service = start_in_thread(0, pinned=run)
+        self.assertIsNotNone(service)
+        self.addCleanup(service.server_close)
+        self.addAsyncCleanup(asyncio.to_thread, service.shutdown)
+        base = f'http://127.0.0.1:{service.server_address[1]}'
+
+        def get(request):
+            with urlopen(request, timeout=3) as response:
+                return json.load(response)
+
+        self.assertEqual(await asyncio.to_thread(get, base + '/api/control/map-catalog'),
+                         {'run': str(run), 'maps': CATALOG['maps']})
+        self.runner.turn_active = True
+        self.runner.turn_id = 'ongoing'
+        before = self.task.admission()
+        old_progress = dict(self.task.state)
+        target = goal('clear', OTHER)
+        payload = json.dumps({'run': str(run), 'kind': 'map_task_append', 'chat_only': False,
+                              'text': json.dumps({'goal': target, 'expected_total': 1})}).encode()
+        request = Request(base + '/api/control', data=payload, headers={'Content-Type': 'application/json'})
+        first = await asyncio.to_thread(get, request)
+        self.assertEqual((await self.action_result(first['id']))['status'], 'submitted')
+        snapshot = await asyncio.to_thread(get, f"{base}/api/control?map_append_id={first['id']}")
+        self.assertEqual(snapshot['control']['map_append_receipt']['status'], 'submitted')
+        retry = await asyncio.to_thread(get, request)
+        self.assertIn('目标列表已变化', (await self.action_result(retry['id']))['detail'])
+        self.assertEqual(self.task.admission(), before)
+        self.assertEqual(self.task.state, old_progress)
+        self.assertFalse(self.runner.paused)
+        self.assertEqual(self.runner.turn_id, 'ongoing')
+        self.assertFalse(self.runner.pending_messages)
+        self.session.client.call.assert_not_called()
+
+        argv = ['orchestrator.run', '--agent', 'fixture', '--save', 'fixture', '--resume', str(run), '--no-agent']
+        with patch.object(sys, 'argv', argv):
+            resumed, _ = parse_args()
+        self.assertEqual(resumed.map_task['goals'], [goal('clear', MAP_B), target])
+        status = {'current': 'OuiChapterSelect', 'ready': True}
+        self.session.client.call.return_value = {'obs': {**self.observations(scene='Overworld'), 'menu': status}}
+        result = await self.runner._request('item/tool/call', {'tool': 'celeste_observe', 'arguments': {}})
+        self.assertTrue(result['success'], result)
+        prefix = '当前地图目标状态\n'
+        observed = next(json.loads(row['text'][len(prefix):]) for row in result['contentItems']
+                        if row.get('text', '').startswith(prefix))
+        self.assertEqual(observed['goal'], goal('clear', MAP_B))
+        self.assertEqual(observed['remaining'], [dict(target, name=OTHER['sid'], side=None)])
+
+        self.session.client.call.reset_mock()
+        self.session._commit_map_task(self.observations(live=MAP_B, facts=[fact(1, 'clear', MAP_B)]))
+        self.assertFalse(self.session.done)
+        self.assertIn(Map.read(OTHER), self.task.allowed())
+
+    async def test_append_in_pause_rejects_invalid_goals_and_handles_failed_persistence(self):
+        self.runner.paused = True
+        target = goal('clear', OTHER)
+        request = json.dumps({'goal': target, 'expected_total': 1})
+        original = load_json(self.task.path)
+        invalid = await self.action('map_task_append', json.dumps({'goal': goal('clear', identity('absent')),
+                                                                   'expected_total': 1}))
+        self.assertEqual(invalid['status'], 'error')
+        self.assertIn('游戏未加载地图', invalid['detail'])
+        with patch('orchestrator.map_task.write_json', side_effect=OSError('fixture write error')):
+            failed = await self.action('map_task_append', request)
+        self.assertEqual(failed['status'], 'error')
+        self.assertIn('fixture write error', failed['detail'])
+        self.assertEqual(load_json(self.task.path), original)
+        self.assertEqual(len(self.task.goals), 1)
+        self.assertEqual((await self.action('map_task_append', request))['status'], 'submitted')
+        self.assertTrue(self.runner.paused)
+        self.assertEqual(load_json(self.task.path)['spec']['goals'][-1], target)
+        self.session.client.call.assert_not_called()
+        self.assertEqual((await self.action('resume'))['status'], 'submitted')
+        self.assertIn('默认 observe 会显示当前和后续地图目标', self.runner.resume_notice)
+
+    async def test_append_rejects_a_final_clear_still_in_settlement(self):
+        self.session._commit_map_task(self.observations(live=MAP_B, facts=[fact(1, 'clear', MAP_B)]))
+        self.assertFalse(self.session.done)
+        rejected = await self.action('map_task_append', json.dumps({'goal': goal('clear', OTHER), 'expected_total': 1}))
+        self.assertEqual(rejected['status'], 'error')
+        self.assertIn('原地图目标已全部登记完成', rejected['detail'])
+        self.assertEqual(len(self.task.goals), 1)
+
+    async def test_shutdown_waits_for_claimed_append_and_rejects_unclaimed_requests(self):
+        started, continue_worker = threading.Event(), threading.Event()
+        append = self.session.append_map_goal
+
+        def hold_before_append(*args):
+            started.set()
+            self.assertTrue(continue_worker.wait(3))
+            append(*args)
+
+        target = goal('clear', OTHER)
+        with patch.object(self.session, 'append_map_goal', side_effect=hold_before_append):
+            ident = self.runner.control.enqueue('map_task_append', json.dumps({'goal': target, 'expected_total': 1}))
+            try:
+                self.assertTrue(await asyncio.to_thread(started.wait, 3))
+                for _ in range(3):
+                    self.control_task.cancel()
+                    await asyncio.sleep(0)
+                self.assertFalse(self.control_task.done())
+                self.assertEqual(len(load_json(self.task.path)['spec']['goals']), 1)
+                waiting = self.runner.control.enqueue('map_task_append', json.dumps({'goal': target, 'expected_total': 2}))
+                for _ in range(10):
+                    self.runner.control.enqueue('pause')
+            finally:
+                continue_worker.set()
+            await asyncio.gather(self.control_task, return_exceptions=True)
+        self.runner.control.heartbeat(stopped=True)
+        snapshot = self.runner.control.snapshot(map_append_id=waiting)
+        self.assertNotIn(ident, {row['id'] for row in snapshot['actions']})
+        self.assertEqual(snapshot['map_append_receipt']['status'], 'error')
+        self.assertFalse(self.runner.control.begin_map_append(waiting))
+        action = self.runner.control.snapshot(map_append_id=ident)['map_append_receipt']
+        self.assertEqual(action['status'], 'submitted')
+        self.assertEqual(load_json(self.task.path)['spec']['goals'][-1], target)
+
+    async def test_append_waiting_for_game_lock_does_not_delay_stop(self):
+        game_locked, release_game, append_waiting = (threading.Event() for _ in range(3))
+        append = self.session.append_map_goal
+
+        def hold_game_lock():
+            with self.session.lock:
+                game_locked.set()
+                self.assertTrue(release_game.wait(5))
+
+        def attempt_append(*args):
+            append_waiting.set()
+            append(*args)
+
+        with patch.object(self.session, 'append_map_goal', side_effect=attempt_append):
+            async with self.runner.action_lock:
+                game = asyncio.create_task(asyncio.to_thread(hold_game_lock))
+                try:
+                    self.assertTrue(await asyncio.to_thread(game_locked.wait, 3))
+                    request = json.dumps({'goal': goal('clear', OTHER), 'expected_total': 1})
+                    append_id = self.runner.control.enqueue('map_task_append', request)
+                    self.assertTrue(await asyncio.to_thread(append_waiting.wait, 3))
+                    stop_id = self.runner.control.enqueue('stop')
+                    self.assertTrue(await asyncio.to_thread(self.session.goals.stop_motion.wait, 3))
+                finally:
+                    release_game.set()
+                    await game
+            self.assertEqual((await self.action_result(stop_id))['status'], 'submitted')
+            self.assertEqual((await self.action_result(append_id))['status'], 'error')
+        self.assertEqual(len(self.task.goals), 1)
 
     async def test_live_request_and_scoped_recovery_after_approval(self):
         request = await self.request(OTHER_LOBBY)

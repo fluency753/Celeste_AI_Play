@@ -3438,6 +3438,13 @@ class GameSession:
                         self._persist_completion_pending()
                 else:self._chapter_complete()
 
+    def append_map_goal(self, goal, expected_total):
+        with self.lock:
+            if not self.map_task or self.done or self.client is None or self.goals.stop_motion.is_set():
+                raise ValueError('当前没有进行中的地图任务')
+            self.map_task.append_goal(goal, expected_total)
+            self.cfg.map_task = self.map_task.spec
+
     def request_map_entry(self, sid, mode, reason):
         from .map_task import Map
         with self.lock:

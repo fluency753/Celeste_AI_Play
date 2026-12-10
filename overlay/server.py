@@ -244,11 +244,24 @@ def make_handler(pinned: Path | None):
                     self._send(200, json.dumps(payload, ensure_ascii=False).encode('utf-8'), 'application/json')
                 except (RuntimeError, OSError, ValueError, TimeoutError) as exc:
                     self._send(503, json.dumps({'models': [], 'error': '无法读取模型列表：' + str(exc)}, ensure_ascii=False).encode('utf-8'), 'application/json')
+            elif path == "/api/control/map-catalog":
+                directory = current_run(pinned)
+                try:
+                    if directory is None:
+                        raise ValueError('当前没有地图任务')
+                    from orchestrator.session_store import load_json
+                    catalog = load_json(directory / 'campaign_catalog.json')
+                    self._json(200, {'run': str(directory), 'maps': catalog['maps']}, cors=False)
+                except (OSError, ValueError, KeyError) as exc:
+                    self._json(400, {'error': '无法读取本次地图目录：' + str(exc)}, cors=False)
             elif path == "/api/control":
+                from urllib.parse import parse_qs
+                append_id = parse_qs(urlparse(self.path).query).get('map_append_id', [None])[0]
                 directory = current_run(pinned)
                 metrics = read_metrics(directory) or {}
                 payload = {"run": str(directory), "model": metrics.get("model"), "room": metrics.get("room"),
-                           "control": RunControl(directory).snapshot() if directory else {"connected": False}}
+                           "control": (RunControl(directory).snapshot(map_append_id=append_id)
+                                       if directory else {"connected": False})}
                 from orchestrator.chat import can_wake
                 from orchestrator.conversations import catalog, read_json, session_key
                 selected = read_json(directory / "run_state.json") if directory else {}

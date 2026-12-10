@@ -352,26 +352,14 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
     saved_scope = previous['state'].get('play_scope', 'chapter') if previous else 'chapter'
     cfg.play_scope = args.scope or saved_scope
     saved_task = previous['state'].get('map_task') if previous else None
-    args.append_map_task = False
     if args.map_task is not None or saved_task is not None or saved_scope == 'map_task':
-        from .map_task import validate_task
+        from .map_task import read_checkpoint, resume_spec, validate_task
         try:
-            cfg.map_task = validate_task(json.loads(args.map_task) if args.map_task is not None else saved_task)
-            if previous and args.map_task is not None:
-                original = validate_task(saved_task)
-                prefix = cfg.map_task['goals'][:len(original['goals'])]
-                if {**cfg.map_task, 'goals': prefix} != original:
-                    raise ValueError('地图任务续跑只能在原目标之后追加，须保持原目标顺序与范围')
-                if len(prefix) < len(cfg.map_task['goals']):
-                    progress = load_json(previous['dir'] / 'map_task.json')
-                    index = progress.get('index') if isinstance(progress, dict) else None
-                    if type(index) is not int or not 0 <= index <= len(prefix):
-                        raise ValueError('原地图任务的进度记录无效')
-                    if index == len(prefix) or progress.get('completed'):
-                        raise ValueError('原地图目标已全部登记完成，请另开任务')
-                    if len(cfg.map_task['goals']) > 100:
-                        raise ValueError('追加后的地图目标（含自动尾声）最多 100 项')
-                    args.append_map_task = True
+            requested = validate_task(json.loads(args.map_task)) if args.map_task is not None else None
+            if previous:
+                cfg.map_task = resume_spec(read_checkpoint(previous['dir'], saved_task), requested)
+            else:
+                cfg.map_task = requested
         except (OSError, ValueError) as exc:
             ap.error(str(exc))
         if (args.scope or args.chapter is not None or args.chapters or args.segments or args.create_save
@@ -2046,16 +2034,20 @@ def _main(cfg, args) -> int:
     if getattr(cfg, 'map_task', None):
         from tools.bridge_client import BridgeClient
         from .campaign_catalog import read_catalog
-        from .map_task import MapTask
+        from .map_task import MapTask, read_checkpoint, resume_spec
         if hello.get('map_task') is not True:
             raise RuntimeError('地图任务需要支持持久范围和原生目标事件的 Bridge')
+        checkpoint = None
         client = BridgeClient(port=cfg.bridge_port, timeout=30)
         try:
             catalog = read_catalog(client)
+            if previous:
+                # Read the goal list and its cursor together after acquiring the bridge.
+                checkpoint = read_checkpoint(previous['dir'], previous['state'].get('map_task'), required=True)
+                cfg.map_task = resume_spec(checkpoint, cfg.map_task if args.map_task is not None else None)
+                MapTask(cfg.map_task, catalog, previous['dir'], cfg.save_slot, save_state=False, checkpoint=checkpoint)
         finally:
             client.close()
-        if getattr(args, 'append_map_task', False):
-            MapTask(cfg.map_task, catalog, previous['dir'], cfg.save_slot, save_state=False)
     saved_recording = None
     try:
         parked_source = getattr(cfg, '_parked_source', None)
@@ -2110,9 +2102,7 @@ def _main(cfg, args) -> int:
     run_dir = make_run_dir(cfg.agent, hud_port=None if args.no_hud else args.hud_port)
     if getattr(cfg, 'map_task', None):
         write_json(run_dir / 'campaign_catalog.json', catalog, indent=2)
-        if previous:
-            shutil.copyfile(previous['dir'] / 'map_task.json', run_dir / 'map_task.json')
-        cfg._map_task_runtime = MapTask(cfg.map_task, catalog, run_dir, cfg.save_slot)
+        cfg._map_task_runtime = MapTask(cfg.map_task, catalog, run_dir, cfg.save_slot, checkpoint=checkpoint)
     run_log.attach(run_dir)   # Timestamped copy of this process's output, including what came before.
     from .pause_callback import owner
     callback = owner(cfg, run_dir, args.previous['dir'] if args.previous else None)

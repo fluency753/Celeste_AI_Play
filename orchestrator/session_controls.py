@@ -561,15 +561,31 @@ class SessionControls(PlayLifecycle):
             from .pause_callback import owner
             owner(self.cfg, self.run_dir).resumed()
             if not self.external_transport:
-                self.resume_notice = notification('resume', facts='用户已恢复试玩；任务范围、权限和停止条件未改变。', cfg=self.cfg)
+                facts = ('用户已恢复试玩；默认 observe 会显示当前和后续地图目标。'
+                         if getattr(self.session, 'map_task', None)
+                         else '用户已恢复试玩；任务范围、权限和停止条件未改变。')
+                self.resume_notice = notification('resume', facts=facts, cfg=self.cfg)
 
     async def _resume_control(self, row):
         self._resume_play()
         self.control.mark(row['id'], 'submitted', '已继续试玩')
 
+    def _append_map_goal(self, row):
+        try:
+            request = json.loads(row['text'])
+            self.session.append_map_goal(request['goal'], request['expected_total'])
+        except Exception as exc:
+            self.control.mark(row['id'], 'error', str(exc))
+        else:
+            self.control.mark(row['id'], 'submitted', '已追加地图目标')
+
     async def _controls(self):
+        map_append = None
         try:
             while True:
+                if map_append is not None and map_append.done():
+                    await map_append
+                    map_append = None
                 await self._check_goal()
                 for row in self.control.pending():
                     try:
@@ -598,6 +614,12 @@ class SessionControls(PlayLifecycle):
                                     self._applied_control(row, note, '目标已生效')
                                 else:
                                     self.control.mark(row["id"], "submitted", "目标条件已满足，正在保存录像")
+                        elif row["kind"] == "map_task_append":
+                            if self.session is None or self.chat_only or self.stop_requested or self.goal_finishing:
+                                raise ValueError('当前没有进行中的地图任务')
+                            if map_append is None and self.control.begin_map_append(row['id']):
+                                # Waiting for the game lock must not delay stop or pause controls.
+                                map_append = asyncio.create_task(asyncio.to_thread(self._append_map_goal, row))
                         elif row["kind"] == "map_task_entry":
                             if self.session is None or not getattr(self.session, 'map_task', None):
                                 raise ValueError('当前没有进行中的地图任务')
@@ -843,8 +865,18 @@ class SessionControls(PlayLifecycle):
                             await self._interrupt_user()
                 self._publish_control_state()
                 await asyncio.sleep(.1)
-        except asyncio.CancelledError:
-            raise
+        finally:
+            if map_append is not None:
+                # The final summary must see every append accepted by this controller.
+                cancelled = False
+                while not map_append.done():
+                    try:
+                        await asyncio.shield(map_append)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                map_append.result()
+                if cancelled:
+                    raise asyncio.CancelledError
 
     def _owns_bridge_connection(self):
         client = getattr(self.session, 'client', None) if self.session is not None else None
@@ -1019,10 +1051,14 @@ class SessionControls(PlayLifecycle):
 
     def _chapter_status(self):
         if self.session is None or not hasattr(self.session, "chapter_plan") or self.chat_only:
-            return {"chapters_control": False}
-        return {"chapters_control": not (self.session.done or self.external_transport
-                                         or getattr(self.session, 'map_task', None)),
-                "chapter_plan": self.session.chapter_plan()}
+            return {"chapters_control": False, "map_task_append_control": False}
+        plan = self.session.chapter_plan()
+        task = plan.get('map_task')
+        return {"chapters_control": not (self.session.done or self.external_transport or task),
+                "map_task_append_control": bool(task and not (self.session.done or self.stop_requested or self.goal_finishing
+                                                               or task['completed'] or task['index'] >= task['total']
+                                                               or task['total'] >= 100)),
+                "chapter_plan": plan}
 
     def _goal_status(self):
         if self.session is None or not hasattr(self.session, "goals"):
