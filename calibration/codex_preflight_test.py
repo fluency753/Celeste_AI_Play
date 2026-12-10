@@ -1,4 +1,5 @@
 """A real completion boundary gates game startup; RPC and bridge are isolated."""
+import sys
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,9 +14,10 @@ class CodexPreflightTests(unittest.IsolatedAsyncioTestCase):
     async def test_same_thread_and_turn_must_complete_with_target_model(self):
         for status in ('completed', 'failed'):
             with self.subTest(status=status), tempfile.TemporaryDirectory() as directory:
-                def rpc_factory(_, *, on_event, container, placement):
+                def rpc_factory(_, *, on_event, container, placement, refresh_login_on_start):
                     self.assertEqual(container, 'workspace-container')
                     self.assertEqual(placement.name, 'container')
+                    self.assertTrue(refresh_login_on_start)
 
                     async def request(method, params):
                         if method == 'thread/start':
@@ -46,6 +48,32 @@ class CodexPreflightTests(unittest.IsolatedAsyncioTestCase):
                     else:
                         await verify_model(cfg, 'workspace-container', Path(directory))
                 close.assert_awaited_once()
+
+    async def test_rebinding_tool_port_in_same_workspace_does_not_refresh_again(self):
+        from calibration.detour_test import DetourGame
+        from orchestrator import run
+        from orchestrator.config import CHAPTER_SIDS
+
+        for checked in (None, ('workspace-container', 0)):
+            with self.subTest(preflight=checked), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                argv = ['run', '--engine', 'codex', '--agent', 'fixture', '--save', 'test',
+                        '--save-slot', '7', '--chapter', '1', '--cutscene-mode', 'agent', '--skip-enter',
+                        '--no-record', '--no-hud', '--no-hud-mod', '--no-hud-window', '--mcp-port', '0']
+                with patch.object(sys, 'argv', argv):
+                    cfg, args = run.parse_args()
+                args.codex_preflight = checked
+                bridge = DetourGame(start=(CHAPTER_SIDS[1], 'A'), save='test', slot=7)
+                with (patch('orchestrator.config.REPO_ROOT', root),
+                      patch('orchestrator.game_session.BridgeClient', return_value=bridge),
+                      patch.object(run, 'ensure_container', return_value='workspace-container') as provision,
+                      patch('orchestrator.codex_agent.CodexRunner.run', autospec=True,
+                            return_value='fixture done') as player):
+                    await run.run_async(cfg, args, root, None)
+                self.assertNotEqual(cfg.mcp_port, 0)
+                provision.assert_called_once()
+                player.assert_awaited_once()
+                self.assertIs(player.await_args.args[0].rpc.refresh_login_on_start, checked is None)
 
 
 class GameStartupTests(unittest.TestCase):

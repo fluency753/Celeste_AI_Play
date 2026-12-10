@@ -4,8 +4,10 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import AsyncMock
 
-from orchestrator.codex_rpc import CodexRPC, CodexRPCError
+from orchestrator.codex_container import CodexLoginRequired
+from orchestrator.codex_rpc import CodexRPC, CodexRPCError, LOGIN_REFRESH_TIMEOUT
 
 
 class CodexRPCReadTests(unittest.IsolatedAsyncioTestCase):
@@ -97,6 +99,36 @@ class CodexRPCReadTests(unittest.IsolatedAsyncioTestCase):
             await rpc.pending[1]
         self.assertEqual(caught.exception.error, error)
         self.assertTrue(is_model_unavailable(caught.exception))
+
+    async def test_failed_startup_refresh_surfaces_timeout_or_login_required(self):
+        rpc = CodexRPC(self.directory, container='fixture')
+        for args, expected in (
+                ({'return_value': {'account': None, 'requiresOpenaiAuth': True}}, CodexLoginRequired),
+                ({'side_effect': CodexRPCError({'message': '401 Unauthorized'})}, CodexLoginRequired),
+                ({'side_effect': CodexRPCError({'message': 'Your access token could not be refreshed because '
+                    'your refresh token has expired. Please log out and sign in again.'})}, CodexLoginRequired),
+                ({'side_effect': CodexRPCError({'message': 'Your access token could not be refreshed because '
+                    'your refresh token was revoked. Please log out and sign in again.'})}, CodexLoginRequired),
+                ({'side_effect': CodexRPCError({'message': 'Your access token could not be refreshed. '
+                    'Please log out and sign in again.'})}, CodexLoginRequired),
+                ({'side_effect': TimeoutError()}, RuntimeError),
+                ({'return_value': {}}, RuntimeError)):
+            with self.subTest(args=args), self.assertRaises(expected) as caught:
+                rpc.request = AsyncMock(**args)
+                await rpc._refresh_login_token()
+            rpc.request.assert_awaited_once_with('account/read', {'refreshToken': True}, timeout=LOGIN_REFRESH_TIMEOUT)
+            if expected is CodexLoginRequired:
+                self.assertEqual(caught.exception.container, 'fixture')
+            else:
+                self.assertIn('刷新登录令牌', str(caught.exception))
+
+    async def test_startup_refresh_preserves_rpc_refusal(self):
+        rpc = CodexRPC(self.directory)
+        error = {'code': -32601, 'message': 'Unsupported method'}
+        rpc.request = AsyncMock(side_effect=CodexRPCError(error))
+        with self.assertRaisesRegex(CodexRPCError, '刷新登录令牌.*Unsupported method') as caught:
+            await rpc._refresh_login_token()
+        self.assertEqual(caught.exception.error, error)
 
 
 if __name__ == '__main__':

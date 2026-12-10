@@ -185,6 +185,10 @@ class RunControl:
         with self._db() as db:
             db.execute("UPDATE actions SET status=?,detail=? WHERE id=?", (status, detail, ident))
 
+    def cancel_queued(self, ident, detail):
+        with self._db() as db:
+            db.execute("UPDATE actions SET status='error',detail=? WHERE id=? AND status='queued'", (detail, ident))
+
     def begin_map_append(self, ident):
         with self._db() as db:
             return db.execute("UPDATE actions SET status='working',detail=? "

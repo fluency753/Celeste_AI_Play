@@ -10,6 +10,7 @@ import argparse
 import asyncio
 import json
 import shutil
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -179,12 +180,21 @@ async def chat(directory, name_request=None, allow_programs=False, sim=False, fr
                                resume=not pending, chat_only=True, naming_only=bool(name_request),
                                include_task=cfg.map_task is None) as runner:
             runner.ready_to_play = state.get('session_kind') == 'ready'
+            naming_action = None
             if name_request:
                 from .save_naming import name_prompt
-                runner.control.enqueue('message', name_prompt())
+                naming_action = runner.control.enqueue('message', name_prompt())
             try:
                 await runner.run()
             finally:
+                if naming_action is not None:
+                    primary = sys.exception()
+                    try:
+                        runner.control.cancel_queued(naming_action, '取名会话已退出，未提交取名请求')
+                    except Exception as cleanup:
+                        if primary is None:
+                            raise
+                        primary.add_note(f'清除未提交的取名请求失败：{cleanup}')
                 if pending and getattr(runner, 'turns', 0):
                     _clear_pending(directory)   # 新会话已经开始：之后按编号接续
             if name_request:

@@ -73,6 +73,38 @@ class ChatFrozenTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 asyncio.run(chat(run, name_request="r1"))
 
+    def test_failed_login_at_naming_startup_cancels_only_its_request(self):
+        from orchestrator.codex_container import CodexLoginRequired
+
+        @asynccontextmanager
+        async def fake_host(cfg, directory, metrics, container, **options):
+            control = RunControl(directory)
+
+            async def run_agent():
+                self.assertTrue(options['naming_only'])
+                self.assertEqual(len(control.pending()), 2)
+                raise CodexLoginRequired(container)
+
+            yield SimpleNamespace(run=run_agent, control=control)
+
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            state = {'engine': 'codex', 'session_kind': 'ready', 'agent': 'naming-test',
+                     'model': 'gpt-6.2-sol', 'effort': 'medium', 'session_id': 'existing-session'}
+            (directory / 'run_state.json').write_text(json.dumps(state), encoding='utf-8')
+            (directory / 'prepare_summary.json').write_text(
+                '{"engine":"codex","kb_study":{"complete":true}}', encoding='utf-8')
+            (directory / 'metrics.json').write_text('{}', encoding='utf-8')
+            control = RunControl(directory)
+            message = control.enqueue('message', '保留这条消息')
+            with (patch('orchestrator.chat.host_runner', fake_host),
+                  patch('orchestrator.chat.ensure_container', return_value='isolated-container'),
+                  self.assertRaisesRegex(CodexLoginRequired, 'isolated-container login')):
+                asyncio.run(chat(directory, name_request='r1'))
+            self.assertEqual([row['id'] for row in control.pending()], [message])
+            self.assertEqual(control.snapshot()['actions'][0]['status'], 'error')
+            self.assertFalse((directory / 'save_name_result.json').exists())
+
     def test_neither_state_is_refused(self):
         with tempfile.TemporaryDirectory() as folder:
             run = make_run(folder, completed=False, user_stopped=False, game_released=True)

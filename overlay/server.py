@@ -46,9 +46,10 @@ _wake_lock = threading.Lock()
 def waking(directory):
     try:
         host = json.loads((directory / "chat_host.json").read_text(encoding="utf-8"))
+        from orchestrator.conversations import login_refresh_allowance
         from orchestrator.session_store import load_json
         status = load_json(Path(host["directory"]) / "status.json")   # shared read: never blocks the host's replace
-        return status.get("state") == "running" and time.time() - host["wall"] < 60
+        return status.get("state") == "running" and time.time() - host["wall"] < 60 + login_refresh_allowance(directory)
     except (OSError, ValueError, KeyError, TypeError):
         return False
 

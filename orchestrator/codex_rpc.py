@@ -16,6 +16,8 @@ DISCONNECT_LOG = 'app_server_exits.jsonl'
 STDERR_TAIL_BYTES = 4000
 STDERR_TAIL_LINES = 12
 CODEX_MULTI_AGENT_ENABLED = False
+# Native account/read can spend 45 s on OAuth and another 15 s on workspace routing.
+LOGIN_REFRESH_TIMEOUT = 65
 
 
 def codex_executable() -> str:
@@ -70,7 +72,8 @@ class CodexRPCError(RuntimeError):
 
 class CodexRPC:
     def __init__(self, directory: Path, on_event=None, on_request=None, *, container=None,
-                 before_start=None, environment=None, require_login=True, placement=None):
+                 before_start=None, environment=None, require_login=True, placement=None,
+                 refresh_login_on_start=False):
         self.directory = directory
         self.on_event, self.on_request = on_event, on_request
         self.proc = None
@@ -82,6 +85,7 @@ class CodexRPC:
         self.stderr = None
         self.container = container
         self.require_login = require_login
+        self.refresh_login_on_start = refresh_login_on_start
         from .execution import CodexMaintenanceHost, ContainerEnvironment
         self.placement = placement or (ContainerEnvironment() if container else CodexMaintenanceHost())
         self.before_start = before_start
@@ -123,7 +127,26 @@ class CodexRPC:
                 raise fault from None
             raise
         await self.send({"method": "initialized"})
+        if self.refresh_login_on_start:
+            await self._refresh_login_token()
         return result
+
+    async def _refresh_login_token(self):
+        from .codex_container import CodexLoginRequired
+        from .codex_recovery import requires_login
+
+        try:
+            result = await self.request('account/read', {'refreshToken': True}, timeout=LOGIN_REFRESH_TIMEOUT)
+        except TimeoutError as exc:
+            raise RuntimeError('Codex 启动前刷新登录令牌超时') from exc
+        except CodexRPCError as exc:
+            if requires_login(exc):
+                raise CodexLoginRequired(self.container) from exc
+            raise CodexRPCError(exc.error, context='Codex 启动前刷新登录令牌的请求失败') from exc
+        if not isinstance(result, dict) or 'account' not in result or type(result.get('requiresOpenaiAuth')) is not bool:
+            raise RuntimeError('Codex 刷新登录令牌的响应格式无效')
+        if self.require_login and result['account'] is None and result['requiresOpenaiAuth']:
+            raise CodexLoginRequired(self.container)
 
     async def send(self, data):
         async with self.write_lock:

@@ -69,7 +69,7 @@ class CodexRunner(ModelRecovery, SessionControls):
     def __init__(self, cfg, run_dir, session, metrics, container, study=None, *, game_server=None,
                  session_id=None, resume=False, resume_note=None, playback=None,
                  prepare_only=False, start_paused=False, chat_only=False, naming_only=False,
-                 include_task=True, announce_goal=True):
+                 include_task=True, announce_goal=True, refresh_login_on_start=True):
         self.cfg, self.run_dir, self.session, self.metrics = cfg, run_dir, session, metrics
         self.execution = execution_environment(cfg, engine='codex')
         self.container, self.study, self.game_server = container, study, game_server
@@ -114,7 +114,7 @@ class CodexRunner(ModelRecovery, SessionControls):
         self.rpc = CodexRPC(run_dir / "codex-control", self._event, self._rpc_request, container=container,
                             before_start=self._start_native_gate,
                             environment={'MCP_PORT': str(cfg.mcp_port), 'CELESTE_NATIVE_TOKEN': self.native_token},
-                            placement=self.execution)
+                            placement=self.execution, refresh_login_on_start=refresh_login_on_start)
         self._events = None
         self._last_public = 0.0
         self._network_usage = None

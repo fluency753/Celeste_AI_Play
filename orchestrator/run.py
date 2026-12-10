@@ -1622,10 +1622,14 @@ async def _run_connected_session(cfg, args, run_dir, token, previous, study, met
             publish_user_note(run_dir, getattr(args, "note_text", None))
             cfg._user_note = getattr(args, "note_text", None)   # 每次上下文压缩后重发原文（note_reminders）
             from .runtimes import runtime
+            # Rebinding the tool port can rebuild the same workspace without changing its login.
+            login_checked = preflight is not None and preflight[0] == container
+            login_options = {'refresh_login_on_start': not login_checked} if cfg.engine == 'codex' else {}
             runner = runtime(cfg.engine).runner(cfg, run_dir, session, metrics, container, study,
                 game_server=server, token=token, session_id=session_id,
                 resume=resumed_session is not None, resume_note=note,
                 **restore_task_flags(cfg, previous, getattr(args, 'initial_goal', None)),
+                **login_options,
                 playback=playback if playback.collect else None, start_paused=args.start_paused)
             print(f"[run] 启动智能体：model={cfg.model} effort={cfg.effort} 运行方式 {cfg.runtime} "
                   f"预算 {cfg.max_minutes:g} 分钟", flush=True)
