@@ -9,8 +9,8 @@
     .\\.venv\\Scripts\\python.exe -X utf8 tools\\smoke_run.py --check runs\\smoke\\<时间>     只核对一次已经结束的运行
 
 两条控制线同时冒烟（docs/两条控制线.md）：在两个窗口里各跑一条，第二条线默认智能体标签 smoke-2、不录像，
-游戏是指定给第二条线的 AI 副本：
-    .\\.venv\\Scripts\\python.exe -X utf8 tools\\smoke_run.py --save-slot 7
+游戏是指定给第二条线的 AI 副本；第一条线不想动 OBS 时加 --no-record：
+    .\\.venv\\Scripts\\python.exe -X utf8 tools\\smoke_run.py --save-slot 7 --no-record
     .\\.venv\\Scripts\\python.exe -X utf8 tools\\smoke_run.py --line 2 --save-slot 7
 
 启动方式与控制台相同（独立宿主），用内置的“默认”配置，不改本机选中的配置。模型打不过去不算失败：
@@ -113,7 +113,7 @@ def launch(args) -> Path:
     options = {'engine': 'claude', 'provider': args.provider, 'model': args.model, 'effort': args.effort,
                'agent': args.agent, 'mode': 'explore', 'chapters': sorted({c for c, _ in args.segment_list}),
                'segments': args.segment_list, 'save': {'name': args.save, 'slot': args.save_slot, 'create': False},
-               'max_minutes': args.max_minutes, 'study': False, 'record': True, 'recording_mode': 'chapter',
+               'max_minutes': args.max_minutes, 'study': False, 'record': not args.no_record, 'recording_mode': 'chapter',
                'cutscene_mode': 'auto', 'bridge_port': args.bridge_port, 'hud_port': args.hud_port}
     extra = []
     if args.until_room:
@@ -292,6 +292,8 @@ def main(argv=None) -> int:
     parser.add_argument('--grace-minutes', type=float, default=20, help='预算之外留给启动、收尾与录像后处理的时间')
     parser.add_argument('--profile', default='default', help='使用的配置（默认内置的“默认”）')
     parser.add_argument('--keep-frozen', action='store_true', help='结束后不交还游戏控制（留着冻结的现场）')
+    parser.add_argument('--no-record', action='store_true',
+                        help='不录像（不启动 OBS；核对里跳过录像那几项）。第二条线总是不录像')
     parser.add_argument('--bridge-port', type=int, default=None, help='桥接端口（默认按控制线：第一条 47774、第二条 47784）')
     parser.add_argument('--hud-port', type=int, default=47790)
     parser.add_argument('--line', type=int, choices=(1, 2), default=1,
