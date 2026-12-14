@@ -399,7 +399,8 @@ HUD 新建的 Codex 会话各用自己的工作区和线程，项目 player 登�
 | `--kb-extra 目录` | 不追加 | 追加本机资料目录（相对路径按仓库根目录算；同名文件覆盖默认版本；续跑沿用），见 [USAGE.md 4.12 节](USAGE.md#412-知识库的阅读权限--kb-deny) |
 | `--no-hud-window` / `--no-hud` | 关 / 关 | 不开 HUD 窗口 / 连 HUD 服务也不开 |
 | `--hud-port` | 47790 | HUD 端口 |
-| `--bridge-port` / `--mcp-port` | 47774 / 47780 | 桥接与游戏工具服务的端口 |
+| `--bridge-port` / `--mcp-port` | 47774 / 47780 | 桥接与游戏工具服务的端口；第二条控制线是 47784 / 47781（[两条控制线](两条控制线.md)） |
+| `--celeste-dir` | 不给 | 这次运行接管的游戏目录（第二条控制线指向它的 AI 副本）；不给时按 `CELESTE_DIR` 与控制台的游戏位置找；续跑沿用 |
 | `--runtime` | `container`（沿用） | `host`：在本机运行、只开放游戏工具（早期的过渡方式，没有沙箱、没有模拟器） |
 | `--skip-enter` | 关 | 已在关卡内可操作时跳过菜单宏 |
 | `--no-agent` | 关 | 只启动工具服务，不启动智能体（调试；可配合 `tools\game_tool.py` 手动调用游戏工具） |
@@ -469,6 +470,7 @@ HUD 新建的 Codex 会话各用自己的工作区和线程，项目 player 登�
 | 47780 | 主控：游戏工具服务（MCP）与 `/gate` | 容器里的 Claude Code（经 `host.docker.internal`）、`tools\game_tool.py` |
 | 127.0.0.1:47790 | 主控：HUD 页面与数据 | HUD 窗口、OBS 浏览器源、浏览器 |
 | 127.0.0.1:47792 | `orchestrator.preparation` 默认启动的 HUD 服务 | 准备原生 GPT 会话时的 HUD |
+| 127.0.0.1:47784 / 47786 / 47781 | 第二条控制线：AI 副本的桥接、录制时钟，以及它那条线的游戏工具服务 | 同上；只在把副本放到第二条线后使用，见 [两条控制线](两条控制线.md) |
 
 另外，桥接与主控、OBS 插件之间还用本机共享内存交换 MOD 形式 HUD 的图片（`Local\CelesteAIHud-<桥接端口>`）与录像声音（`Local\CelesteAIRecordAudio-47776`）。原生 GPT 的 Codex app-server 由主控通过容器 stdio 启动；App Server 不开放监听端口，工具钩子复用主控的门禁端口。
 

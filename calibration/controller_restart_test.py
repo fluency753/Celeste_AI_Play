@@ -65,7 +65,7 @@ class RestartTests(unittest.TestCase):
         for target, value in [('orchestrator.controller_restart.control',self.control),
                               ('orchestrator.controller_restart.launch',self.launch),
                               ('overlay.modhud.bridge_status',lambda port:copy.deepcopy(self.bridge)),
-                              ('orchestrator.controller_restart.controller_lease',lambda:nullcontext()),
+                              ('orchestrator.controller_restart.controller_lease',lambda *_port:nullcontext()),
                               ('orchestrator.controller_restart.GameProcess',self.process)]:
             patcher=patch(target,value);patcher.start();self.addCleanup(patcher.stop)
 
@@ -381,7 +381,7 @@ class RestartTests(unittest.TestCase):
             return original_read(path)
 
         checks = []
-        def lease():
+        def lease(*_port):
             checks.append(1)
             if len(checks) == 1:
                 raise RuntimeError('busy')
@@ -463,7 +463,7 @@ class RestartTests(unittest.TestCase):
             self.assertEqual(len(attempts),1)
             stale=time.time()-restart.LAUNCH_GRACE_S-5
             os.utime(attempts[0]/'launch.json',(stale,stale))
-            def held():
+            def held(*_port):
                 raise RuntimeError('主控仍在运行')
             # A held lease means a worker or controller is alive: never launch a second one.
             with patch.object(restart,'controller_lease',held),self.assertRaises(TimeoutError):

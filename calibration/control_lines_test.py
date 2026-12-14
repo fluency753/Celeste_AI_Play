@@ -1,0 +1,433 @@
+"""两条控制线（orchestrator/lines.py）：锁与最新运行按桥接端口区分、副本换线改常驻核心端口、控制台按线查状态与开跑。
+
+只用临时目录与模拟的系统边界（命名互斥锁、端口、后台启动），不连游戏、不读写本机配置。
+"""
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from orchestrator import lines
+from orchestrator.launch_options import resume_args
+
+
+def make_instance(root: Path, name='main', settings: str | None = None) -> Path:
+    target = root / 'local' / 'instances' / name
+    (target / 'Mods').mkdir(parents=True)
+    (target / 'Saves').mkdir()
+    (target / 'Celeste.exe').write_bytes(b'')
+    (target / 'celeste-ai-instance.json').write_text(json.dumps(
+        {'format': 1, 'name': name, 'window_title': 'Celeste AI Play'}), encoding='utf-8')
+    if settings is not None:
+        (target / 'Saves' / lines.RUNTIME_SETTINGS).write_bytes(settings.encode('utf-8'))
+    return target
+
+
+def make_run(root: Path, agent: str, stamp: str, bridge_port: int | None) -> Path:
+    run = root / 'runs' / agent / stamp
+    run.mkdir(parents=True)
+    state = {'agent': agent, 'save': 'test'}
+    if bridge_port is not None:
+        state['bridge_port'] = bridge_port
+    (run / 'run_state.json').write_text(json.dumps(state), encoding='utf-8')
+    return run
+
+
+class LineTableTests(unittest.TestCase):
+    def test_default_line_keeps_the_original_mutex_name(self):
+        self.assertEqual(lines.controller_mutex(47774), 'Local\\CelesteAIPlayController')
+        self.assertEqual(lines.controller_mutex(), 'Local\\CelesteAIPlayController')
+        self.assertEqual(lines.controller_mutex(47784), 'Local\\CelesteAIPlayController-47784')
+        with self.assertRaises(ValueError):
+            lines.controller_mutex('47784')
+
+    def test_second_line_ports_do_not_overlap_the_first(self):
+        first, second = lines.LINES
+        self.assertEqual((first.bridge_port, first.clock_port, first.mcp_port), (47774, 47776, 47780))
+        self.assertEqual((second.bridge_port, second.clock_port, second.mcp_port), (47784, 47786, 47781))
+        self.assertIs(lines.by_bridge(47784), second)
+        self.assertIsNone(lines.by_bridge(47790))
+        with self.assertRaises(ValueError):
+            lines.get(3)
+
+    def test_ports_are_read_from_controller_arguments(self):
+        self.assertEqual(lines.argv_port(['--agent', 'a', '--bridge-port', '47784'], '--bridge-port', 47774), 47784)
+        self.assertEqual(lines.argv_port(['--mcp-port=47781'], '--mcp-port', 47780), 47781)
+        self.assertEqual(lines.argv_port(['--resume', 'x'], '--bridge-port', 47774), 47774)
+        # 与 argparse 一样，给了两次时以后面的为准（控制台在表单参数后面附上第二条线的端口）
+        self.assertEqual(lines.argv_port(['--bridge-port', '47790', '--bridge-port', '47784'], '--bridge-port', 47774), 47784)
+
+
+class LatestRunTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def test_second_line_never_moves_the_shared_latest_pointer(self):
+        first = make_run(self.root, 'a', '20261214-010000', 47774)
+        second = make_run(self.root, 'b', '20261214-020000', 47784)
+        lines.publish_latest(first, 47774, root=self.root)
+        lines.publish_latest(second, 47784, root=self.root)
+        self.assertEqual((self.root / 'runs/latest.txt').read_text(encoding='utf-8'), str(first))
+        self.assertEqual(lines.latest_run(root=self.root), first)
+        self.assertEqual(lines.latest_run(47774, root=self.root), first)
+        self.assertEqual(lines.latest_run(47784, root=self.root), second)
+
+    def test_single_line_follows_latest_txt_exactly(self):
+        # 只用第一条线（或本版以前）：latest.txt 指向的运行没写端口也算第一条线
+        old = make_run(self.root, 'a', '20261201-010000', None)
+        (self.root / 'runs/latest.txt').write_text(str(old), encoding='utf-8')
+        self.assertEqual(lines.latest_run(47774, root=self.root), old)
+        self.assertIsNone(lines.latest_run(47784, root=self.root))
+
+    def test_runs_from_before_the_pointers_are_found_by_their_port(self):
+        line_one = make_run(self.root, 'a', '20261211-010000', 47774)
+        line_two = make_run(self.root, 'b', '20261212-010000', 47784)
+        (self.root / 'runs/latest.txt').write_text(str(line_two), encoding='utf-8')
+        self.assertEqual(lines.latest_run(47784, root=self.root), line_two)
+        self.assertEqual(lines.latest_run(47774, root=self.root), line_one)
+
+    def test_restore_only_rewrites_pointers_that_still_name_the_failed_run(self):
+        before = make_run(self.root, 'a', '20261214-010000', 47774)
+        failed = make_run(self.root, 'a', '20261214-020000', 47774)
+        lines.publish_latest(failed, 47774, root=self.root)
+        lines.restore_latest(failed, before, 47774, root=self.root)
+        self.assertEqual(lines.latest_run(47774, root=self.root), before)
+        self.assertEqual(lines.pointer(47774, self.root).read_text(encoding='utf-8'), str(before))
+
+
+class RuntimePortTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(lines, 'REPO_ROOT', self.root))
+        self.personal = self.root / 'Celeste'
+        self.personal.mkdir()
+        (self.personal / 'Celeste.exe').write_bytes(b'')
+        self.enterContext(patch.object(lines, 'first_line_dir', return_value=self.personal))
+        self.running = []
+        self.enterContext(patch('orchestrator.game_instance.game_processes', side_effect=lambda _d: self.running))
+
+    def prefs(self) -> dict:
+        path = self.root / 'configs' / 'local.console.json'
+        return json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+
+    def test_missing_settings_mean_default_ports(self):
+        target = make_instance(self.root)
+        self.assertEqual(lines.runtime_ports(target), (47774, 47776))
+        self.assertIs(lines.line_of_game(target), lines.FIRST)
+
+    def test_assigning_the_second_line_rewrites_only_the_two_ports_and_keeps_a_backup(self):
+        original = 'Port: 47774\r\nClockPort: 47776\r\nOther: kept\r\n'
+        target = make_instance(self.root, settings=original)
+        result = lines.assign(target, 2, log=lambda _m: None)
+        settings = target / 'Saves' / lines.RUNTIME_SETTINGS
+        self.assertEqual(settings.read_bytes().decode('utf-8'), 'Port: 47784\r\nClockPort: 47786\r\nOther: kept\r\n')
+        self.assertEqual(Path(result['backup']).read_bytes().decode('utf-8'), original)
+        self.assertEqual(lines.runtime_ports(target), (47784, 47786))
+        self.assertEqual(Path(self.prefs()[lines.SECOND_LINE_PREF]), target.resolve())
+        self.assertEqual(lines.second_line_dir(), target.resolve())
+        self.assertEqual(lines.configured(), [lines.FIRST, lines.SECOND])
+
+        lines.assign(target, 1, log=lambda _m: None)
+        self.assertEqual(lines.runtime_ports(target), (47774, 47776))
+        self.assertNotIn(lines.SECOND_LINE_PREF, self.prefs())
+        self.assertEqual(lines.configured(), [lines.FIRST])
+
+    def test_a_fresh_copy_gets_a_settings_file_without_a_backup(self):
+        target = make_instance(self.root)
+        result = lines.assign(target, 2, log=lambda _m: None)
+        self.assertIsNone(result['backup'])
+        self.assertEqual((target / 'Saves' / lines.RUNTIME_SETTINGS).read_text(encoding='utf-8'),
+                         'Port: 47784\nClockPort: 47786\n')
+
+    def test_personal_install_running_game_and_first_line_game_are_refused(self):
+        with self.assertRaisesRegex(ValueError, '个人安装'):
+            lines.assign(self.personal, 2, log=lambda _m: None)
+        target = make_instance(self.root, settings='Port: 47774\nClockPort: 47776\n')
+        self.running = [4242]
+        with self.assertRaisesRegex(ValueError, '正在运行'):
+            lines.assign(target, 2, log=lambda _m: None)
+        self.running = []
+        with patch.object(lines, 'first_line_dir', return_value=target):
+            with self.assertRaisesRegex(ValueError, '游戏位置'):
+                lines.assign(target, 2, log=lambda _m: None)
+        self.assertEqual(lines.runtime_ports(target), (47774, 47776))   # 拒绝时什么都没改
+        self.assertEqual(self.prefs(), {})
+
+    def test_second_line_launch_arguments_carry_ports_game_and_no_recording(self):
+        self.assertEqual(lines.launch_argv(lines.FIRST), [])
+        with self.assertRaisesRegex(ValueError, '还没有指定'):
+            lines.launch_argv(lines.SECOND)
+        target = make_instance(self.root)
+        lines.assign(target, 2, log=lambda _m: None)
+        self.assertEqual(lines.launch_argv(lines.SECOND),
+                         ['--bridge-port', '47784', '--mcp-port', '47781', '--celeste-dir', str(target.resolve()),
+                          '--no-record'])
+        # 设置被改回默认端口（例如手动改过）时不开跑
+        (target / 'Saves' / lines.RUNTIME_SETTINGS).write_text('Port: 47774\n', encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, '47774'):
+            lines.launch_argv(lines.SECOND)
+
+
+class ControllerLeaseTests(unittest.TestCase):
+    def test_cli_controller_on_the_second_line_holds_its_own_mutex(self):
+        from orchestrator.game_process import hold_cli_controller_lease
+
+        class Kernel:
+            def __init__(self):
+                self.created = []
+
+            def CreateMutexW(self, _attributes, _owner, name):
+                self.created.append(name)
+                return 1000 + len(self.created)
+
+            def CloseHandle(self, _handle):
+                pass
+
+        kernel = Kernel()
+        hold_cli_controller_lease({}, kernel=kernel, last_error=lambda: 0, bridge_port=47784)
+        hold_cli_controller_lease({}, kernel=kernel, last_error=lambda: 0)
+        self.assertEqual(kernel.created, ['Local\\CelesteAIPlayController-47784', 'Local\\CelesteAIPlayController'])
+
+
+class ConsoleLineTests(unittest.TestCase):
+    def setUp(self):
+        from overlay import console_api
+        self.api = console_api
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(console_api, 'REPO_ROOT', self.root))
+        self.enterContext(patch.object(console_api, 'LAUNCH_RECORD', self.root / 'local/console/last_launch.json'))
+        self.mutexes, self.ports = [], []
+        self.enterContext(patch.object(console_api, '_mutex_exists', side_effect=lambda n: self.mutexes.append(n) or False))
+        self.enterContext(patch.object(console_api, '_port_open', side_effect=lambda p: self.ports.append(p) or False))
+
+    def test_each_line_is_checked_by_its_own_lock_and_tool_port(self):
+        self.assertFalse(self.api.orchestrator_status()['running'])
+        self.assertFalse(self.api.orchestrator_status(47784)['running'])
+        self.assertEqual(self.mutexes, ['Local\\CelesteAIPlayController', 'Local\\CelesteAIPlayController-47784'])
+        self.assertEqual(self.ports, [47780, 47781])
+
+    def test_a_fresh_second_line_run_does_not_make_the_first_line_busy(self):
+        run = make_run(self.root, 'b', '20261214-020000', 47784)
+        lines.publish_latest(run, 47784, root=self.root)
+        import time
+        (run / 'metrics.json').write_text(json.dumps({'written_wall': time.time()}), encoding='utf-8')
+        self.assertTrue(self.api.orchestrator_status(47784)['running'])
+        self.assertFalse(self.api.orchestrator_status(47774)['running'])
+        self.assertTrue(self.api.any_running())
+
+    def test_launch_records_are_kept_per_line(self):
+        self.assertEqual(self.api.launch_record(47774), self.api.LAUNCH_RECORD)
+        self.assertEqual(self.api.launch_record(47784).name, 'last_launch-47784.json')
+
+    def test_starting_on_the_second_line_adds_its_arguments_and_checks_only_that_line(self):
+        launched = []
+        with (patch('orchestrator.launch_options.build', return_value=['--agent', 'x', '--save', 'test']),
+              patch('orchestrator.lines.launch_argv', return_value=['--bridge-port', '47784']) as extra,
+              patch.object(self.api, '_profile', return_value='default'),
+              patch.object(self.api, '_launch', side_effect=lambda argv, port: launched.append((argv, port)) or {})):
+            self.api.start({}, bridge_port=47784)
+            self.api.start({})
+        self.assertEqual(launched[0], (['--agent', 'x', '--save', 'test', '--bridge-port', '47784'], 47784))
+        self.assertEqual(extra.call_args_list[0].args, (lines.SECOND,))
+        self.assertEqual(extra.call_args_list[1].args, (lines.FIRST,))
+        with self.assertRaises(ValueError):
+            self.api.start({}, bridge_port=47790)
+
+    def test_recording_start_is_refused_while_the_other_line_runs(self):
+        busy = {47774: False, 47784: True}
+        with (patch('orchestrator.launch_options.build', return_value=['--agent', 'x', '--record']),
+              patch.object(self.api, '_profile', return_value='default'),
+              patch.object(self.api, 'orchestrator_status', side_effect=lambda port=47774: {'running': busy[port]}),
+              patch.object(self.api, '_launch', return_value={}) as launch):
+            with self.assertRaisesRegex(ValueError, '不同时录像'):
+                self.api.start({})
+            launch.assert_not_called()
+            with patch('orchestrator.launch_options.build', return_value=['--agent', 'x', '--no-record']):
+                self.api.start({})
+            launch.assert_called_once()
+
+    def test_line_buttons_appear_only_with_a_second_line(self):
+        def latest(port=None, root=None):
+            self.assertNotEqual(port, 47784, '不该为没启用的第二条线翻找运行')
+            return None
+        with (patch('orchestrator.lines.second_line_dir', return_value=None),
+              patch('orchestrator.gamepaths.configured_dir', return_value=None),
+              patch.object(self.api, 'game_status', return_value={'running': False}),
+              patch('orchestrator.lines.latest_run', side_effect=latest)):
+            rows = self.api.lines_payload()
+        self.assertEqual([r['number'] for r in rows], [1])
+        copy = self.root / 'copy'
+        with (patch('orchestrator.lines.second_line_dir', return_value=copy),
+              patch('orchestrator.gamepaths.configured_dir', return_value=None),
+              patch.object(self.api, 'game_status', return_value={'running': False})):
+            rows = self.api.lines_payload()
+        self.assertEqual([(r['number'], r['bridge_port'], r['game_dir'], r['running']) for r in rows],
+                         [(1, 47774, None, False), (2, 47784, str(copy), False)])
+
+    def test_line_assignment_refuses_while_that_line_runs(self):
+        with patch.object(self.api, 'orchestrator_status', return_value={'running': True}):
+            with self.assertRaisesRegex(ValueError, '第二条线'):
+                self.api.line_assign({'dir': str(self.root), 'line': 2})
+        with self.assertRaises(ValueError):
+            self.api.line_assign({'dir': str(self.root), 'line': 5})
+
+
+class ServerLineTests(unittest.TestCase):
+    def test_query_line_selects_only_known_non_default_lines(self):
+        from overlay.server import line_port, requested_line
+        self.assertIsNone(requested_line(None))
+        self.assertIsNone(requested_line('47774'))
+        self.assertEqual(requested_line('47784'), 47784)
+        self.assertEqual(line_port(None), 47774)
+        self.assertEqual(line_port(47784), 47784)
+        for bad in ('47790', 'x', '-1'):
+            with self.assertRaises(ValueError):
+                requested_line(bad)
+
+
+class ServerControlLineTests(unittest.TestCase):
+    """HUD 服务的 /api/control 与 /hud/state：不带 line 时照旧跟随 runs/latest.txt，带 line 时看那条线的运行。"""
+
+    def setUp(self):
+        import threading
+        from orchestrator.control import RunControl
+        from overlay.server import ThreadingHTTPServer, make_handler
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch('overlay.server.REPO_ROOT', self.root))
+        self.enterContext(patch.object(lines, 'REPO_ROOT', self.root))
+        self.first = make_run(self.root, 'a', '20261214-010000', 47774)
+        self.second = make_run(self.root, 'b', '20261214-020000', 47784)
+        lines.publish_latest(self.first, 47774, root=self.root)
+        lines.publish_latest(self.second, 47784, root=self.root)
+        for run in (self.first, self.second):
+            RunControl(run).heartbeat(note_control=True)
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), make_handler(None))
+        worker = threading.Thread(target=self.server.serve_forever, daemon=True)
+        worker.start()
+        self.addCleanup(lambda: (self.server.shutdown(), worker.join(3), self.server.server_close()))
+
+    def get(self, path):
+        from urllib.request import urlopen
+        with urlopen(f'http://127.0.0.1:{self.server.server_port}{path}', timeout=10) as response:
+            return json.load(response)
+
+    def post(self, body):
+        from urllib.request import Request, urlopen
+        request = Request(f'http://127.0.0.1:{self.server.server_port}/api/control', data=json.dumps(body).encode(),
+                          headers={'Content-Type': 'application/json'})
+        with urlopen(request, timeout=10) as response:
+            return json.load(response)
+
+    def test_views_follow_the_requested_line(self):
+        default = self.get('/api/control')
+        self.assertEqual(default['run'], str(self.first))
+        self.assertTrue(default['session_management'])
+        second = self.get('/api/control?line=47784')
+        self.assertEqual(second['run'], str(self.second))
+        self.assertFalse(second['session_management'])
+        self.assertEqual(second['sessions'], [])
+        self.assertTrue(second['control']['connected'])
+        self.assertEqual(self.get('/hud/state?line=47784')['run'], str(self.second))
+        self.assertEqual(self.get('/hud/state')['run'], str(self.first))
+        from urllib.error import HTTPError
+        with self.assertRaises(HTTPError) as error:
+            self.get('/api/control?line=47790')
+        with error.exception:
+            self.assertEqual(error.exception.code, 400)
+
+    def test_messages_reach_only_the_selected_line(self):
+        from urllib.error import HTTPError
+        from orchestrator.control import RunControl
+        self.post({'run': str(self.second), 'kind': 'note', 'text': '第二条线的留言', 'line': 47784})
+        self.assertEqual([a['text'] for a in RunControl(self.second).pending()], ['第二条线的留言'])
+        self.assertEqual(RunControl(self.first).pending(), [])
+        # 页面还以为自己在第二条线上、请求却没带 line：当作第一条线，运行对不上就拒绝
+        with self.assertRaises(HTTPError) as error:
+            self.post({'run': str(self.second), 'kind': 'note', 'text': 'x'})
+        with error.exception:
+            self.assertEqual(error.exception.code, 400)
+        with self.assertRaises(HTTPError) as error:
+            self.post({'run': str(self.second), 'kind': 'switch', 'text': 'x', 'line': 47784})
+        with error.exception:
+            self.assertIn('会话管理', json.load(error.exception)['error'])
+
+
+@unittest.skipUnless(__import__('shutil').which('node'), '需要 Node.js 运行页面函数')
+class ConsoleLineBarTests(unittest.TestCase):
+    """控制台顶部的控制线按钮：只有一条线时不出现、请求不带参数；有两条时可选，选中第二条后请求带 line。"""
+
+    def test_line_bar_and_queries(self):
+        import subprocess
+        page = (Path(__file__).resolve().parents[1] / 'overlay' / 'console.html').read_text(encoding='utf-8')
+        start = page.index('const FIRST_LINE = 47774;')
+        end = page.index('async function selectLine(')
+        harness = r"""
+const source = require("fs").readFileSync(0, "utf8");
+function el() { return {hidden: false, children: [], replaceChildren(...c) { this.children = c; }}; }
+const els = {lineBar: el()};
+const $ = id => els[id];
+const document = {createElement() { return {attrs: {}, children: [], className: "", title: "", type: "",
+  setAttribute(k, v) { this.attrs[k] = v; }, append(...c) { this.children.push(...c); }, addEventListener() {}}; }};
+const ui = {line: 47774, status: {orchestrator: {running: false}, lines: [
+  {number: 1, label: "第一条线", bridge_port: 47774, mcp_port: 47780, running: false}]}};
+function running() { return !!(ui.status && ui.status.orchestrator && ui.status.orchestrator.running); }
+eval(source);
+const out = {};
+renderLineBar(); out.single = {hidden: els.lineBar.hidden, query: lineQuery()};
+ui.status.lines.push({number: 2, label: "第二条线", bridge_port: 47784, mcp_port: 47781, running: true, agent: "opus"});
+renderLineBar(); out.both = {hidden: els.lineBar.hidden, buttons: els.lineBar.children.length, any: anyRunning(),
+  pressed: els.lineBar.children.map(b => b.attrs["aria-pressed"]), text: els.lineBar.children[1].children[1]};
+ui.line = 47784; out.second = {query: lineQuery(), amp: lineQuery("&")};
+ui.status.lines.pop(); renderLineBar(); out.fallback = {line: ui.line, hidden: els.lineBar.hidden};
+console.log(JSON.stringify(out));
+"""
+        result = subprocess.run(['node', '-e', harness], input=page[start:end], capture_output=True, text=True,
+                                encoding='utf-8', timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertEqual(out['single'], {'hidden': True, 'query': ''})
+        self.assertEqual(out['both']['hidden'], False)
+        self.assertEqual(out['both']['buttons'], 2)
+        self.assertTrue(out['both']['any'])
+        self.assertEqual(out['both']['pressed'], ['true', 'false'])
+        self.assertEqual(out['both']['text'], '第二条线 · 运行中 · opus')
+        self.assertEqual(out['second'], {'query': '?line=47784', 'amp': '&line=47784'})
+        self.assertEqual(out['fallback'], {'line': 47774, 'hidden': True})   # 第二条线撤掉后回到第一条
+
+    def test_requests_carry_the_selected_line(self):
+        page = (Path(__file__).resolve().parents[1] / 'overlay' / 'console.html').read_text(encoding='utf-8')
+        for needle in ('getJSON("/api/console/status" + lineQuery())', 'getJSON("/hud/state" + lineQuery())',
+                       'getJSON("/api/control" + lineQuery())', 'postJSON("/api/console/start", { options: formOptions(), line: ui.line })',
+                       'postJSON("/api/console/release", { line: ui.line })'):
+            self.assertIn(needle, page)
+        import re
+        bodies = re.findall(r'postJSON\("/api/control", \{([^}]*)\}', page)
+        self.assertGreaterEqual(len(bodies), 2)
+        for body in bodies:                      # 发给智能体的每个控制请求都带上选中的线
+            self.assertIn('line: ui.line', body)
+
+
+class ResumeArgsTests(unittest.TestCase):
+    def test_resume_keeps_the_line_ports_and_game_directory(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        run = make_run(root, 'b', '20261214-020000', 47784)
+        (run / 'run_state.json').write_text(json.dumps({
+            'agent': 'b', 'save': 'test', 'engine': 'claude', 'bridge_port': 47784, 'mcp_port': 47781,
+            'celeste_dir': r'D:\game\instances\main'}), encoding='utf-8')
+        with patch('orchestrator.launch_options.REPO_ROOT', root):
+            argv = resume_args(run)
+        self.assertEqual(argv[argv.index('--bridge-port') + 1], '47784')
+        self.assertEqual(argv[argv.index('--mcp-port') + 1], '47781')
+        self.assertEqual(argv[argv.index('--celeste-dir') + 1], r'D:\game\instances\main')
+
+    def test_first_line_resume_arguments_are_unchanged(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        run = make_run(root, 'a', '20261214-010000', 47774)
+        with patch('orchestrator.launch_options.REPO_ROOT', root):
+            argv = resume_args(run)
+        self.assertEqual(argv, ['--agent', 'a', '--save', 'test', '--resume', str(run.resolve()), '--bridge-port', '47774'])
+
+
+if __name__ == '__main__':
+    unittest.main()

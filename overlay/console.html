@@ -61,6 +61,13 @@
   .light.frozen i { background: var(--blue); } .light.off i { background: #4A5170; }
   .light .detail { color: var(--muted); }
   .header-actions { display: flex; gap: 8px; }
+  /* 两条控制线：同时开着两个游戏时出现，选中的线决定状态灯、当前运行与控制发给谁 */
+  .line-bar { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; padding: 10px 0; }
+  .line-bar button { display: inline-flex; align-items: center; gap: 7px; padding: 4px 11px 4px 9px; border-radius: 999px; cursor: pointer;
+                     background: transparent; border: 1px solid var(--line-strong); color: var(--muted); font-size: 13px; white-space: nowrap; }
+  .line-bar button i { width: 8px; height: 8px; border-radius: 50%; background: #4A5170; flex: none; }
+  .line-bar button.busy i { background: var(--red); }
+  .line-bar button[aria-pressed="true"] { color: var(--text); border-color: var(--red); background: rgba(224, 71, 91, 0.16); }
 
   /* 冻结提示条：游戏被接管、没有主控在运行时出现 */
   .banner { margin: 14px 22px 0; padding: 12px 16px; border-radius: var(--radius); display: flex; gap: 14px; align-items: center; flex-wrap: wrap;
@@ -403,6 +410,7 @@
     <button class="tab" role="tab" type="button" data-page="prompts" aria-selected="false">提示词</button>
     <button class="tab" role="tab" type="button" data-page="about" aria-selected="false">关于</button>
   </nav>
+  <div class="line-bar" id="lineBar" role="group" aria-label="控制线" hidden></div>
   <div class="lights" role="status" aria-live="polite">
     <span class="light off" id="lightGame"><i></i>游戏 <span class="detail" id="gameDetail">未连接</span></span>
     <span class="light off" id="lightObs"><i></i>OBS <span class="detail" id="obsDetail">—</span></span>
@@ -770,6 +778,18 @@
         <button class="btn" type="button" id="launchInstance" hidden title="启动 AI 专用副本（Steam 没开时先静默启动 Steam）">启动 AI 副本</button>
         <span class="note" id="instanceNote" hidden></span>
       </div>
+      <details class="more" id="secondLine" style="margin-top:12px;margin-bottom:0">
+        <summary>第二条控制线（AI 副本与个人游戏上的试玩同时跑）</summary>
+        <p class="hint" id="secondLineNote">没有启用。把一个 AI 专用副本放到第二条线后，它的常驻核心改用另一组端口（桥接 47784、时钟 47786、游戏工具 47781），
+          可以和上面这个游戏上的试玩同时跑；第二条线不录像。换线时这个副本的游戏要先退出。</p>
+        <label class="field">AI 专用副本目录
+          <input type="text" id="secondLineDir" spellcheck="false" placeholder="例如 D:\Celeste_AI_Play\local\instances\main"></label>
+        <div class="launch" style="margin-top:8px">
+          <button class="btn" type="button" id="assignSecondLine">放到第二条线</button>
+          <button class="btn" type="button" id="clearSecondLine" hidden>放回第一条线</button>
+          <button class="btn" type="button" id="launchSecondLine" hidden>启动第二条线的副本</button>
+        </div>
+      </details>
     </section>
 
     <section class="pane" aria-labelledby="saveTitle">
@@ -1126,7 +1146,37 @@ const ui = { options: null, segOff: {}, status: null, control: null, controlRun:
              chapters: [0], sides: [], mode: "explore", map: "celeste", hudTouched: false, previewTimer: 0, previewOk: false, lastFeed: "",
              tune: {}, kb: {}, kbFile: null, kbView: "edit", page: "run", aboutLoaded: false,
              profiles: null, profileBaseline: null, profileDirty: false, settingsLoading: true, settingsError: null,
-             modelsLoading: false, leaving: false };
+             modelsLoading: false, leaving: false, line: 47774 };
+
+// ---------------------------------------------------------------- 控制线（orchestrator/lines.py）
+// 第一条线（桥接 47774）的请求不带参数，与只有一个游戏时完全一样；选中第二条线时，状态、当前运行与控制都带上 line。
+const FIRST_LINE = 47774;
+function lineQuery(prefix = "?") { return ui.line === FIRST_LINE ? "" : `${prefix}line=${ui.line}`; }
+function linesList() { return (ui.status && ui.status.lines) || []; }
+function anyRunning() { return running() || linesList().some(l => l.running); }
+function renderLineBar() {
+  const bar = $("lineBar"), rows = linesList();
+  if (!rows.some(l => l.bridge_port === ui.line)) ui.line = FIRST_LINE;
+  bar.hidden = rows.length < 2;
+  if (bar.hidden) { bar.replaceChildren(); return; }
+  bar.replaceChildren(...rows.map(l => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = l.running ? "busy" : "";
+    b.setAttribute("aria-pressed", String(l.bridge_port === ui.line));
+    b.title = `${l.label}：桥接 ${l.bridge_port}、游戏工具 ${l.mcp_port}` + (l.game_dir ? `，游戏 ${l.game_dir}` : "");
+    b.append(document.createElement("i"), `${l.label} · ${l.running ? `运行中${l.agent ? " · " + l.agent : ""}` : "空闲"}`);
+    b.addEventListener("click", () => selectLine(l.bridge_port));
+    return b;
+  }));
+}
+async function selectLine(port) {
+  if (port === ui.line) return;
+  ui.line = port; ui.control = null; ui.controlRun = null; ui.hud = null; ui.lastFeed = "";
+  renderLineBar();
+  await refreshStatus();
+  await refreshRun();
+}
 
 async function getJSON(path) {
   const res = await fetch(path, { cache: "no-store" });
@@ -1372,6 +1422,37 @@ function fillGameDir() {
   $("instanceNote").hidden = !instance;
   if (instance) $("instanceNote").textContent =
     `AI 专用副本「${instance.name}」：独立存档与 Mod，窗口标题「${instance.window_title}」，OBS 只录这个窗口；个人的《蔚蓝》可以同时玩（个人游戏里请停用 AI 模组）。`;
+}
+
+function renderSecondLine() {
+  const row = linesList().find(l => l.number === 2);
+  const configured = !!(row && row.game_dir);
+  if (configured && document.activeElement !== $("secondLineDir") && !$("secondLineDir").value) $("secondLineDir").value = row.game_dir;
+  $("clearSecondLine").hidden = !configured;
+  $("launchSecondLine").hidden = !configured;
+  $("secondLineNote").textContent = configured
+    ? `第二条线：${row.game_dir}（桥接 ${row.bridge_port}、游戏工具 ${row.mcp_port}，不录像）。顶部的控制线按钮切换查看和控制哪一条。`
+    : "没有启用。把一个 AI 专用副本放到第二条线后，它的常驻核心改用另一组端口（桥接 47784、时钟 47786、游戏工具 47781），"
+      + "可以和上面这个游戏上的试玩同时跑；第二条线不录像。换线时这个副本的游戏要先退出。";
+}
+async function assignLine(line) {
+  const dir = $("secondLineDir").value.trim();
+  if (!dir) { toast("先填 AI 专用副本的目录。", true); return; }
+  try {
+    const result = await postJSON("/api/console/lines/assign", { dir, line });
+    if (ui.status) ui.status.lines = result.lines;
+    if (line === 1) { $("secondLineDir").value = ""; if (ui.line !== FIRST_LINE) await selectLine(FIRST_LINE); }
+    renderLineBar(); renderSecondLine();
+    toast(line === 2 ? `已放到第二条线：${result.dir}（下次启动这个副本时生效）` : `已放回第一条线：${result.dir}`);
+  } catch (e) { toast(e.message, true); }
+}
+async function launchSecondLine() {
+  $("launchSecondLine").disabled = true;
+  try {
+    const result = await postJSON("/api/console/instance/launch", { line: 47784 });
+    toast(result.started ? "正在启动第二条线的副本（需要时先启动 Steam）…" : "第二条线的副本已经在运行。");
+  } catch (e) { toast(e.message, true); }
+  finally { setTimeout(() => { $("launchSecondLine").disabled = false; }, 5000); }
 }
 
 async function createInstance() {
@@ -1954,9 +2035,11 @@ function running() { return !!(ui.status && ui.status.orchestrator && ui.status.
 function updateStartButton() {
   const busy = running();
   $("start").disabled = !ui.previewOk || busy;
+  const second = ui.line !== FIRST_LINE ? linesList().find(l => l.bridge_port === ui.line) : null;
   $("startNote").textContent = busy ? "已有主控在运行：等它结束、或在中间一栏停止 / 中断后再开新的运行。"
+    : second ? `在第二条线上开跑：游戏是 ${second.game_dir || "（未指定副本）"}，不录像；存档按这个副本里的。`
     : "开始后主控在后台启动：检查游戏与 OBS、进入存档，然后交给智能体。";
-  $("kbSave").title = busy ? "有主控在运行时不能保存" : "";
+  $("kbSave").title = anyRunning() ? "有主控在运行时不能保存" : "";
   if (ui.promptFile) updatePromptButtons();
 }
 
@@ -1967,7 +2050,7 @@ async function startRun(event) {
   try {
     await flushUsageSaves();
     await saveLast().catch(() => null);          // 开跑前先记下这次填写的
-    await postJSON("/api/console/start", { options: formOptions() });
+    await postJSON("/api/console/start", { options: formOptions(), line: ui.line });
     toast("已启动主控：正在检查游戏与 OBS、进入存档。");
     $("launchBanner").hidden = true;
     await refreshStatus();
@@ -2373,7 +2456,9 @@ async function deleteProfile() {
 // ---------------------------------------------------------------- 状态灯、冻结提示与运行记录
 
 async function refreshStatus() {
-  try { ui.status = await getJSON("/api/console/status"); } catch (e) { return; }
+  try { ui.status = await getJSON("/api/console/status" + lineQuery()); } catch (e) { return; }
+  renderLineBar();
+  renderSecondLine();
   const s = ui.status, g = s.game || {}, orch = s.orchestrator || {};
   const light = (id, cls, detailId, text) => { $(id).className = "light " + cls; $(detailId).textContent = text; };
   if (!g.running) light("lightGame", "off", "gameDetail", "未运行");
@@ -2428,8 +2513,11 @@ async function refreshRuns() {
     const meta = document.createElement("span"); meta.className = "meta";
     const mode = r.mode === "explore" ? "探索" : "速通";
     const current = running() && ui.status && ui.status.run && ui.status.run.dir === r.dir;
+    // 续跑回到这次运行原来的那条控制线：那条线上有主控在运行时不能续跑
+    const lineBusy = (r.bridge_port ?? FIRST_LINE) === ui.line ? running()
+                   : linesList().some(l => l.bridge_port === r.bridge_port && l.running);
     const result = current ? "进行中" : !r.finished ? "没有总结（异常退出）" : r.completed ? "通关" : (r.stop_reason || "已结束");
-    meta.textContent = `${r.model || "—"} · ${mode}${r.live ? " + 直播" : ""} · 存档 ${r.save || "—"} · ${result}`
+    meta.textContent = (r.line === 2 ? "第二条线 · " : "") + `${r.model || "—"} · ${mode}${r.live ? " + 直播" : ""} · 存档 ${r.save || "—"} · ${result}`
       + (r.total_time_ticks ? ` · 章节计时 ${ticksText(r.total_time_ticks)}` : "") + (r.deaths != null ? ` · 死亡 ${r.deaths}` : "");
     const side = document.createElement("span"); side.className = "side";
     const tag = document.createElement("span"); tag.className = "tag";
@@ -2443,13 +2531,13 @@ async function refreshRuns() {
     side.appendChild(tag);
     if (r.resumable) {
       const b = document.createElement("button"); b.className = "btn small blue"; b.type = "button"; b.textContent = r.parked ? "恢复挂起试玩" : "续跑";
-      b.disabled = running();
+      b.disabled = lineBusy;
       b.addEventListener("click", () => resumeRun(r.dir));
       side.appendChild(b);
       if (r.recording_pending) {   // 原录像接不上（OBS 关了、独立音频停了）时用：放弃原录像，另起一段
         const n = document.createElement("button"); n.className = "btn small"; n.type = "button"; n.textContent = "另起录像续跑";
         n.title = "原录像接不上时（OBS 关了或崩溃、独立音频停了）放弃它，这次续跑另起一段录像";
-        n.disabled = running();
+        n.disabled = lineBusy;
         n.addEventListener("click", () => resumeRun(r.dir, true));
         side.appendChild(n);
       }
@@ -2470,7 +2558,7 @@ async function resumeRun(dir, newRecording = false) {
 }
 async function releaseGame() {
   try {
-    const r = await postJSON("/api/console/release", {});
+    const r = await postJSON("/api/console/release", { line: ui.line });
     toast("已交还游戏控制，游戏恢复正常运行。" + (r && r.note ? r.note : ""), !!(r && r.note));
     await refreshStatus();
   }
@@ -2493,10 +2581,10 @@ async function refreshRun() {
   try {
     try {
       const t0 = Date.now() / 1000;
-      ui.hud = await getJSON("/hud/state");
+      ui.hud = await getJSON("/hud/state" + lineQuery());
       syncClock(ui.hud && ui.hud.now, t0, Date.now() / 1000);
     } catch (e) { ui.hud = null; }
-    try { const c = await getJSON("/api/control"); ui.control = c.control || {}; ui.controlRun = c.run; } catch (e) { ui.control = null; }
+    try { const c = await getJSON("/api/control" + lineQuery()); ui.control = c.control || {}; ui.controlRun = c.run; } catch (e) { ui.control = null; }
     const m = ui.hud && ui.hud.metrics;
     const live = running() && m;
     $("runIdle").hidden = !!live; $("runLive").hidden = !live;
@@ -2740,14 +2828,14 @@ function renderChapterPlan(c, plan) {
 
 async function sendControl(kind, text = "") {
   if (!ui.controlRun) return toast("还没有连上这次运行", true);
-  try { await postJSON("/api/control", { run: ui.controlRun, kind, text }); await refreshRun(); return true; }
+  try { await postJSON("/api/control", { run: ui.controlRun, kind, text, line: ui.line }); await refreshRun(); return true; }
   catch (e) { toast(e.message, true); return false; }
 }
 
 async function refreshFeed() {
   if (!running() && ui.lastFeed) return;
   let data;
-  try { data = await getJSON("/hud/history?limit=60"); } catch (e) { return; }
+  try { data = await getJSON("/hud/history?limit=60" + lineQuery("&")); } catch (e) { return; }
   const items = data.items || [];
   const signature = JSON.stringify(items.map(i => [i.id, i.text, i.kind]));
   if (signature === ui.lastFeed) return;
@@ -2772,7 +2860,7 @@ async function sendMessage(event) {
   const text = $("message").value.trim();
   if (!text) return;
   $("send").disabled = true;
-  try { await postJSON("/api/control", { run: ui.controlRun, kind: "message", text }); $("message").value = ""; toast("已发给智能体。"); }
+  try { await postJSON("/api/control", { run: ui.controlRun, kind: "message", text, line: ui.line }); $("message").value = ""; toast("已发给智能体。"); }
   catch (e) { toast(e.message, true); }
   finally { renderControls(); refreshFeed(); }
 }
@@ -2965,10 +3053,10 @@ function setKbView(view) {
 
 function updateKbSave() {
   const f = ui.kbFile;
-  $("kbSave").disabled = !f || !f.editable || !f.dirty || running() || profileReadonly();
+  $("kbSave").disabled = !f || !f.editable || !f.dirty || anyRunning() || profileReadonly();
   $("kbRevert").disabled = !f || !f.dirty;
   $("kbReset").hidden = !f || !f.edited || profileReadonly();
-  $("kbReset").disabled = running();
+  $("kbReset").disabled = anyRunning();
 }
 
 async function saveKbFile() {
@@ -3740,7 +3828,7 @@ function closePromptEditor() {
 
 function updatePromptButtons() {
   const f = ui.promptFile;
-  const blocked = running() && !f?.live_editable;
+  const blocked = anyRunning() && !f?.live_editable;
   const locked = profileReadonly();
   $("promptSave").disabled = !f || !f.dirty || blocked || locked;
   $("promptRevert").disabled = !f || !f.dirty;
@@ -4001,6 +4089,9 @@ $("refreshSaves").addEventListener("click", refreshSaves);
 $("saveGameDir").addEventListener("click", saveGameDir);
 $("createInstance").addEventListener("click", createInstance);
 $("launchInstance").addEventListener("click", launchInstance);
+$("assignSecondLine").addEventListener("click", () => assignLine(2));
+$("clearSecondLine").addEventListener("click", () => assignLine(1));
+$("launchSecondLine").addEventListener("click", launchSecondLine);
 $("celesteDir").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); saveGameDir(); } });
 $("mapTaskEnabled").addEventListener("change", () => {
   const enabled = $("mapTaskEnabled").checked;

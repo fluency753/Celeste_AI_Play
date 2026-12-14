@@ -515,8 +515,8 @@ def resume_args(run_dir: Path, fresh_session: bool = False, new_recording: bool 
     argv = ["--agent", str(state["agent"]), "--save", str(state["save"]), "--resume", str(run_dir)]
     if state.get("engine"):
         argv += ["--engine", str(state["engine"])]
-    for key in ('bridge_port', 'mcp_port'):
-        if key in state:
+    for key in ('bridge_port', 'mcp_port', 'celeste_dir'):
+        if state.get(key) is not None:
             argv += ['--' + key.replace('_', '-'), str(state[key])]
     if fresh_session:
         argv.append("--fresh-session")

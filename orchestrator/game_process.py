@@ -30,8 +30,8 @@ CONTROLLER_MUTEX = 'Local\\CelesteAIPlayController'
 ERROR_ALREADY_EXISTS = 183
 
 
-def hold_cli_controller_lease(environ=None, *, kernel=None, last_error=None, attempts=5, delay=0.2):
-    """命令行直接启动的主控持有与后台宿主相同的互斥锁，直到进程退出。
+def hold_cli_controller_lease(environ=None, *, kernel=None, last_error=None, attempts=5, delay=0.2, bridge_port=47774):
+    """命令行直接启动的主控持有与后台宿主相同的互斥锁（按桥接端口区分控制线，见 orchestrator/lines.py），直到进程退出。
 
     后台宿主（CELESTE_CONTROLLER_HOST）已为其子进程持有该锁，此时不再申请，避免自锁。
     返回需在进程生命周期内保留的句柄；非 Windows 返回 None。互斥锁已存在时说明另一个主控
@@ -45,10 +45,12 @@ def hold_cli_controller_lease(environ=None, *, kernel=None, last_error=None, att
             return None
         kernel = _kernel()
     import time
+    from .lines import controller_mutex
+    name = controller_mutex(bridge_port)
     for attempt in range(attempts):
         if last_error is None:
             ctypes.set_last_error(0)
-        handle = kernel.CreateMutexW(None, False, CONTROLLER_MUTEX)
+        handle = kernel.CreateMutexW(None, False, name)
         error = last_error() if last_error is not None else ctypes.get_last_error()
         if not handle:
             raise OSError(f'无法创建主控互斥锁（Windows 错误 {error}）')
@@ -62,10 +64,12 @@ def hold_cli_controller_lease(environ=None, *, kernel=None, last_error=None, att
 
 
 @contextmanager
-def controller_lease():
+def controller_lease(bridge_port=47774):
+    """持有这条控制线（按桥接端口区分）的主控锁；已有主控或维护工具持有时拒绝。"""
+    from .lines import controller_mutex
     k = _kernel()
     ctypes.set_last_error(0)
-    handle = k.CreateMutexW(None, False, CONTROLLER_MUTEX)
+    handle = k.CreateMutexW(None, False, controller_mutex(bridge_port))
     error = ctypes.get_last_error()
     if not handle:
         raise ctypes.WinError(error)

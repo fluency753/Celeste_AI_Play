@@ -70,7 +70,8 @@ class IdleReloadTests(unittest.TestCase):
         self.leased = False
 
         @contextmanager
-        def lease():
+        def lease(port):
+            self.assertEqual(port, 47774)   # 这条控制线的锁（按桥接端口区分）
             self.assertFalse(self.leased)
             self.leased = True
             try:

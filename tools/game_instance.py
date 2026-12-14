@@ -7,6 +7,12 @@
     python tools/game_instance.py copy-saves 7 8    # 把个人安装的这些存档槽复制进副本（之后只写副本）
     python tools/game_instance.py select <副本目录>  # 把控制台的游戏位置设为这个副本
     python tools/game_instance.py select --personal <个人安装目录>   # 换回个人安装
+    python tools/game_instance.py line 2 --dir <副本目录>   # 把副本放到第二条控制线（可与个人游戏上的试玩同时跑）
+    python tools/game_instance.py line 1 --dir <副本目录>   # 放回第一条线（默认端口）
+    python tools/game_instance.py lines             # 两条控制线各自的游戏与端口
+    python tools/game_instance.py launch --line 2   # 启动第二条线的副本
+
+两条控制线见 docs/两条控制线.md。
 
 更新副本里的桥接：.\\tools\\deploy_bridge.ps1 -CelesteDir <副本目录>
 """
@@ -33,7 +39,8 @@ def main() -> int:
     create.add_argument('--steam-appid', default=game_instance.DEFAULT_APPID,
                         help='写进 steam_appid.txt（默认 480；写 504230 时 Steam 认为《蔚蓝》在运行，就不能从 Steam 再启动个人的游戏）')
     create.add_argument('--no-select', action='store_true', help='不把游戏位置改成新副本')
-    sub.add_parser('launch', help='启动现在选中的副本')
+    launch = sub.add_parser('launch', help='启动现在选中的副本')
+    launch.add_argument('--line', type=int, choices=(1, 2), default=1, help='启动哪条控制线的副本（默认第一条：现在的游戏位置）')
     sub.add_parser('status', help='显示副本与运行状态')
     update = sub.add_parser('update', help='用个人安装刷新副本的游戏本体')
     update.add_argument('--source', help='个人安装目录（默认副本标记里记下的来源）')
@@ -44,6 +51,10 @@ def main() -> int:
     select = sub.add_parser('select', help='把控制台的游戏位置设为某个目录')
     select.add_argument('directory')
     select.add_argument('--personal', action='store_true', help='允许选不是副本的目录（换回个人安装）')
+    line = sub.add_parser('line', help='把副本放到第一或第二条控制线（改它常驻核心的端口；游戏须没在运行）')
+    line.add_argument('number', type=int, choices=(1, 2))
+    line.add_argument('--dir', help='副本目录（默认现在的游戏位置）')
+    sub.add_parser('lines', help='两条控制线各自的游戏与端口')
     args = ap.parse_args()
     try:
         if args.command == 'create':
@@ -53,7 +64,29 @@ def main() -> int:
                 game_instance.select(marker['dir'])
                 print(f'游戏位置已设为副本：{marker["dir"]}')
         elif args.command == 'launch':
-            print(json.dumps(game_instance.launch(), ensure_ascii=False))
+            if args.line == 2:
+                from orchestrator.lines import second_line_dir
+                directory = second_line_dir()
+                if directory is None:
+                    raise ValueError('还没有指定第二条线的副本：先运行 python tools/game_instance.py line 2 --dir <副本目录>')
+                print(json.dumps(game_instance.launch(directory), ensure_ascii=False))
+            else:
+                print(json.dumps(game_instance.launch(), ensure_ascii=False))
+        elif args.command == 'line':
+            from orchestrator import lines
+            directory = args.dir or (game_instance.current() or {}).get('dir')
+            if not directory:
+                raise ValueError('现在的游戏位置不是 AI 专用副本：用 --dir 指定副本目录')
+            print(json.dumps(lines.assign(directory, args.number), ensure_ascii=False, indent=2))
+        elif args.command == 'lines':
+            from orchestrator import lines
+            rows = []
+            for item in lines.LINES:
+                directory = lines.game_dir(item)
+                ports = lines.runtime_ports(directory) if directory else None
+                rows.append({**item.payload(), 'game_dir': str(directory) if directory else None,
+                             'runtime_ports': list(ports) if ports else None})
+            print(json.dumps(rows, ensure_ascii=False, indent=2))
         elif args.command == 'status':
             marker = game_instance.current()
             if marker is None:

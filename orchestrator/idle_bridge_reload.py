@@ -70,7 +70,7 @@ def reload_idle(port, request, *, directory=None, game_dir=None, save_slot=None,
     directory = Path(directory).resolve() if directory else maintenance_directory(port)
     metadata_path = directory / 'idle_maintenance.json'
     ledger_path = directory / 'bridge_reload.json'
-    with controller_lease():
+    with controller_lease(port):
         metadata = _read(metadata_path)
         recovering = request['retry'] or request['abort']
         if metadata and metadata.get('phase') != 'returned' and not recovering:

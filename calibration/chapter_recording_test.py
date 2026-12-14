@@ -85,7 +85,7 @@ class ChapterRecordingTests(unittest.TestCase):
              patch('tools.bridge_client.BridgeClient') as bridge:
             with self.assertRaisesRegex(RuntimeError,'new run reached'):
                 run.main()
-        create.assert_called_once_with('test')
+        create.assert_called_once_with('test', bridge_port=47774)
         bridge.assert_not_called()
 
     def test_first_start_ack_loss_recognizes_same_capture_after_reconstruction(self):

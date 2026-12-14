@@ -44,7 +44,7 @@ def abort_direct(port, run_dir, timeout, game_dir=None):
     import os
     from contextlib import nullcontext
     from orchestrator.game_process import controller_lease, idle_bridge_listener
-    with controller_lease() if os.name == 'nt' else nullcontext():
+    with controller_lease(port) if os.name == 'nt' else nullcontext():
         if os.name == 'nt':
             idle_bridge_listener(port)
         client = BridgeClient(port=port, timeout=min(timeout, 10))

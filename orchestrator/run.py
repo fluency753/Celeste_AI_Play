@@ -112,6 +112,9 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
     for menu in ('chapter-select','file-select','main-menu'):
         ap.add_argument('--freeze-'+menu, action=argparse.BooleanOptionalAction, default=None, help='接管时冻结此菜单的就绪界面')
     ap.add_argument("--mcp-port", type=int, default=47780)
+    ap.add_argument('--celeste-dir', default=None,
+                    help='这次运行接管的游戏目录（两条控制线同时跑时，第二条线指向它的 AI 副本，见 docs/两条控制线.md）；'
+                         '不给时照旧按 CELESTE_DIR 与控制台的游戏位置找；续跑沿用原运行记下的目录')
     ap.add_argument("--play-speed", type=int, help="动作推进速度（每次渲染推进几帧，限时速通练习默认 4，其余默认 1）")
     ap.add_argument("--auto-speed", type=int, default=1, help="转场、剧情、重生段的推进速度；1 与原版一致，大于 1 为快进（只用于调试，录像会失真）")
     ap.add_argument("--chapter", type=int, help="进入的章节编号：0 序章、1 被遗弃之城、2 旧址；默认进入选章页当前选中的章节")
@@ -326,7 +329,7 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
             raise SystemExit("--note-file 是空的")
     if previous:
         state = previous["state"]
-        inherited = ("model", "effort", "max_minutes", "runtime", "provider")
+        inherited = ("model", "effort", "max_minutes", "runtime", "provider", "celeste_dir")
         if external_player or args.take_over_player:
             inherited += ('bridge_port', 'mcp_port')
         for key in inherited:
@@ -682,6 +685,18 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
         raise SystemExit('--profile 与准备会话绑定的配置不一致，请沿用原配置或重新准备')
     args.record = args.record is not False  # 默认开启
     cfg.record = args.record
+    cfg.celeste_dir = None
+    if args.celeste_dir:
+        from .gamepaths import is_game_dir
+        if not is_game_dir(args.celeste_dir):
+            ap.error(f'--celeste-dir：{args.celeste_dir} 里没有 Celeste.exe')
+        cfg.celeste_dir = str(Path(args.celeste_dir).resolve())
+        # 本进程（以及它启动的工具）找游戏、核对 AI 副本身份、找游戏窗口都按这个目录
+        os.environ['CELESTE_DIR'] = cfg.celeste_dir
+    if args.record and os.name == 'nt':
+        from .lines import other_running
+        if busy := other_running(args.bridge_port):
+            ap.error(f'{busy[0].label}（桥接 {busy[0].bridge_port}）正在试玩：两条控制线不能同时录像，这次请加 --no-record')
     from .recording import load_config
     cfg.continuous_music = bool(load_config().get("continuous_music", False) if args.continuous_music is None
                                else args.continuous_music)
@@ -922,6 +937,8 @@ def write_run_state(run_dir: Path, cfg: RunConfig, session_id: str | None, previ
              "controller_host": os.environ.get("CELESTE_CONTROLLER_HOST"), "controller_pid": os.getpid(),
              "controller_parent_pid": os.getppid(),
              "bridge_port": cfg.bridge_port}
+    if getattr(cfg, 'celeste_dir', None):
+        state['celeste_dir'] = cfg.celeste_dir
     state['kb_required'] = dict(cfg.kb_required)
     if cfg.environment:
         state['environment'] = cfg.environment
@@ -984,7 +1001,7 @@ def check_provider(info: dict) -> None:
             raise SystemExit(f"连不上 {info.get('name')} 的接口转换网关（{url}）：{exc}。先在本机启动这个网关（地址见平台配置的 gateway_check）")
 
 
-def make_run_dir(agent: str, *, publish=True) -> Path:
+def make_run_dir(agent: str, *, publish=True, bridge_port=47774) -> Path:
     started = datetime.now()
     for second in range(60):
         stamp = (started + timedelta(seconds=second)).strftime('%Y%m%d-%H%M%S')
@@ -997,7 +1014,8 @@ def make_run_dir(agent: str, *, publish=True) -> Path:
     else:
         raise RuntimeError('无法为本次试玩分配独立运行目录')
     if publish:
-        (REPO_ROOT / "runs" / "latest.txt").write_text(str(run_dir), encoding="utf-8")
+        from .lines import publish_latest
+        publish_latest(run_dir, bridge_port, root=REPO_ROOT)
     return run_dir
 
 
@@ -1858,7 +1876,8 @@ async def _run_connected_session(cfg, args, run_dir, token, previous, study, met
                 session.mark_speedrun_recording()
         if open_game is not None:
             runner.check_thread_owner()
-            (REPO_ROOT / 'runs' / 'latest.txt').write_text(str(run_dir), encoding='utf-8')
+            from .lines import publish_latest
+            publish_latest(run_dir, cfg.bridge_port, root=REPO_ROOT)
         if getattr(session, 'done', False):
             reason = session.done_reason
         elif cfg.external_player:
@@ -2398,7 +2417,8 @@ def _main(cfg, args) -> int:
             return 2
     from .runtimes import runtime
     token = None if args.no_agent or cfg.external_player else runtime(cfg.engine).token(cfg)
-    run_dir = make_run_dir(cfg.agent, publish=False) if exclusive_host else make_run_dir(cfg.agent)
+    run_dir = (make_run_dir(cfg.agent, publish=False) if exclusive_host
+               else make_run_dir(cfg.agent, bridge_port=cfg.bridge_port))
     run_log.attach(run_dir)   # Timestamped copy of this process's output, including what came before.
     from .pause_callback import owner
     callback = owner(cfg, run_dir, args.previous['dir'] if args.previous else None)
@@ -2528,9 +2548,8 @@ def _main(cfg, args) -> int:
             if recorder is not None and getattr(cfg,'recording_mode','continuous') == 'chapter' and recorder._recovery_start is not None:
                 cfg._recording_retained = True
             if getattr(cfg, '_recording_resume_manifest', None) and not getattr(cfg, '_recording_adopted', False):
-                latest = REPO_ROOT / 'runs/latest.txt'
-                if latest.exists() and latest.read_text(encoding='utf-8').strip() == str(run_dir):
-                    latest.write_text(str(previous['dir']), encoding='utf-8')
+                from .lines import restore_latest
+                restore_latest(run_dir, previous['dir'], cfg.bridge_port, root=REPO_ROOT)
             if mod_hud is not None:
                 mod_hud.close()
             obs_launched = obs_launched or getattr(cfg, '_speedrun_obs_launched', False)
@@ -2549,8 +2568,9 @@ def _main(cfg, args) -> int:
 def claim_controller_lease():
     """命令行启动时持有主控互斥锁（后台宿主已代为持有时跳过），供维护与重启工具核验归属。"""
     from .game_process import hold_cli_controller_lease
+    from .lines import argv_port
     try:
-        return hold_cli_controller_lease()
+        return hold_cli_controller_lease(bridge_port=argv_port(sys.argv[1:], '--bridge-port', 47774))
     except RuntimeError as exc:
         raise SystemExit(str(exc)) from None
 

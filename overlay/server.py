@@ -66,9 +66,32 @@ def load_config() -> dict:
     return config
 
 
-def anchor_run(pinned: Path | None) -> Path | None:
+def line_port(value) -> int:
+    """控制台接口里的 line（桥接端口）：没给时是第一条线。"""
+    return requested_line(value) or 47774
+
+
+def requested_line(value) -> int | None:
+    """?line=<桥接端口>（或控制请求体里的 line）：第二条控制线时返回它的桥接端口；第一条线或没给时返回 None，
+    照原来跟随 runs/latest.txt（见 orchestrator/lines.py）。"""
+    if value in (None, ''):
+        return None
+    from orchestrator.lines import DEFAULT_BRIDGE_PORT, by_bridge
+    try:
+        port = int(value)
+    except (TypeError, ValueError):
+        raise ValueError('控制线无效') from None
+    if by_bridge(port) is None:
+        raise ValueError('控制线无效')
+    return None if port == DEFAULT_BRIDGE_PORT else port
+
+
+def anchor_run(pinned: Path | None, line: int | None = None) -> Path | None:
     if pinned is not None:
         return pinned
+    if line is not None:
+        from orchestrator.lines import latest_run
+        return latest_run(line)
     try:
         value=(REPO_ROOT / 'runs/latest.txt').read_text(encoding='utf-8').strip()
         if value and Path(value).is_dir():return Path(value)
@@ -78,7 +101,9 @@ def anchor_run(pinned: Path | None) -> Path | None:
     return idle_anchor(REPO_ROOT)
 
 
-def current_run(pinned: Path | None) -> Path | None:
+def current_run(pinned: Path | None, line: int | None = None) -> Path | None:
+    if pinned is None and line is not None:      # 第二条控制线没有聊天会话，就是它最新的那次运行
+        return anchor_run(pinned, line)
     from orchestrator.conversations import selected_run
     return selected_run(anchor_run(pinned))
 
@@ -179,7 +204,8 @@ def make_handler(pinned: Path | None):
                 from . import console_api
                 query = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
                 try:
-                    handler = {"/api/console/status": console_api.status, "/api/console/options": console_api.options,
+                    handler = {"/api/console/status": lambda: console_api.status(line_port(query.get("line"))),
+                               "/api/console/options": console_api.options,
                                "/api/console/runs": console_api.runs, "/api/console/about": console_api.about,
                                "/api/console/prefs": console_api.load_prefs,
                                "/api/console/providers": console_api.providers_list,
@@ -218,24 +244,31 @@ def make_handler(pinned: Path | None):
                 except (RuntimeError, OSError, ValueError, TimeoutError) as exc:
                     self._send(503, json.dumps({'models': [], 'error': '无法读取模型列表：' + str(exc)}, ensure_ascii=False).encode('utf-8'), 'application/json')
             elif path == "/api/control":
-                directory = current_run(pinned)
+                try:
+                    line = self._query_line()
+                except ValueError as exc:
+                    self._json(400, {"error": str(exc)})
+                    return
+                directory = current_run(pinned, line)
+                anchor = anchor_run(pinned, line)
                 metrics = read_metrics(directory) or {}
                 payload = {"run": str(directory), "model": metrics.get("model"), "room": metrics.get("room"),
                            "control": RunControl(directory).snapshot() if directory else {"connected": False}}
                 if directory:
                     state = payload['control']
                     state['private_hud_control'] = private_hud(directory) and not (state.get('stopped') or state.get('chat_only'))
-                if pinned is None and not payload['control'].get('connected'):
+                if pinned is None and line is None and not payload['control'].get('connected'):
                     from .console_api import latest_run, player_ownership_refusal
                     if reason := player_ownership_refusal(latest_run()).get('reason'):
                         payload['control']['ownership_error'] = reason
                 from orchestrator.chat import can_wake
                 from orchestrator.conversations import catalog, read_json, session_key
                 selected = read_json(directory / "run_state.json") if directory else {}
-                payload["can_wake"] = can_wake(directory, state=selected)
+                payload["line"] = line
+                payload["can_wake"] = can_wake(directory, state=selected) if line is None else False
                 payload["waking"] = waking(directory) if directory and not payload["control"]["connected"] else False
-                payload["sessions"] = [{"id":record["key"], "label":record["label"], "model":record["model"]}
-                                       for record in catalog(anchor_run(pinned))]
+                payload["sessions"] = ([{"id":record["key"], "label":record["label"], "model":record["model"]}
+                                        for record in catalog(anchor)] if line is None or pinned is not None else [])
                 from orchestrator.launch_options import recording_options
                 payload['recording_options'] = recording_options(selected, legacy=bool(selected) and selected.get('session_kind') != 'ready')
                 payload["selected_session"] = session_key(selected) if selected.get("session_id") else None
@@ -245,16 +278,20 @@ def make_handler(pinned: Path | None):
                 payload['save'] = selected.get('save')
                 payload['save_slot'] = selected.get('save_slot')
                 from orchestrator.session_actions import operation_status
-                payload["operation"] = operation_status(anchor_run(pinned))
+                payload["operation"] = operation_status(anchor)
                 payload["ready_to_play"] = selected.get('session_kind') == 'ready'
-                payload['session_management'] = pinned is None
+                payload['session_management'] = pinned is None and line is None
                 idle = selected.get('session_kind') in {'idle', 'standby'}
                 payload['can_create_session']=payload['can_wake'] or idle
                 from orchestrator.play_scope import sim_available
                 payload['sim_available']=sim_available(REPO_ROOT)
                 self._send(200, json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json")
             elif path == "/hud/state":
-                run_dir = current_run(pinned)
+                try:
+                    run_dir = current_run(pinned, self._query_line())
+                except ValueError as exc:
+                    self._json(400, {"error": str(exc)})
+                    return
                 metrics = read_metrics(run_dir)
                 config = load_config()
                 payload = {"now": time.time(), "config": config, "metrics": metrics,
@@ -262,7 +299,11 @@ def make_handler(pinned: Path | None):
                 self._send(200, json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                            "application/json; charset=utf-8")
             elif path == "/hud/history":
-                run_dir = current_run(pinned)
+                try:
+                    run_dir = current_run(pinned, self._query_line())
+                except ValueError as exc:
+                    self._json(400, {"error": str(exc)})
+                    return
                 from urllib.parse import parse_qs
                 query = parse_qs(urlparse(self.path).query)
                 limit = int(query["limit"][0]) if query.get("limit", [""])[0].isdigit() else 12
@@ -271,13 +312,21 @@ def make_handler(pinned: Path | None):
                 self._send(200, json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
             elif path == '/hud/tools':
                 from .tool_history import read_tools
-                run_dir = current_run(pinned)
+                try:
+                    run_dir = current_run(pinned, self._query_line())
+                except ValueError as exc:
+                    self._json(400, {"error": str(exc)})
+                    return
                 payload = {'run': str(run_dir) if run_dir else None, **read_tools(run_dir)}
                 # 工具调用记录含智能体的命令与路径：只给本机页面
                 self._send(200, json.dumps(payload, ensure_ascii=False).encode('utf-8'), 'application/json; charset=utf-8',
                            cors="local")
             else:
                 self._send(404, b"not found", "text/plain")
+
+        def _query_line(self) -> int | None:
+            from urllib.parse import parse_qs
+            return requested_line(parse_qs(urlparse(self.path).query).get('line', [None])[0])
 
         def _json(self, code: int, payload, cors: bool = True) -> None:
             self._send(code, json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8",
@@ -321,7 +370,7 @@ def make_handler(pinned: Path | None):
                         return
                     with _wake_lock:
                         if self.path == "/api/console/start":
-                            result = console_api.start(data.get("options"))
+                            result = console_api.start(data.get("options"), bridge_port=line_port(data.get("line")))
                         elif self.path == "/api/console/preview":
                             result = console_api.preview(data.get("options"))
                         elif self.path == "/api/console/campaign-catalog":
@@ -330,11 +379,13 @@ def make_handler(pinned: Path | None):
                             result = console_api.resume(str(data.get("run", "")), bool(data.get("fresh_session")),
                                                        bool(data.get("new_recording")))
                         elif self.path == "/api/console/release":
-                            result = console_api.release()
+                            result = console_api.release(line_port(data.get("line")))
                         elif self.path == "/api/console/instance/create":
                             result = console_api.instance_create(data)
                         elif self.path == "/api/console/instance/launch":
-                            result = console_api.instance_launch()
+                            result = console_api.instance_launch(line_port(data.get("line")))
+                        elif self.path == "/api/console/lines/assign":
+                            result = console_api.line_assign(data)
                         elif self.path == "/api/console/prefs":
                             result = console_api.save_prefs(data)
                         elif self.path == "/api/console/last":
@@ -391,7 +442,8 @@ def make_handler(pinned: Path | None):
                 if self.path != "/api/control":
                     raise ValueError("未知控制接口")
                 data = self._body()
-                directory = current_run(pinned)
+                line = requested_line(data.get("line")) if pinned is None else None
+                directory = current_run(pinned, line)
                 if directory is None or data.get("run") != str(directory):
                     raise ValueError("当前运行已变化，请刷新后重试")
                 control = RunControl(directory)
@@ -401,7 +453,9 @@ def make_handler(pinned: Path | None):
                     if not (state.get('stopped') or state.get('chat_only')):
                         raise ValueError('本次试玩的控制只接受主控打开的专用 HUD 窗口。')
                 from orchestrator.session_actions import operation_status, BUSY
-                if operation_status(anchor_run(pinned)).get('status') in BUSY:
+                if line is not None and data.get('kind') in {'new_session', 'disconnect', 'play_session', 'switch', 'wake'}:
+                    raise ValueError('第二条控制线不提供会话管理与结束后的聊天')
+                if operation_status(anchor_run(pinned, line)).get('status') in BUSY:
                     raise ValueError('会话正在准备或接入，请等待完成')
                 if data.get('kind') in {'new_session', 'disconnect', 'play_session'}:
                     if pinned is not None:

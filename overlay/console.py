@@ -41,8 +41,8 @@ def _serving(port: int) -> bool:
 
 def stop_service(port: int) -> None:
     """结束监听这个端口的旧 HUD 服务（只在 Windows；有主控在运行时不做）。"""
-    from overlay.console_api import orchestrator_status
-    if orchestrator_status()["running"]:
+    from overlay.console_api import any_running
+    if any_running():      # 两条控制线共用这个服务
         raise SystemExit("有主控在运行，不能重启 HUD 服务；等运行结束再试")
     script = (f"Get-NetTCPConnection -LocalPort {port} -State Listen -ErrorAction SilentlyContinue | "
               "ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }")

@@ -11,7 +11,7 @@ def read_idle_catalog(port, *, timeout):
     from .game_process import controller_lease, idle_bridge_listener
     from tools.bridge_client import BridgeClient
 
-    with controller_lease() if sys.platform == 'win32' else nullcontext():
+    with controller_lease(port) if sys.platform == 'win32' else nullcontext():
         if sys.platform == 'win32':
             idle_bridge_listener(port)
         client = BridgeClient(port=port, timeout=timeout)

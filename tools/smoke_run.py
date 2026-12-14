@@ -8,6 +8,11 @@
     .\\.venv\\Scripts\\python.exe -X utf8 tools\\smoke_run.py --save-slot 7
     .\\.venv\\Scripts\\python.exe -X utf8 tools\\smoke_run.py --check runs\\smoke\\<时间>     只核对一次已经结束的运行
 
+两条控制线同时冒烟（docs/两条控制线.md）：在两个窗口里各跑一条，第二条线默认智能体标签 smoke-2、不录像，
+游戏是指定给第二条线的 AI 副本：
+    .\\.venv\\Scripts\\python.exe -X utf8 tools\\smoke_run.py --save-slot 7
+    .\\.venv\\Scripts\\python.exe -X utf8 tools\\smoke_run.py --line 2 --save-slot 7
+
 启动方式与控制台相同（独立宿主），用内置的“默认”配置，不改本机选中的配置。模型打不过去不算失败：
 核对的是主控这一侧（有没有异常、记录与录像是否完整、游戏有没有按约定交还或冻结），结果逐项列出。
 到达目标后主控按约定把游戏冻结在原地；核对完由这条命令交还控制（--keep-frozen 时不交还）。
@@ -72,8 +77,8 @@ def parse_segments(text: str) -> list[list[int]]:
 
 def prepare(args) -> None:
     from overlay import console_api
-    if console_api.orchestrator_status()['running']:
-        raise SystemExit('已有主控在运行；等它结束再跑冒烟')
+    if console_api.orchestrator_status(args.bridge_port)['running']:
+        raise SystemExit('这条控制线上已有主控在运行；等它结束再跑冒烟')
     from orchestrator.agent import find_docker_exe
     try:
         docker = subprocess.run([find_docker_exe(), 'info', '--format', '{{.ServerVersion}}'],
@@ -86,13 +91,15 @@ def prepare(args) -> None:
         print('[smoke] 游戏没开，启动 AI 专用副本…', flush=True)
         try:
             # 让控制台服务去启动（与在控制台里点“启动”相同）：游戏不成为这条命令所在程序的子进程。
-            request = Request(f'http://127.0.0.1:{args.hud_port}/api/console/instance/launch', data=b'{}',
+            request = Request(f'http://127.0.0.1:{args.hud_port}/api/console/instance/launch',
+                              data=json.dumps({'line': args.bridge_port}).encode('utf-8'),
                               headers={'Content-Type': 'application/json'})
             with urlopen(request, timeout=30) as response:
                 json.load(response)
         except (URLError, OSError, ValueError):
             from orchestrator import game_instance
-            game_instance.launch(log=lambda line: print(line, flush=True))
+            from orchestrator.lines import second_line_dir
+            game_instance.launch(second_line_dir() if args.line == 2 else None, log=lambda line: print(line, flush=True))
         deadline = time.monotonic() + 180
         while not port_open(args.bridge_port):
             if time.monotonic() > deadline:
@@ -116,15 +123,16 @@ def launch(args) -> Path:
                                     'conditions': [{'field': 'room', 'op': 'eq', 'value': args.until_room}]},
                                    ensure_ascii=False), encoding='utf-8')
         extra = ['--goal-file', str(goal)]
-    before = console_api.latest_run()
-    started = console_api.start(options, profile=args.profile, extra=extra)
+    before = console_api.latest_run(args.bridge_port)
+    started = console_api.start(options, profile=args.profile, extra=extra,
+                                bridge_port=47784 if args.line == 2 else 47774)
     print(f"[smoke] 已启动：{started['command']}", flush=True)
     deadline = time.monotonic() + 300
     while True:
-        run = console_api.latest_run()
+        run = console_api.latest_run(args.bridge_port)
         if run is not None and run != before:
             return run
-        status = console_api.orchestrator_status()
+        status = console_api.orchestrator_status(args.bridge_port)
         if status['failed'] or time.monotonic() > deadline:
             raise SystemExit('主控没有建立运行目录就结束了，或 5 分钟内没有开始：\n' + (status.get('log_tail') or
                              f"看 {started['host']} 里的 output.log"))
@@ -136,7 +144,7 @@ def wait(run: Path, args) -> None:
     deadline = time.monotonic() + args.max_minutes * 60 + args.grace_minutes * 60
     shown = 0.0
     while True:
-        finished = (run / 'summary.json').exists() and not console_api.orchestrator_status()['running']
+        finished = (run / 'summary.json').exists() and not console_api.orchestrator_status(args.bridge_port)['running']
         if finished:
             return
         if time.monotonic() > deadline:
@@ -284,9 +292,17 @@ def main(argv=None) -> int:
     parser.add_argument('--grace-minutes', type=float, default=20, help='预算之外留给启动、收尾与录像后处理的时间')
     parser.add_argument('--profile', default='default', help='使用的配置（默认内置的“默认”）')
     parser.add_argument('--keep-frozen', action='store_true', help='结束后不交还游戏控制（留着冻结的现场）')
-    parser.add_argument('--bridge-port', type=int, default=47774)
+    parser.add_argument('--bridge-port', type=int, default=None, help='桥接端口（默认按控制线：第一条 47774、第二条 47784）')
     parser.add_argument('--hud-port', type=int, default=47790)
+    parser.add_argument('--line', type=int, choices=(1, 2), default=1,
+                        help='在哪条控制线上跑（默认第一条；第二条线用指定给它的 AI 副本、不录像）')
     args = parser.parse_args(argv)
+    if args.bridge_port is None:
+        args.bridge_port = 47784 if args.line == 2 else 47774
+    elif args.line == 2 and args.bridge_port != 47784:
+        parser.error('第二条控制线的桥接端口是 47784')
+    if args.line == 2 and args.agent == 'smoke':
+        args.agent = 'smoke-2'      # 两条线同时冒烟时容器、工作区与运行目录分开
     if args.check:
         return check(args.check.resolve(), args.bridge_port)
     if sys.platform != 'win32':
