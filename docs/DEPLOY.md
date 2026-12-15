@@ -73,6 +73,7 @@
 | Anthropic（默认） | Claude Max（或 Pro）订阅；用 `claude setup-token` 生成的长期令牌（有效期一年） | 仓库根目录 `.env` 的 `CLAUDE_CODE_OAUTH_TOKEN` |
 | DeepSeek | API 密钥 | 本机的密钥文件，由 `configs\local.providers.json` 的 `key_file` 指向；或环境变量 `DEEPSEEK_API_KEY` |
 | 原生 GPT（Codex） | 能使用 Codex 的 ChatGPT 账号，在目标工作区容器做设备登录 | 每个工作区的 Codex 持久卷，工作区程序不可读 |
+| Anthropic（API 密钥，`anthropic-api`） | Claude Console 组织的 API 密钥，按用量计费（Max、Ultra 每月附带的 API 额度要先在 claude.ai 的账单设置里把这个 Console 组织关联到订阅） | 本机的密钥文件，由 `configs\local.providers.json` 里 `anthropic-api` 的 `key_file` 指向；或环境变量 `CELESTE_ANTHROPIC_API_KEY` |
 | 其他兼容 Anthropic 接口的平台 | API 密钥 | 同 DeepSeek，用 `key_file` 或 `key_env` 指定的环境变量 |
 
 令牌与密钥只在主控进程的内存里传给容器（`docker exec -e 变量名`，值不进命令行），智能体自写的程序在零网络的沙箱里运行并且看不到它们（见 8 节）。
@@ -447,7 +448,7 @@ HUD 新建的 Codex 会话各用自己的工作区和线程，项目 player 登�
 | --- | --- | --- |
 | `configs\recording.json` | 是 | 录制默认值：`obs_dir`、`ffmpeg`、`video_args`、`audio_offset_ms`、`audio_source`（`game_nrt` 或 `obs_mix`）、OBS 配置文件与场景集合名、画布 1920×1080、60 fps、48 kHz、游戏窗口、HUD 浏览器源的地址、位置与大小 |
 | `configs\local.recording.json` | 否 | 本机覆盖上面的键（还可以写 `continuous_music`） |
-| `configs\providers.json` | 是 | 模型平台：`label`、`status`、`auth`、`base_url`、`allowed_domains`（防火墙放行的域名）、`allowed_host_ports`（放行的宿主机端口，例如本机的兼容服务）、`gateway_check`、`key_env`、`key_file`、`model_suffix`、`images`、`autocompact`、`env`（传给 Claude Code 的模型槽位等）、`models`（模型档案：每行 `id`、显示名 `label`、推理强度 `efforts` 与 `default_effort`，可选的 `autocompact`、`context_limit`、`thought` 与 `images`，见 9 节） |
+| `configs\providers.json` | 是 | 模型平台：`label`、`status`、`auth`、`base_url`、`allowed_domains`（防火墙放行的域名）、`allowed_host_ports`（放行的宿主机端口，例如本机的兼容服务）、`gateway_check`、`key_env`、`key_file`、`key_var`（密钥交给 Claude Code 的变量：默认 `ANTHROPIC_AUTH_TOKEN`，Anthropic 官方接口按 API 密钥计费时 `ANTHROPIC_API_KEY`）、`model_suffix`、`images`、`autocompact`、`env`（传给 Claude Code 的模型槽位等）、`models`（模型档案：每行 `id`、显示名 `label`、推理强度 `efforts` 与 `default_effort`，可选的 `autocompact`、`context_limit`、`thought` 与 `images`，见 9 节） |
 | `configs\codex.json` | 是 | Codex 执行器的提供方信息：`label`、`images`、`default_effort`、`allowed_domains`（防火墙为 Codex 放行的域名），以及按模型 ID 叠加在 Codex 模型目录上的 `models`（`label`、`context_limit`、`thought`、`images`） |
 | `configs\local.codex.json` | 否 | 本机覆盖上面的键 |
 | `configs\local.providers.json` | 否 | 本机覆盖与自定义平台；密钥文件位置写在这里；各提供方的用量设置 `usage`（`max_usage`、`quota_wait`、`quota_wait_max_hours`，Anthropic 订阅也写在这里） |

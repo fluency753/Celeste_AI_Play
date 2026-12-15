@@ -784,6 +784,15 @@ Codex 开局会在原工作区内完成一轮模型预检，通过后才接管�
 - 实测（2026-10-23，真密钥，test 存档序章，`--sim --record`，标签 `dev-deepseek`，当时是"每次暂停一轮工具"的规则）：`/models` 列出 `deepseek-flash` 与 `deepseek-v4-pro`；准备阶段读完知识库 45 秒、连同写工具共 4 分钟；游玩 10 分钟，9 次决策、没有死亡，停在第 2 个房间。它每次暂停用一次 Bash 跑自己写的束搜索，第二次调用被拒绝后直接执行；思考语句里 bunnyhop、jumpthru、climb 等用英文。扫描本机的运行记录与工作区，没有任何文件含有密钥。
 - 加别的平台：在 `configs\providers.json`（或本机的 `configs\local.providers.json`）里照 `deepseek` 加一项（接口地址 `base_url`、防火墙放行的 `allowed_domains`、要放行的宿主机端口 `allowed_host_ports`、开跑前检查的地址 `gateway_check`、密钥的 `key_env` / `key_file`、模型名后缀 `model_suffix`、传给 Claude Code 的 `env`），平台需要提供兼容 Anthropic Messages 的接口；控制台的"管理提供方"（下一段）或部署向导的 platform 步骤选"其他平台"会帮你写好。
 
+**Anthropic API 密钥（`--provider anthropic-api`）**：同样是 Anthropic 的模型，但不用订阅令牌，改用 Claude Console 组织的 API 密钥按用量计费。Max、Ultra 订阅每月附带的 API 额度（先在 claude.ai 的账单设置里把一个 Console 组织关联到订阅，额度进这个组织的余额）就是这样用的：容器里的 Claude Code 以非交互方式运行，带着这个组织的 API 密钥时算 API 用量，不占订阅的用量限额。
+
+- 设置：在 Console 里这个组织下新建一个 API 密钥，存成本机的一行文本文件，在 `configs\local.providers.json` 里写 `{ "anthropic-api": { "key_file": "<文件的完整路径>" } }`（或设环境变量 `CELESTE_ANTHROPIC_API_KEY`；控制台"管理提供方"里也能粘贴或选文件）。
+- 模型：`claude-fable-5-2`、`claude-opus-5-5`（写具体的模型名，不用 `fable`、`opus` 这类订阅别名），例如 `--provider anthropic-api --model claude-fable-5-2`。各个模型槽位与子智能体都指向所选模型，后台小任务用 `claude-haiku-5-5`。
+- 认证：提供方写着 `"key_var": "ANTHROPIC_API_KEY"`，主控把密钥作为 `ANTHROPIC_API_KEY` 交给 Claude Code（请求头 `x-api-key`；官方接口不收 Bearer 形式的 API 密钥）；其他第三方提供方不写这一项，照旧用 `ANTHROPIC_AUTH_TOKEN`。`key_var` 只接受这两个名字，写错时开跑前就停。订阅令牌不传；智能体的程序同样看不到密钥（`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`）。
+- 网络：防火墙只放行 `api.anthropic.com`（不含 claude.ai 等订阅用的域名）；从订阅换到这个提供方会重建容器，工作区与会话保留。
+- 额度：按用量计费，没有订阅的额度等待。组织余额用完时请求失败，Claude Code 报错、主控停止本次运行，处理好之后 `--resume` 续跑。花费由组织的余额决定，主控不另设上限；长时间运行前先在 Console 的账单页看余额。
+- 状态：内置时标为“未实测”，开跑前照旧提示。
+
 **在控制台里设置**：运行页"智能体与模型"里，"执行器与提供方"旁边的"管理提供方"打开一个面板，左边列出 Claude Code 执行器的第三方提供方（内置的 `deepseek` 与自建的；Anthropic 订阅与 Codex 不在这里），右边是表单。保存写进本机的 `configs\local.providers.json`（不入库）：先读出原内容再合并，其他提供方、说明字段与表单不认识的字段原样保留，先写 `.tmp` 再替换；入库的 `configs\providers.json` 不改。保存后"执行器与提供方"下拉框、模型列表与命令预览跟着刷新，下一次运行生效。
 
 | 栏目 | 说明 |
@@ -794,7 +803,7 @@ Codex 开局会在原工作区内完成一轮模型预检，通过后才接管�
 | API 密钥 | 显示"已配置（来源：环境变量 X / 文件 …路径 / 控制台保存）"与末尾 4 位，**不显示密钥本身**。三种做法：保留现有；填密钥文件路径（已有的文件留在原处，只记路径，例如已经配好的 deepseek）；粘贴密钥（存到本机不入库的 `configs\local.keys\<标识>.key`，`key_file` 指向它，尽量只让当前用户可读：Windows 用 `icacls` 去掉继承的权限，其他系统 0600）。环境变量名一栏的变量设了时优先用它 |
 | 模型 | 每个模型的标识、显示名、可选推理强度（默认 low、medium、high、xhigh、max，与 deepseek 相同）与默认强度 |
 | 高级（折叠） | 模型名后缀（如 `[1m]`）、自动压缩窗口、`env`（默认按 deepseek 的写法：OPUS/SONNET 槽位用 `{model}`，HAIKU 与子智能体用 `{model_base}`，`API_TIMEOUT_MS` 600000；密钥与接口地址不能写在这里）、网关检查地址 `gateway_check`、是否支持图片 |
-| 状态 | 自建的提供方默认"未实测"，主控开跑前照旧提示"注意：模型提供方 X 未实测"，运行页的下拉框下面也会提示。"连通测试"在本机用已保存的接口地址与密钥发一个最小的 Messages 请求（max_tokens 8），只报告成功或失败、HTTP 状态与简短原因（回复里出现的密钥片段会被遮住）；通过后可以点"标为已实测"，或自己勾选"已实测可用" |
+| 状态 | 自建的提供方默认"未实测"，主控开跑前照旧提示"注意：模型提供方 X 未实测"，运行页的下拉框下面也会提示。"连通测试"在本机用已保存的接口地址与密钥发一个最小的 Messages 请求（max_tokens 8；认证与容器里一致，`key_var` 为 `ANTHROPIC_API_KEY` 的用 `x-api-key`，其余用 Bearer），只报告成功或失败、HTTP 状态与简短原因（回复里出现的密钥片段会被遮住）；通过后可以点"标为已实测"，或自己勾选"已实测可用" |
 
 - 删除：自建的提供方"删除"会从本机覆盖里去掉整项，可以勾选同时删除控制台保存的密钥文件；你自己的密钥文件不会被删。内置的 `deepseek` 只能"恢复默认"，即删掉本机覆盖里的这一项，确认对话框里可以选择保留密钥设置（`key_file`、`key_env`）。
 - 有主控在运行时，正在用的提供方不能修改或删除（连通测试照样可以做）；读不出它用的是哪个时，全部不能改。本机覆盖文件不是有效的 JSON、或在打开面板之后被别处改过时，拒绝保存并提示重新读取，不会覆盖文件里的内容。

@@ -2,6 +2,15 @@
 
 按日期倒序；同一天的条目也按时间倒序（新的在上）。原生 GPT、直播、可交互网页 HUD 等改动的细节另见 [docs/LIVE_ADAPTATION.md](docs/LIVE_ADAPTATION.md)。
 
+## 2026-12-15
+
+- **项目 1.66.1：可以用 Anthropic API 密钥跑 Claude 模型（提供方 `anthropic-api`）。**改主控的提供方环境、开跑前检查与控制台的连通测试；桥接与常驻核心不变，不用重建镜像。
+  - 以前 Claude 模型只能走订阅令牌（`CLAUDE_CODE_OAUTH_TOKEN`）。第三方提供方的密钥一律作为 `ANTHROPIC_AUTH_TOKEN` 交给 Claude Code，请求头是 `Authorization: Bearer`，Anthropic 官方接口不收这种形式的 API 密钥，所以 Max、Ultra 每月附带的 API 额度用不上。
+  - 提供方新增字段 `key_var`：密钥交给 Claude Code 的环境变量，只能是 `ANTHROPIC_AUTH_TOKEN`（默认，原有提供方不变）或 `ANTHROPIC_API_KEY`（请求头 `x-api-key`）；写成别的名字时开跑前就停（`config.provider_key_var`）。
+  - 内置提供方 `anthropic-api`：接口 `https://api.anthropic.com`，防火墙只放行 `api.anthropic.com`，`key_var` 为 `ANTHROPIC_API_KEY`，密钥来自本机 `key_file` 或环境变量 `CELESTE_ANTHROPIC_API_KEY`；模型 `claude-fable-5-2`、`claude-opus-5-5`，后台小任务槽位 `claude-haiku-5-5`；状态“未实测”。订阅令牌不传给它，Bash 里的程序照旧看不到密钥。
+  - 控制台“管理提供方”的连通测试按 `key_var` 选认证头（`x-api-key` 或 Bearer），与容器里一致。
+  验证：新回归 `calibration/provider_key_var_test.py`（默认仍是 Bearer 变量、`ANTHROPIC_API_KEY` 时只传这一个凭据变量且不传订阅令牌、未知变量名开跑前拒绝、内置提供方的字段）与连通测试的 `x-api-key` 用例在修改前失败；全量回归 2573 项通过（跳过 34）。启动器文件版本为 1.66.1.0。
+
 ## 2026-12-14
 
 - **项目 1.66.0：两条控制线，个人游戏与 AI 副本上的试玩可以同时跑。**改主控、后台宿主、维护工具、控制台与 HUD 服务；桥接与常驻核心不变（常驻核心本来就按 `modsettings-CelesteAIRuntime.celeste` 的 `Port`／`ClockPort` 监听）。说明见 `docs/两条控制线.md`。

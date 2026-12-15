@@ -41,7 +41,7 @@ import sys
 import uuid
 from pathlib import Path
 
-from .config import REPO_ROOT, RunConfig, autocompact_window, compact_budget, find_docker_exe
+from .config import REPO_ROOT, RunConfig, autocompact_window, compact_budget, find_docker_exe, provider_key_var
 from .game_session import GameSession
 from .kb_study import KbStudy
 from .metrics import Metrics
@@ -459,9 +459,10 @@ class ClaudeRunner(SessionControls):
 
     def _provider_env(self) -> dict[str, str]:
         """第三方提供方：接口地址、API 密钥与模型槽位。都经 docker exec -e 名字 从环境传进容器，值不进命令行；
-        不传 Claude 订阅令牌，所以订阅令牌不会发给第三方。"""
+        不传 Claude 订阅令牌，所以订阅令牌不会发给第三方。密钥放进哪个变量看提供方的 key_var（provider_key_var）：
+        默认 ANTHROPIC_AUTH_TOKEN，Anthropic 官方接口按 API 密钥计费时是 ANTHROPIC_API_KEY。"""
         info = self.cfg.provider_info or {}
-        env = {"ANTHROPIC_BASE_URL": info["base_url"], "ANTHROPIC_AUTH_TOKEN": self.token}
+        env = {"ANTHROPIC_BASE_URL": info["base_url"], provider_key_var(info): self.token}
         for key, value in (info.get("env") or {}).items():
             env[key] = str(value).replace("{model_base}", self.cfg.model).replace("{model}", self._model_name())
         return env

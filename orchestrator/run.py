@@ -988,6 +988,9 @@ def write_run_state(run_dir: Path, cfg: RunConfig, session_id: str | None, previ
 
 def check_provider(info: dict) -> None:
     """未实测的提供方给出提示；经本机网关接入的（例如 GPT）开跑前检查网关在不在运行。"""
+    from .config import provider_key_var
+    if info.get("base_url"):
+        provider_key_var(info)          # key_var 写错时开跑前就停，不等到容器里认证失败
     status = str(info.get("status") or "ready")
     if status != "ready":
         print(f"[run] 注意：模型提供方 {info.get('label') or info.get('name')} {status}", flush=True)
