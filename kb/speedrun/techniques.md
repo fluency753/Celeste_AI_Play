@@ -367,7 +367,7 @@
 | 向上换房 | (0, −105)，variable jump 0.2 s | dash attack 计时保留，见 6.5 | ✓ |
 | 向下换房 | vx 保留，vy ≥ 0 | 状态设为 Normal | ✓ |
 | 侧向换房 | 不打断（冲刺继续） | | ✓ |
-| 拾取物品 | 原速度（vy 截到 ≤ 0），中间约 10 帧不动 | 后续章节 | ✗ |
+| 拾取物品 | 原速度（vy 截到 ≤ 0），拾取状态 12 帧不动，第 13 帧恢复（2026-12-17 更正，原写约 10 帧） | 后续章节 | ✗ |
 | 弹跳类实体（河豚、雪球、Oshiro 等） | vx 保留，vy = −140 | 后续章节 | ✗ |
 | 剧情跳过 | （未核实） | auto 剧情模式由主控自动跳过，无法控制时机；agent 剧情模式可用 `{tool:cutscene}` 的 skip 或 {tool:act} 的 `P`（暂停菜单）自行选择时机 | — |
 
@@ -878,7 +878,7 @@ F0 时冲刺方向为零，算"水平"，dash attack 已开始；若此时离地
 | 「Core Hyper/Super」「Holdable Core Super/Hyper」「Core Block Entity Displacement (ced)」 | 6.7；`mechanics.md` 3.6 | 序章/1A/2A ✗ |
 | 「Delayed Blockboost」「Multiboost」 | 6.1 | 1A / 2A ✓ |
 | 「Dream Grab」「Dream Jump」「Dream Double-Jump」「Dream Hyper」 | 6.2 | 2A ✓ |
-| 「Dream Smuggle」「Dream Grab Hyper」「Holdable Dream Hyper」「Holdable Grabless Dream Hyper」 | 6.2（反抓 hyper）；6.7 | 不带物品的反抓 hyper 2A ✓；带物品的 ✗。原文"拾取要 12 帧"，代码的拾取动画是 0.16 s ≈ 10 帧，另有状态切换帧（未实测） |
+| 「Dream Smuggle」「Dream Grab Hyper」「Holdable Dream Hyper」「Holdable Grabless Dream Hyper」 | 6.2（反抓 hyper）；6.7 | 不带物品的反抓 hyper 2A ✓；带物品的 ✗。原文"拾取要 12 帧"是对的：拾取状态 12 帧（0.16 s 补间 10 帧 + 协程首尾各 1 帧），第 13 帧恢复速度【本项目更正 2026-12-17】5A 人类 17 次拾取全是 12 帧 |
 | 「Featherboost」「Feather Super」「Feather Clip」「Feather Hitbox Preservation」 | 6.7；`mechanics.md` 3.3 | 序章/1A/2A ✗ |
 | 「Heart Ultras」 | 3.10；6.7 | 表演性质 |
 | 「Jumpthrough Clip」 | 6.7 | 未核实 |
@@ -1135,7 +1135,7 @@ F0 时冲刺方向为零，算"水平"，dash attack 已开始；若此时离地
 11. 冲刺侧撞角修正：celeste.ink Tech「Midair Dashes」写"平台顶部 3 px"；代码为 4 px。
 12. wall speed retention：celeste.ink Tech「Cornerboost (cb)」写"5 帧内"；代码为撞墙后的 4 次检查（0.06 s）。
 13. 竖直换房：celeste.ink Tech「Screen Transition」写"给少量竖直速度"；代码向上换房设 vy = −105、vx = 0，向下换房只保证 vy ≥ 0。
-14. 梦境块带物品：celeste.ink 写"拾取要 12 帧"；代码拾取动画 0.16 s ≈ 10 帧（另有状态切换帧，未实测）。
+14. 梦境块带物品：celeste.ink 写"拾取要 12 帧"，与代码一致：拾取状态 12 帧，第 13 帧恢复速度。【本项目更正 2026-12-17】原写"代码拾取动画 0.16 s ≈ 10 帧"，漏了协程首尾各 1 帧；/sim：5A 人类 17 次拾取全是 12 帧，5B 15 次里 14 次 12 帧，1 次 15 帧是拾取中慢动作。
 15. 梦境 hyper 窗口：celeste.ink 写"4–8 帧"；代码中跳的执行帧最多 4 帧（F4–F7，冲刺在 E+4 受理时），8 帧应是含缓冲的按键窗口（推断）。
 - **表述差异、并不矛盾**：celeste.ink 说缓冲"之后 4 帧"，即按下帧 + 4 帧 = 代码的 5 帧；SJ 说冲刺"共 15 帧（含 freeze frames）"，与 F0–F14 一致。
 
