@@ -9,7 +9,7 @@
 - `Facing`：朝向，+1 右，−1 左。
 - `GrabCheck`：抓键当前是否按住（本项目是按住模式）。
 - `Jump.Pressed` / `Jump.Check`：跳键"本帧算作按下"（含缓冲）/"当前按住"。详见 `input.md`。
-- 加速度类的每帧步长 `rate × mult × dt` 先用双精度相乘再转成 float32（Everest 的修补），然后 `Approach` 用 float32。
+- 加速度类的每帧步长 `rate × mult × dt` 先用双精度相乘再转成 float32（Everest 的修补），然后 `Approach` 用 float32。同样先按双精度算再转回 float32 的还有：`Actor.MoveToX/MoveToY` 的位移、`Platform` 的 6 处移动、`Calc` 一处、`Ease` 的缓动函数、FNA 的 `MathHelper`（如 `Lerp`）。自己写模型时照这个写法；照公开反编译字面的单精度写法，亚像素余数会和实机分叉，偶尔差出一个像素（2026-12-18 补，依据模拟器源码与实机轨迹）。
 
 ---
 
@@ -684,7 +684,7 @@ DreamDashBegin：`Speed = DashDir × 240`（覆盖原速度，包括冲刺保留
 
 - 向上换房前：若不在红泡泡冲刺中，`Speed.X = 0`；且（非红泡泡等特殊状态）`Speed.Y = −105`、`varJumpSpeed = −105`、`varJumpTimer = 0.2`、`AutoJump = true`、状态设为 StNormal；`dashCooldownTimer = 0.2`。
 - 向下换房前：状态设为 StNormal，`Speed.Y = max(0, Speed.Y)`，取消 AutoJump 与 variable jump。
-- 换房过程中 Madeline 由脚本以每帧最多 1 px 的速度移到新房间内的目标点；完成后速度分量四舍五入为整数，余量清零。
+- 换房过程中 Madeline 由脚本以每帧最多 1 px 的速度（横、竖各按 60 px/s 靠近）移到新房间内的目标点；完成后速度分量四舍五入为整数，余量清零。目标点：从换房前的位置沿换房方向一格一格挪，第一个落在新房边界内 4 px（向下换房 12 px）的位置；侧向换房时若脚已在新房底边或以下，先往上挪到底边以内。镜头过渡 0.65 s，人类回放里每次换房都是 40 帧（从开始换房到恢复控制）；目标点很远或暗房灯光渐变时会更长（2026-12-18 补）。
 - 换房完成：`wallSlideTimer = 1.2`，`jumpGraceTimer = 0`，`forceMoveXTimer = 0`，清空追逐者历史，**补满冲刺与体力**；重生点设为新房间里离入口位置最近的出生点（若站在"重生目标触发器"内，用其目标点）。
 - 换房的自动推进帧由主控处理（不在轨迹里）。
 
