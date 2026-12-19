@@ -35,7 +35,7 @@
 ### 3.1 dt 的精确值
 
 - 游戏以固定步长运行，每次逻辑更新的原始时长 `RawDeltaTime` = 固定 166667 tick（1 tick = 100 ns）= **0.0166667 s**，存成 float32 约为 **0.016666699**，比 1/60（0.016666668）**略大**。（推断：来自 FNA 的默认目标帧时长；反编译代码里只看到"取本帧经过时间"，没看到这个值本身被赋值。）
-- 游戏逻辑使用 `DeltaTime = RawDeltaTime × TimeRate × TimeRateB × 各 TimeRateModifier 乘积`。正常游玩时这些倍率都是 1，所以 `DeltaTime = 0.0166667`。
+- 游戏逻辑使用 `DeltaTime = RawDeltaTime × TimeRate × TimeRateB × 各 TimeRateModifier 乘积`。正常游玩时这些倍率都是 1，所以 `DeltaTime = 0.0166667`（例外见 3.2 节"7A 撞碎宝石后的残留倍率"）。
 - **校验方法**：观测里 `player.internal` 的计时器（秒）每帧减少的量就是 dt；跳跃后 `varJumpTimer` 应依次为 0.2、0.18333…、0.16666…。
 - **为什么要精确**：所有计时器都是"每帧减 dt，减到 ≤ 0 为止"，用 float32 运算。dt 取 0.0166667 时，0.15 s 的计时器要减 **9** 次才 ≤ 0；若 dt 恰为 1/60，则要减 10 次。本知识库里所有"多少帧"的数字都按 dt = 0.0166667（float32）算出。下表是常用时长对应的"减到 ≤ 0 所需次数"：
 
@@ -55,6 +55,7 @@
 | | 输入 input buffer 计数器（`VirtualButton` 的缓冲） |
 
 - **TimeRate 变化**：个别剧情会改变 `Engine.TimeRate`（例如序章结尾的慢动作，把 TimeRate 逐帧降到 0）。TimeRate = 0 时 DeltaTime = 0：Player 照常"更新"但什么都不动，input buffer 也不衰减。正常可操作的游玩中 TimeRate = 1。
+- **7A 撞碎宝石后的残留倍率**：7A 山顶的宝石（SummitGem，b-02d、c-06c、d-05b、e-01c、f-02b 各一块）撞碎时，`Engine.TimeRate` 先压到 0.5，约 60 帧缓回，最后停在 **1.0083328**，不是 1。这个值一直保留，直到下一次换房（换房开始那一帧的帧末设回 1）、死亡重生或存档退出。任意% 路线不撞宝石，不受影响；全收集类路线在撞碎宝石到出房之间，dt 比平时大约 0.83%，按"减到 ≤ 0 的次数"算帧数时要注意（/sim 实测，2026-12-18）。
 - **辅助模式的游戏速度**（Assist Game Speed）通过 TimeRateB 生效；本项目存档按默认 1.0 处理。
 
 ### 3.3 Freeze frames（Freeze）
