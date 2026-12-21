@@ -26,9 +26,11 @@ except ImportError:                                  # 测试从仓库直接载�
 MAX_REQUEST = 32 * 1024 * 1024
 MAX_RESPONSE = 48 * 1024 * 1024
 NAME = re.compile(r'[a-f0-9]{32}')
-INPUT_KEYS = {'inputs', 'stop_on_death', 'stop_on_room', 'stop_on_cutscene', 'track', 'track_fields', 'rows', 'time', 'digest',
-              'player', 'set'}
-OUTPUT_ONLY_KEYS = {'rows', 'track', 'track_fields', 'time', 'digest', 'player'}   # 只改回复内容、不改推演的字段：补推轨迹时去掉
+INPUT_KEYS = {'inputs', 'stop_on_death', 'stop_on_room', 'stop_on_cutscene', 'track', 'track_fields', 'rows', 'rows_end', 'time',
+              'digest', 'player', 'set', 'set_clock', 'clock', 'entity_types', 'death_cause'}
+# 只改回复内容、不改推演的字段：补推轨迹时去掉
+OUTPUT_ONLY_KEYS = {'rows', 'rows_end', 'track', 'track_fields', 'time', 'digest', 'player', 'clock', 'entity_types', 'death_cause'}
+REWRITE_KEYS = ('set', 'set_clock')   # 推演开始前改写起点的字段
 PREVIEW_RERUN = 24      # 精简回复（rows）的一批里，最多挑这么多条补全逐帧轨迹给规划回放
 
 
@@ -195,8 +197,8 @@ def simulation_event(data, request, start, digest, audit, budget, decoding, byte
                 if remaining < len(codec._LOG_MAGIC) + codec._LOG_HEAD.size:
                     return event
                 candidates = request['batch'] if 'batch' in request else [request]
-                # 改写过起点（set）的推演不是从游戏当前状态出发，只计数，不进规划回放（与 sim.py 的回放记录一致）
-                rewritten = {i for i, c in enumerate(candidates) if isinstance(c, dict) and c.get('set')}
+                # 改写过起点（set、set_clock）的推演不是从游戏当前状态出发，只计数，不进规划回放（与 sim.py 的回放记录一致）
+                rewritten = {i for i, c in enumerate(candidates) if isinstance(c, dict) and any(c.get(k) for k in REWRITE_KEYS)}
                 full = [r for i, r in enumerate(results) if r.get('ok') is True and 'count' not in r and i not in rewritten]
                 partial = [i for i, r in enumerate(results) if r.get('ok') is True and 'count' in r and i not in rewritten]
                 if partial and rerun is not None:

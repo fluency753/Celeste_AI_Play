@@ -336,6 +336,57 @@ class RelayWorkerPreviewTests(unittest.TestCase):
         self.assertEqual(sorted(c['inputs'][0] for c in asked), ['12,R', '8,R'])
         self.assertTrue(all(c.keys() == {'inputs'} for c in asked))
 
+    def test_clock_types_causes_and_rows_end_are_forwarded(self):
+        # 模拟器 12-21 新加的可选字段：rows_end、clock、set_clock、entity_types、death_cause，代跑通道原样转发，不能回 unsupported
+        self.assertTrue(self.worker.prediction({'inputs': ['3,R'], 'rows': 2, 'rows_end': 5}))
+        self.assertTrue(self.worker.prediction({'inputs': ['3,R'], 'clock': True, 'set_clock': {'TimeActive': 1.5}}))
+        self.assertTrue(self.worker.prediction({'batch': [{'inputs': ['3,R'], 'entity_types': True, 'death_cause': True},
+                                                           {'inputs': ['1'], 'set_clock': {'RawTimeActive': 2.0}, 'rows': 'last'}]}))
+        self.assertFalse(self.worker.prediction({'inputs': ['1'], 'clock_shift': 3}))
+        request = {'inputs': ['1'], 'clock': True, 'set_clock': {'TimeActive': 1.5}, 'entity_types': True, 'death_cause': True}
+        reply = {'ok': True, 'stop': 'done', 'detail': None, 'frames': [], 'events': [],
+                 'clock': {'TimeActive': 1.5, 'RawTimeActive': 3.0}, 'entityTypes': [[10, '1', {'Celeste.Player': 1}, {}]],
+                 'deathCauses': []}
+        sent = []
+        process = SimpleNamespace(stdin=SimpleNamespace(write=sent.append, flush=lambda: None),
+                                  stdout=io.BytesIO(json.dumps(reply).encode() + b'\n'))
+        reader = io.BytesIO(json.dumps(request).encode() + b'\n')
+        writer = io.BytesIO()
+        with patch.object(self.worker.signal, 'alarm', create=True), patch('sys.stdout', io.StringIO()):
+            self.worker.simulate(process, reader, writer, threading.Lock(), [0, 0], None, 4096, show, 40)
+        self.assertEqual([json.loads(line) for line in sent], [request])
+        self.assertEqual(json.loads(writer.getvalue()), reply)
+
+    def test_rewritten_clock_is_counted_but_not_replayed(self):
+        # 改写过关卡时钟（set_clock）的推演与 set 一样不画进规划回放；补推完整轨迹时去掉只改回复的 rows_end、clock、entity_types、death_cause
+        start = {'digest': 'current', 'frame': 10, 'origin_xy': (0.0, 0.0)}
+        full = [self.result(20, 12), self.result(50, 12)]
+        batch = [{'inputs': ['12,R'], 'set_clock': {'TimeActive': 1.0}}, {'inputs': ['12,R'], 'clock': True}]
+        with patch.object(self.worker, 'time', SimpleNamespace(monotonic=lambda: 10)):
+            event = self.worker.simulation_event(json.dumps({'results': full}).encode(), {'batch': batch}, start, 'current',
+                                                 threading.Lock(), [0, 0], None, 1 << 20, show, 40)
+        self.assertEqual(event['simulated'], 2)
+        index = read_logs([base64.b64decode(event['replay'])])
+        self.assertEqual(index.end.tolist(), [[50, 0]])
+
+        def trimmed(end, length):
+            return {'ok': True, 'stop': 'done', 'events': [], 'count': length + 1,
+                    'frames': [[length, float(end), 0.0, 0, 0, 'Normal', 1, 1]]}
+        results = [trimmed(100, 10), trimmed(30, 12), trimmed(60, 8)]
+        batch = [{'inputs': ['10,R'], 'rows': 'last', 'set_clock': {'TimeActive': 1.0}},
+                 {'inputs': ['12,R'], 'rows': 3, 'rows_end': 6, 'clock': True, 'entity_types': True},
+                 {'inputs': ['8,R'], 'rows': 'last', 'death_cause': True}]
+        asked = []
+        def rerun(candidates):
+            asked.extend(candidates)
+            return [self.result(int(c['inputs'][0].split(',')[0]) * 5, int(c['inputs'][0].split(',')[0])) for c in candidates]
+        with patch.object(self.worker, 'time', SimpleNamespace(monotonic=lambda: 10)):
+            event = self.worker.simulation_event(json.dumps({'results': results}).encode(), {'batch': batch}, start, 'current',
+                                                 threading.Lock(), [0, 0], None, 1 << 20, show, 40, rerun=rerun)
+        self.assertEqual(event['simulated'], 3)
+        self.assertEqual(sorted(c['inputs'][0] for c in asked), ['12,R', '8,R'])
+        self.assertTrue(all(c.keys() == {'inputs'} for c in asked))
+
     def test_tree_search_is_forwarded_with_bounded_time_and_counted(self):
         # 服务端树搜索：转发给模拟器（用时上限压到通道超时以内），只按回复的路线条数计数，不画回放
         self.assertIsNone(self.worker.tree_request({'tree': [], 'inputs': []}))
