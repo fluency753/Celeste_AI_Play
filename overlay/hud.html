@@ -295,7 +295,7 @@
 <script>
 "use strict";
 const params = new URLSearchParams(location.search);
-const PAGE_VERSION = 85;   // 与 configs/hud.json 的 page_version 一致（calibration/mod_hud_test.py 检查）
+const PAGE_VERSION = 86;   // 与 configs/hud.json 的 page_version 一致（calibration/mod_hud_test.py 检查）
 const UNLIMITED_BUDGET_MINUTES = 999999;   // 现实时间上限不小于它时剩余预算显示“不限”（与 overlay/modhud.py 一致）
 const OBS_SURFACE = params.get('surface') === 'obs';
 window.addEventListener('pywebviewready', () => window.pywebview?.api?.player_ready?.());
@@ -361,7 +361,7 @@ function contextLimit(m) {
 function displayName(m) {
   if (m.model_label) return m.model_label;     // 模型档案的显示名（providers.json / codex.json 模型行的 label）
   const names = (config && config.names) || {};
-  const named = names[m.model] || names[modelKey(m.model)];
+  const named = names[m.model] || names[String(m.model || "").replace(/\[[^\]]*\]$/, "")] || names[modelKey(m.model)];
   if (telemetryLabel(m)) return named || m.model || '—';
   return named || names[m.agent] || m.model || m.agent || '—';
 }

@@ -1,7 +1,10 @@
 {
   "names": {
-    "opus": "Opus 5.5",
+    "opus": "Opus 5.6",
     "opus5.5": "Opus 5.5",
+    "opus5.6": "Opus 5.6",
+    "claude-opus-5-5": "Opus 5.5",
+    "claude-opus-5-6": "Opus 5.6",
     "fable": "Fable 5.2",
     "fable5.1": "Fable 5.1",
     "fable5.2": "Fable 5.2",
@@ -26,7 +29,7 @@
     "Celeste/LostLevels": "第九章"
   },
   "compact_threshold": 967000,
-  "page_version": 85,
+  "page_version": 86,
   "poll_ms": 100,
   "mod_top": 0.1,
   "colors": {

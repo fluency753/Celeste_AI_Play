@@ -84,7 +84,7 @@ class ModelListTests(unittest.TestCase):
     def test_shipped_labels_are_display_names(self):
         rows = {m["id"]: m for m in runtime("claude").models("anthropic")["models"]}
         self.assertEqual((rows["opus"]["label"], rows["fable"]["label"], rows["haiku"]["label"]),
-                         ("Opus 5.5", "Fable 5.2", "Haiku 5.5"))
+                         ("Opus 5.6", "Fable 5.2", "Haiku 5.5"))
         deepseek = runtime("claude").models("deepseek")
         self.assertEqual(deepseek["autocompact"], "786432")
         self.assertEqual(deepseek["models"][0]["label"], "DeepSeek V4.1 Flash")
@@ -104,6 +104,21 @@ class ModelListTests(unittest.TestCase):
         # HUD 按具体模型名取显示名：没有模型档案显示名时，Fable 5.1 的记录不会被别名表盖成 5.2
         self.assertEqual(modhud.display_name({"model": "claude-fable-5-1"}, HUD), "Fable 5.1")
         self.assertEqual(modhud.display_name({"model": "claude-fable-5-2[1m]"}, HUD), "Fable 5.2")
+
+    def test_opus_label_matches_pinned_claude_code(self):
+        # 模型档案把 opus 标成 Opus 5.6：Opus 5.6 要求 Claude Code 2.1.354 及以上，更早的版本里 opus 只能到 Opus 5.5
+        dockerfile = (REPO / "agent-container" / "Dockerfile").read_text(encoding="utf-8")
+        pinned = re.search(r"^ARG CLAUDE_CODE_VERSION=(\d+)\.(\d+)\.(\d+)$", dockerfile, re.M)
+        self.assertGreaterEqual(tuple(int(part) for part in pinned.groups()), (2, 1, 354))
+        names = HUD["names"]
+        self.assertEqual(names["opus"], "Opus 5.6")
+        self.assertEqual((names["claude-opus-5-5"], names["claude-opus-5-6"]), ("Opus 5.5", "Opus 5.6"))
+        self.assertEqual((names["opus5.5"], names["opus5.6"]), ("Opus 5.5", "Opus 5.6"))
+        # 没有模型档案显示名时按具体模型名：Opus 5.5 的旧记录不会被别名表盖成 5.6
+        self.assertEqual(modhud.display_name({"model": "claude-opus-5-5[1m]"}, HUD), "Opus 5.5")
+        self.assertEqual(modhud.display_name({"model": "claude-opus-5-6[1m]"}, HUD), "Opus 5.6")
+        api = {m["id"]: m["label"] for m in runtime("claude").models("anthropic-api")["models"]}
+        self.assertEqual((api["claude-opus-5-6"], api["claude-opus-5-5"]), ("Opus 5.6（API）", "Opus 5.5（API）"))
 
     def test_model_rows_carry_their_profile(self):
         with tempfile.TemporaryDirectory() as folder:

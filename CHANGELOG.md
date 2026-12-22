@@ -4,6 +4,14 @@
 
 ## 2026-12-21
 
+- **项目 1.67.0：智能体镜像的 Claude Code 升到 2.1.354，`opus` 用上 Opus 5.6。**改智能体容器镜像（`agent-container/Dockerfile`）、模型显示名与文档；主控逻辑、桥接与常驻核心不变。同时带上前面那条代跑通道的改动（当时没有升版本）。
+  - Opus 5.6 需要 Claude Code 2.1.354 及以上（官方文档）。镜像原来固定的 2.1.332 里没有 claude-opus-5-6，别名 `opus` 对应 claude-opus-5-5。2.1.354 于 12-21 发布，npm 上还没有标 stable（stable 是 2.1.352，不够）。
+  - 模型档案的 `opus` 显示名改为 Opus 5.6；`anthropic-api` 提供方多一行 `claude-opus-5-6`，`claude-opus-5-5` 保留。HUD 的显示名多 `opus5.6`、`claude-opus-5-5`、`claude-opus-5-6`。
+  - HUD 取显示名时先按去掉 `[1m]` 一类后缀的具体模型名查，再退到去掉版本号的别名：没有模型档案显示名的旧记录里，`claude-opus-5-5[1m]` 仍显示 Opus 5.5，不会被 `opus` 盖成 5.6。游戏内 HUD 与网页 HUD 相同，网页版本号 86。
+  - Opus 5.5 的旧会话续跑时，服务模型核对照旧按 claude-opus-5-5 核对，新版把别名解析成 5.6 会被拦下并用具体模型名换回。新会话想用 Opus 5.5 写 `--model claude-opus-5-5`。
+  - 部署：拉取后在仓库根目录重新 `docker build -t celeste-agent:0.1 agent-container`；下次开跑或续跑时主控发现镜像变了，按重建流程重建容器（工作区、会话与 `/tmp` 保留）。
+  验证：新回归（镜像固定的 Claude Code 不低于 Opus 5.6 要求的 2.1.354、`opus` 的显示名与之一致，HUD 按具体模型名区分 5.5 与 5.6）在修改前失败，改后通过；全量回归 2579 项通过（跳过 34），静态检查通过。在 Windows 上用这份 Dockerfile 重建了镜像（容器里 `claude --version` 为 2.1.354），隔离验收（`orchestrator.verify`：认证、防火墙、Bash 沙箱、重算程序沙箱、权限）全部通过。启动器用 `tools/build_launcher.py`（ziglang 0.16.0）构建，文件版本为 1.67.0.0。实机冒烟没有做。
+
 - **主控代跑模拟器时放行模拟器 12-21 新加的几个请求字段（版本号未升，见末行）。**只改主控的代跑通道，桥接与常驻核心不变，不用重建镜像。
   - 模拟器新加的可选字段：`rows_end`（与 `rows` 合用，只回中间一段）、`clock`（另给结束时的关卡时钟）、`set_clock`（推演开始前改写关卡时钟，`sim.py` 的 `set_clock`、`set_clocks`）、`entity_types`（另给各房间的实体类型清单）、`death_cause`（另给每次死亡的死因）。代跑通道照常转发；上次放行 `set` 时也该同步做的一步，这次补上。
   - 改写过关卡时钟的推演与改写过 Madeline 字段的一样：照常计数，不画进规划回放，补推完整轨迹时不挑它；补推时去掉只改回复内容的 `rows_end`、`clock`、`entity_types`、`death_cause`。

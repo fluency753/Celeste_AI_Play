@@ -54,7 +54,7 @@
 4. 授权完成后，终端会打印一长串令牌（有效期一年）。用鼠标选中整串令牌并复制，注意换行显示的部分也要选全。
 5. 执行 `notepad .env`（在仓库根目录下），把令牌粘贴在 `CLAUDE_CODE_OAUTH_TOKEN=` 后面，不加引号和空格，保存并关闭。
 6. 令牌等同于账号凭据：不要发给任何人，也不要提交到仓库。`.env` 已被 `.gitignore` 排除。
-7. 核对：带上该令牌执行 `claude auth status`，`authMethod` 应为 `oauth_token`。实测（2026-10-22，Claude Code 2.1.309）：`opus`（claude-opus-5-5）与 `fable`（claude-fable-5-1）均可调用，上下文窗口均为 100 万 token。项目 1.65.0 起镜像固定 Claude Code 2.1.332：Fable 5.2 需要 2.1.321 及以上，这个版本自带的别名表里 `fable` 对应 claude-fable-5-2；实际用的是哪个模型，以 HUD 与 `metrics.json` 的 `model` 为准。
+7. 核对：带上该令牌执行 `claude auth status`，`authMethod` 应为 `oauth_token`。实测（2026-10-22，Claude Code 2.1.309）：`opus`（claude-opus-5-5）与 `fable`（claude-fable-5-1）均可调用，上下文窗口均为 100 万 token。项目 1.65.0 起镜像固定 Claude Code 2.1.332：Fable 5.2 需要 2.1.321 及以上，这个版本自带的别名表里 `fable` 对应 claude-fable-5-2。项目 1.67.0 起固定 2.1.354：Opus 5.6 需要这个版本及以上，`opus` 对应 claude-opus-5-6；要用 Opus 5.5 就写具体的模型名 `claude-opus-5-5`。实际用的是哪个模型，以 HUD 与 `metrics.json` 的 `model` 为准。
 
 ### 2.2 Python 虚拟环境
 
@@ -86,7 +86,7 @@ docker build -t celeste-agent:0.1 agent-container
 .\.venv\Scripts\python.exe -m orchestrator.verify --agent opus
 ```
 
-第一次构建约 1～2 分钟。镜像里有固定版本的 Claude Code（2.1.332）、Python 3 与 numpy、scipy、numba、pillow、networkx、gcc / g++，没有任何游戏文件。
+第一次构建约 1～2 分钟。镜像里有固定版本的 Claude Code（2.1.354）、Python 3 与 numpy、scipy、numba、pillow、networkx、gcc / g++，没有任何游戏文件。
 
 验收脚本会创建（或复用）智能体容器 `celeste-agent-<标签>`（上例是 `celeste-agent-opus`），逐项检查并打印"通过 / 不通过"：
 
@@ -787,7 +787,7 @@ Codex 开局会在原工作区内完成一轮模型预检，通过后才接管�
 **Anthropic API 密钥（`--provider anthropic-api`）**：同样是 Anthropic 的模型，但不用订阅令牌，改用 Claude Console 组织的 API 密钥按用量计费。Max、Ultra 订阅每月附带的 API 额度（先在 claude.ai 的账单设置里把一个 Console 组织关联到订阅，额度进这个组织的余额）就是这样用的：容器里的 Claude Code 以非交互方式运行，带着这个组织的 API 密钥时算 API 用量，不占订阅的用量限额。
 
 - 设置：在 Console 里这个组织下新建一个 API 密钥，存成本机的一行文本文件，在 `configs\local.providers.json` 里写 `{ "anthropic-api": { "key_file": "<文件的完整路径>" } }`（或设环境变量 `CELESTE_ANTHROPIC_API_KEY`；控制台"管理提供方"里也能粘贴或选文件）。
-- 模型：`claude-fable-5-2`、`claude-opus-5-5`（写具体的模型名，不用 `fable`、`opus` 这类订阅别名），例如 `--provider anthropic-api --model claude-fable-5-2`。各个模型槽位与子智能体都指向所选模型，后台小任务用 `claude-haiku-5-5`。
+- 模型：`claude-fable-5-2`、`claude-opus-5-6`、`claude-opus-5-5`（写具体的模型名，不用 `fable`、`opus` 这类订阅别名），例如 `--provider anthropic-api --model claude-fable-5-2`。各个模型槽位与子智能体都指向所选模型，后台小任务用 `claude-haiku-5-5`。
 - 认证：提供方写着 `"key_var": "ANTHROPIC_API_KEY"`，主控把密钥作为 `ANTHROPIC_API_KEY` 交给 Claude Code（请求头 `x-api-key`；官方接口不收 Bearer 形式的 API 密钥）；其他第三方提供方不写这一项，照旧用 `ANTHROPIC_AUTH_TOKEN`。`key_var` 只接受这两个名字，写错时开跑前就停。订阅令牌不传；智能体的程序同样看不到密钥（`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`）。
 - 网络：防火墙只放行 `api.anthropic.com`（不含 claude.ai 等订阅用的域名）；从订阅换到这个提供方会重建容器，工作区与会话保留。
 - 额度：按用量计费，没有订阅的额度等待。组织余额用完时请求失败，Claude Code 报错、主控停止本次运行，处理好之后 `--resume` 续跑。花费由组织的余额决定，主控不另设上限；长时间运行前先在 Console 的账单页看余额。
@@ -1073,7 +1073,8 @@ HUD 的「新建并准备」默认绑定点击时控制台选中的预设，准�
 | 录像里没有 HUD | 游戏内 HUD：需要桥接 0.13.0，桥接太旧时主控会提示并改用网页 HUD。网页 HUD：OBS 打开页面时 HUD 服务要在运行（主控与 `obs_setup.py launch` 会先启动它）；场景是旧版本建的就关闭 OBS 后运行 `tools\obs_setup.py setup --reset` 重建 |
 | 录像里游戏区域是一块深色方块 | 录制时游戏窗口是最小化的。主控会自动还原；如果输出里出现"还原失败"，手动把游戏窗口还原后重录 |
 | 运行中途停下，提示达到用量上限 | 默认会等额度重置后接着同一个会话（4.8 节）；加了 `--no-quota-wait`（或提供方的用量设置关了等待）、或重置还要等超过等待上限时才停止，之后用 `--resume` 续跑 |
-| 想用 Fable | 加 `--model fable`。Fable 5.2 需要 Claude Code 2.1.321 及以上：项目 1.65.0 起镜像固定 2.1.332，从更早的版本更新后要重建镜像（`docker build -t celeste-agent:0.1 agent-container`），否则 `fable` 仍是 Fable 5.1。Max 上 Fable 另有用量限制，先在 Claude Code 的 `/model` 列表确认可用及计费方式 |
+| 想用 Opus 5.6 | 默认的 `--model opus` 就是。Opus 5.6 需要 Claude Code 2.1.354 及以上：项目 1.67.0 起镜像固定 2.1.354，从更早的版本更新后要重建镜像（命令见下一行），否则 `opus` 仍是 Opus 5.5。Opus 5.5 跑的会话续跑时仍按 Opus 5.5 核对并换回；新会话想用 Opus 5.5 写 `--model claude-opus-5-5` |
+| 想用 Fable | 加 `--model fable`。Fable 5.2 需要 Claude Code 2.1.321 及以上：项目 1.65.0 起的镜像都满足（1.67.0 固定 2.1.354），从更早的版本更新后要重建镜像（`docker build -t celeste-agent:0.1 agent-container`），否则 `fable` 仍是 Fable 5.1。Max 上 Fable 另有用量限制，先在 Claude Code 的 `/model` 列表确认可用及计费方式 |
 | 主控提示端口 47780 已被占用 | 另一个主控还在运行；结束它，或加 `--mcp-port 47781` |
 | 主控提示存档名不一致 | 游戏当前进入的不是 `--save` 指定的存档；回到标题画面重新运行，菜单宏会自动选择 |
 | 智能体卡住或想提前结束 | 在运行主控的窗口按 Ctrl+C；主控写出 summary.json，没通关时章节内保持冻结，菜单正常运行（可以 `--resume` 续跑），不续跑时从控制台“交还游戏控制”（先收尾保留的录像） |

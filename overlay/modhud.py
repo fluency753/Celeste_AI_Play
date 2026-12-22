@@ -310,7 +310,8 @@ def display_name(m: dict, config: dict) -> str:
     if m.get("model_label"):                 # 模型档案的显示名（与网页 HUD 相同）
         return str(m["model_label"])
     names = config.get("names") or {}
-    for key in (m.get("agent"), m.get("model"), model_key(m.get("model", ""))):
+    bare = str(m.get("model") or "").split("[", 1)[0].strip()      # 去掉 [1m] 之类的后缀，仍是具体模型名（claude-opus-5-5 与 5-6 各显示各的）
+    for key in (m.get("agent"), m.get("model"), bare, model_key(m.get("model", ""))):
         if key and key in names:
             return names[key]
     return m.get("agent") or "—"

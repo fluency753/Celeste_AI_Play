@@ -6,7 +6,7 @@
     "models": [
       {
         "id": "opus",
-        "label": "Opus 5.5",
+        "label": "Opus 5.6",
         "efforts": [
           "low",
           "medium",
@@ -62,6 +62,17 @@
       {
         "id": "claude-fable-5-2",
         "label": "Fable 5.2（API）",
+        "efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      },
+      {
+        "id": "claude-opus-5-6",
+        "label": "Opus 5.6（API）",
         "efforts": [
           "low",
           "medium",
