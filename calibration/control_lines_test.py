@@ -336,7 +336,8 @@ class ServerControlLineTests(unittest.TestCase):
         import threading
         from orchestrator.control import RunControl
         from overlay.server import ThreadingHTTPServer, make_handler
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        # 接口给出的运行目录是展开过的完整路径；Windows 的临时目录可能是缩写（RUNNER~1），先展开再比
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.enterContext(patch('overlay.server.REPO_ROOT', self.root))
         self.enterContext(patch.object(lines, 'REPO_ROOT', self.root))
         self.first = make_run(self.root, 'a', '20261214-010000', 47774)

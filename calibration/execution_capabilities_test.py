@@ -279,7 +279,8 @@ class GameToolPermissionTests(unittest.IsolatedAsyncioTestCase):
                 runner = ClaudeRunner(cfg, root, SimpleNamespace(done=False), metrics,
                                       'celeste-agent-test' if runtime == 'container' else None)
                 try:
-                    with patch('orchestrator.config.find_docker_exe', return_value='docker'):
+                    with patch('orchestrator.config.find_docker_exe', return_value='docker'), \
+                         patch('orchestrator.config.find_claude_exe', return_value='claude'):
                         command = runner._command()
                 finally:
                     runner.close_events()
