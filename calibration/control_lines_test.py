@@ -336,6 +336,27 @@ class ServerControlLineTests(unittest.TestCase):
         with error.exception:
             self.assertEqual(error.exception.code, 400)
 
+    def test_appending_a_map_goal_uses_the_catalog_and_receipt_of_the_selected_line(self):
+        from urllib.error import HTTPError
+        from orchestrator.control import RunControl
+        maps = {run: [{'sid': f'Collab/{run.parent.name}/Map', 'mode': 0}] for run in (self.first, self.second)}
+        for run, rows in maps.items():
+            (run / 'campaign_catalog.json').write_text(json.dumps({'maps': rows}), encoding='utf-8')
+            RunControl(run).heartbeat(map_task_append_control=True)
+        self.assertEqual(self.get('/api/control/map-catalog'), {'run': str(self.first), 'maps': maps[self.first]})
+        self.assertEqual(self.get('/api/control/map-catalog?line=47784'), {'run': str(self.second), 'maps': maps[self.second]})
+        with self.assertRaises(HTTPError) as error:
+            self.get('/api/control/map-catalog?line=47790')
+        with error.exception:
+            self.assertEqual(error.exception.code, 400)
+        goal = json.dumps({'goal': {'kind': 'clear', 'map': maps[self.second][0]}, 'expected_total': 1})
+        ident = self.post({'run': str(self.second), 'kind': 'map_task_append', 'text': goal, 'line': 47784, 'chat_only': False})['id']
+        self.assertEqual([row['text'] for row in RunControl(self.second).pending()], [goal])
+        self.assertEqual(RunControl(self.first).pending(), [])
+        RunControl(self.second).mark(ident, 'submitted', '已追加地图目标')
+        receipt = self.get(f'/api/control?line=47784&map_append_id={ident}')['control']['map_append_receipt']
+        self.assertEqual((receipt['id'], receipt['detail']), (ident, '已追加地图目标'))
+
     def test_messages_reach_only_the_selected_line(self):
         from urllib.error import HTTPError
         from orchestrator.control import RunControl
@@ -398,6 +419,7 @@ console.log(JSON.stringify(out));
     def test_requests_carry_the_selected_line(self):
         page = (Path(__file__).resolve().parents[1] / 'overlay' / 'console.html').read_text(encoding='utf-8')
         for needle in ('getJSON("/api/console/status" + lineQuery())', 'getJSON("/hud/state" + lineQuery())',
+                       'getJSON("/api/control/map-catalog" + lineQuery())',
                        'const query = new URLSearchParams(lineQuery());', 'getJSON("/api/control" + (query.size ? "?" + query : ""))',
                        'postJSON("/api/console/start", { options: formOptions(), line: ui.line })',
                        'postJSON("/api/console/release", { line: ui.line, target: (ui.status || {}).release_target })'):

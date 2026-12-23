@@ -272,8 +272,8 @@ def make_handler(pinned: Path | None):
                 except (RuntimeError, OSError, ValueError, TimeoutError) as exc:
                     self._send(503, json.dumps({'models': [], 'error': '无法读取模型列表：' + str(exc)}, ensure_ascii=False).encode('utf-8'), 'application/json')
             elif path == "/api/control/map-catalog":
-                directory = current_run(pinned)
                 try:
+                    directory = current_run(pinned, self._query_line())
                     if directory is None:
                         raise ValueError('当前没有地图任务')
                     from orchestrator.session_store import load_json

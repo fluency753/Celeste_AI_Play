@@ -1959,7 +1959,7 @@ async function loadLiveMapTaskCatalog() {
   const button = $("loadLiveMapCatalog");
   button.disabled = true;
   try {
-    const data = await getJSON("/api/control/map-catalog");
+    const data = await getJSON("/api/control/map-catalog" + lineQuery());
     if (run !== ui.controlRun || data.run !== run) return;
     ui.liveMapCatalog = data;
     $("liveMapTaskMap").replaceChildren(new Option("请选择地图", ""), ...mapTaskOptions(data.maps));
