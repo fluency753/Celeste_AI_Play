@@ -13,7 +13,7 @@ from .config import REPO_ROOT, RunConfig
 from .control import RunControl
 from .runtimes import runtime, config_from_state
 from .session_store import write_json
-from .conversations import read_json, release_chat, start_chat, prepare_target
+from .conversations import login_refresh_allowance, read_json, release_chat, start_chat, prepare_target
 
 _lock = threading.RLock()
 _monitors = set()
@@ -63,9 +63,10 @@ def _monitor(anchor, operation):
 def _finish(anchor, operation):
     previous = Path(operation['previous'])
     try:
+        startup_allowance = login_refresh_allowance(previous) if operation['kind'] == 'play' else 0
         if operation['status'] == 'naming':
             name_host = Path(operation['host'])
-            deadline = time.monotonic() + 240
+            deadline = time.monotonic() + 240 + startup_allowance
             while time.monotonic() < deadline:
                 status = read_json(name_host / 'status.json')
                 if status.get('state') in {'exited', 'failed'}:
@@ -86,7 +87,7 @@ def _finish(anchor, operation):
             operation.update(host=str(host), status='starting', save_name=options['save'])
             store_operation(anchor, operation)
         host = Path(operation['host'])
-        deadline = time.monotonic() + (65 * 60 if operation['kind'] == 'new' else 180)
+        deadline = time.monotonic() + (65 * 60 if operation['kind'] == 'new' else 180 + startup_allowance)
         while time.monotonic() < deadline:
             status = read_json(host / 'status.json')
             if operation['kind'] == 'play':
@@ -318,8 +319,10 @@ def _launch_play(current, options):
         raise ValueError('已到访地图自由探索须选择已有存档槽位')
     capture_args = recording_args(options)  # validate before any preparation writes or launches
     from .machine_settings import load as machine_settings
-    callback_command = machine_settings()['pause_callback_command']
-    callback_args = ['--pause-callback-command', callback_command] if callback_command else []
+    from .pause_callback import COMMAND_KEYS
+    machine = machine_settings()
+    callback_args = [argument for key in COMMAND_KEYS if machine[key]
+                     for argument in ('--' + key.replace('_', '-'), machine[key])]
     state = read_json(current / 'run_state.json')
     directory = Path(state['prepared_dir']).resolve()
     preparation = read_json(directory / 'prepare_summary.json')

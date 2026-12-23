@@ -60,6 +60,20 @@
   .dot.breathe { animation: breathe 1.6s ease-in-out infinite; }
   @keyframes breathe { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
   .room { margin-left: auto; white-space: nowrap; font-weight: 700; }
+  .head:has(.room.exported-map) { flex-wrap: wrap; row-gap: 0; }
+  .head:has(.room.exported-map) .status, .head:has(.room.exported-map) #status {
+    min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere;
+  }
+  .room.exported-map {
+    display: flex; flex-basis: 100%; min-width: 0; gap: calc(4 * var(--px));
+    align-items: end; justify-content: flex-end; text-align: right;
+  }
+  .room .map-title {
+    min-width: 0; overflow: hidden; white-space: normal; overflow-wrap: anywhere;
+    display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+  }
+  .room .map-side { flex: none; }
+  .room.exported-map .rm { max-width: 30%; margin: 0; overflow: hidden; text-overflow: ellipsis; }
   .room .rm { color: var(--label); font-weight: 500; margin-left: calc(4 * var(--px)); }
 
   .top { display: flex; align-items: flex-end; justify-content: space-between; gap: calc(10 * var(--px));
@@ -295,7 +309,7 @@
 <script>
 "use strict";
 const params = new URLSearchParams(location.search);
-const PAGE_VERSION = 86;   // 与 configs/hud.json 的 page_version 一致（calibration/mod_hud_test.py 检查）
+const PAGE_VERSION = 88;   // 与 configs/hud.json 的 page_version 一致（calibration/mod_hud_test.py 检查）
 const UNLIMITED_BUDGET_MINUTES = 999999;   // 现实时间上限不小于它时剩余预算显示“不限”（与 overlay/modhud.py 一致）
 const OBS_SURFACE = params.get('surface') === 'obs';
 window.addEventListener('pywebviewready', () => window.pywebview?.api?.player_ready?.());
@@ -620,6 +634,7 @@ function render() {
 
   setText($("name"), displayName(m));
   let statusText = text;
+  if (m.model_catalog_error && (m.activity_status || m.status) === 'paused') statusText = '模型目录异常，已暂停';
   if (m.status === 'net_wait' && /at capacity|overloaded|modelCapacity/i.test(m.network_retry_reason || '')) statusText = '模型容量不足，等待重试';
   if (m.status === "studying") statusText = `${text} ${Math.round((m.kb_progress || 0) * 100)}%`;
   if (m.status === "quota_wait" && m.quota_wait_until) {
@@ -628,19 +643,32 @@ function render() {
   }
   if (stale) statusText = 'HUD 数据连接中断';
   setText($("status"), statusText);
-  $('status').title = stale ? '计时停留在最后一次成功读取的数据，连接恢复后更新。' : (m.network_retry_reason || '');
+  $('status').title = stale ? '计时停留在最后一次成功读取的数据，连接恢复后更新。' : (m.model_catalog_error || m.network_retry_reason || '');
   const dot = $("dot");
   dot.style.background = c[stale ? 'retrying' : kind] || "#8F9AB3";
   dot.classList.toggle("breathe", breathe && !stale);
 
   const chapters = (config && config.chapters) || {};
-  const chapterLabel = chapters[m.chapter] || (m.chapter || "").replace(/^Celeste\//, "");
-  const ch = /^[BC]$/.test(m.chapter_side || "") ? chapterLabel.replace(/A$/, m.chapter_side) : chapterLabel;
+  const exportedName = m.chapter_display_name;
+  const side = /^[BC]$/.test(m.chapter_side || "") ? m.chapter_side : "";
+  const configuredName = chapters[m.chapter];
+  const abbreviatedSide = !exportedName && side && configuredName && /A$/.test(configuredName);
+  const ch = exportedName || (abbreviatedSide ? configuredName.replace(/A$/, side)
+    : configuredName || (m.chapter || "").replace(/^Celeste\//, ""));
   const room = $("room");
-  const roomLabel = JSON.stringify([ch, m.room]);
+  const sideLabel = side && !abbreviatedSide ? side + "面" : "";
+  const detailed = !!(exportedName || sideLabel);
+  room.classList.toggle("exported-map", detailed);
+  room.title = detailed ? [[ch, sideLabel].filter(Boolean).join(" "), m.room].filter(Boolean).join(" · ") : "";
+  const roomLabel = JSON.stringify([ch, m.room, sideLabel, detailed]);
   if (room.dataset.label !== roomLabel) {
     room.dataset.label = roomLabel;
-    room.textContent = ch;
+    if (detailed) {
+      room.replaceChildren(Object.assign(document.createElement("span"), {className: "map-title", textContent: ch}));
+      if (sideLabel) room.appendChild(Object.assign(document.createElement("span"), {className: "map-side", textContent: sideLabel}));
+    } else {
+      room.textContent = ch;
+    }
     if (m.room) { const r = document.createElement("span"); r.className = "rm"; r.textContent = m.room; room.appendChild(r); }
   }
 
@@ -757,7 +785,7 @@ async function playerControlRequest(run, kind, text) {
     return {ok:!result.error,json:async()=>result};
   }
   return fetch(CONTROL_URL,{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({run,kind,text})});
+    body:JSON.stringify({run,kind,text,chat_only:Boolean(controlData?.control?.chat_only)})});
 }
 function renderActLimit(c) {
   if(actLimitRun!==controlData.run){
@@ -950,8 +978,7 @@ let modelCatalog={models:[]}, modelsLoading=false, modelCatalogError='', modelRe
 function chosenRuntime(){ const [engine,provider]=$('sessionRuntime').value.split(':');return controlData?.runtimes?{engine,provider}:{}; }
 let liveEffortSignature='',changingEffort=false;
 function syncLiveEffort(data,busy) {
-  const c=data.control,model=modelCatalog.models.find(item=>item.id===data.model);
-  const efforts=c.effort_levels || model?.efforts || [];
+  const c=data.control,efforts=c.effort_levels || [];
   const signature=JSON.stringify([data.model,efforts]);
   if(signature!==liveEffortSignature){
     liveEffortSignature=signature;
@@ -959,10 +986,12 @@ function syncLiveEffort(data,busy) {
       const option=document.createElement('option');option.value=value;option.textContent=value==='auto'?'推理：自动':`推理：${value}`;return option;
     }));
   }
-  const pending=(c.actions || []).find(a=>a.kind==='effort' && a.status==='queued');
+  const last=(c.actions || []).find(a=>a.kind==='effort');
+  const pending=last?.status==='queued' ? last : null;
   $('liveEffort').value=pending?.text || c.effort_manual || 'auto';
-  $('liveEffort').disabled=!c.connected || !c.effort_control || !efforts.length || busy || !!pending || changingEffort;
+  $('liveEffort').disabled=!c.connected || !c.effort_control || !efforts.length || !!c.model_catalog_error || busy || !!pending || changingEffort;
   $('liveEffort').title=`当前：${c.effort || state?.effort || '—'}${c.effort_pending?` → ${c.effort_pending}（下轮生效）`:''}；选择档位会手动固定，选择自动恢复 agent 调整。`;
+  if(c.connected && !busy && last?.status==='error' && !c.model_catalog_error) $('controlStatus').textContent=last.detail;
 }
 function updateModelEfforts() {
   const selected=modelCatalog.models.find(item=>item.id===$('sessionModel').value);
@@ -1037,7 +1066,7 @@ async function pollControl() {
     const delivery = last ? ({queued:'提示等待发送',waiting:'提示等待提交',submitted:'提示已提交给 agent',error:'提示发送失败'}[last.status] || '') : '';
     $('controlStatus').textContent = !c.connected ? (c.ownership_error || (controlData.waking || wakingAgent ? '正在唤起 agent…' : controlData.can_wake ? '试玩已结束，可唤起 agent 聊天' : '主控未连接')) :
       c.phase === 'pausing' || pending?.kind === 'pause' ? '暂停中，等待当前动作结束…' :
-      (c.chat_only ? (controlData.ready_to_play ? '准备完成 · 可聊天' : '试玩已结束 · 可聊天') : c.paused ? '已暂停，仍可发送提示' : '正在试玩') + (delivery ? ' · ' + delivery : '');
+      c.model_catalog_error || (c.chat_only ? (controlData.ready_to_play ? '准备完成 · 可聊天' : '试玩已结束 · 可聊天') : c.paused ? '已暂停，仍可发送提示' : '正在试玩') + (delivery ? ' · ' + delivery : '');
     const primary=primaryControlView(controlData,{wakingAgent,lifecycleBusy,switchingSession});
     $('togglePlay').textContent=primary.label;
     $('togglePlay').disabled=primary.disabled;

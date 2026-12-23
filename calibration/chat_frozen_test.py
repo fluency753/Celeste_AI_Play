@@ -3,9 +3,16 @@ import asyncio
 import json
 import tempfile
 import unittest
+from contextlib import asynccontextmanager
+from itertools import product
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from orchestrator.chat import can_wake, can_wake_frozen, chat
+from orchestrator.control import RunControl
+from orchestrator.map_task import validate_task
+from orchestrator.prompt_guide import guide_document
 from calibration.isolation import generated_dirs_fixture
 
 setUpModule, tearDownModule = generated_dirs_fixture()  # never write real workspaces/ or local/kb_views/
@@ -28,9 +35,21 @@ class ChatFrozenTests(unittest.TestCase):
 
     def test_interrupted_frozen_run_can_chat(self):
         with tempfile.TemporaryDirectory() as folder:
-            run = make_run(folder, completed=False, user_stopped=False, game_released=False)
+            run = make_run(folder, status='stopped', completed=False, user_stopped=False,
+                           game_released=False, retained_for_resume=True)
             self.assertTrue(can_wake_frozen(run))
             self.assertFalse(can_wake(run))       # 会话管理仍不允许
+
+    def test_stopped_run_retained_for_resume_does_not_enable_hud_wake(self):
+        with tempfile.TemporaryDirectory() as folder:
+            run = make_run(folder, status='stopped', completed=False, user_stopped=False,
+                           game_released=True, retained_for_resume=True)
+            self.assertFalse(can_wake(run))
+
+    def test_controller_error_without_completion_does_not_enable_hud_wake(self):
+        with tempfile.TemporaryDirectory() as folder:
+            run = make_run(folder, status='stopped', game_released=True, error='bridge failure')
+            self.assertFalse(can_wake(run))
 
     def test_released_or_completed_runs_are_not_frozen(self):
         for summary in ({"completed": False, "user_stopped": False, "game_released": True},
@@ -54,12 +73,99 @@ class ChatFrozenTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 asyncio.run(chat(run, name_request="r1"))
 
+    def test_failed_login_at_naming_startup_cancels_only_its_request(self):
+        from orchestrator.codex_container import CodexLoginRequired
+
+        @asynccontextmanager
+        async def fake_host(cfg, directory, metrics, container, **options):
+            control = RunControl(directory)
+
+            async def run_agent():
+                self.assertTrue(options['naming_only'])
+                self.assertEqual(len(control.pending()), 2)
+                raise CodexLoginRequired(container)
+
+            yield SimpleNamespace(run=run_agent, control=control)
+
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            state = {'engine': 'codex', 'session_kind': 'ready', 'agent': 'naming-test',
+                     'model': 'gpt-6.2-sol', 'effort': 'medium', 'session_id': 'existing-session'}
+            (directory / 'run_state.json').write_text(json.dumps(state), encoding='utf-8')
+            (directory / 'prepare_summary.json').write_text(
+                '{"engine":"codex","kb_study":{"complete":true}}', encoding='utf-8')
+            (directory / 'metrics.json').write_text('{}', encoding='utf-8')
+            control = RunControl(directory)
+            message = control.enqueue('message', '保留这条消息')
+            with (patch('orchestrator.chat.host_runner', fake_host),
+                  patch('orchestrator.chat.ensure_container', return_value='isolated-container'),
+                  self.assertRaisesRegex(CodexLoginRequired, 'isolated-container login')):
+                asyncio.run(chat(directory, name_request='r1'))
+            self.assertEqual([row['id'] for row in control.pending()], [message])
+            self.assertEqual(control.snapshot()['actions'][0]['status'], 'error')
+            self.assertFalse((directory / 'save_name_result.json').exists())
+
     def test_neither_state_is_refused(self):
         with tempfile.TemporaryDirectory() as folder:
             run = make_run(folder, completed=False, user_stopped=False, game_released=True)
             with self.assertRaises(ValueError) as caught:
                 asyncio.run(chat(run, allow_programs=True))
             self.assertIn("中断后保持冻结", str(caught.exception))
+
+    def test_map_task_restores_the_original_session_in_chat_only_mode(self):
+        task = validate_task({'goals': [{'map': {'sid': 'Collab/Lobby/Map', 'mode': 0}, 'kind': 'clear'}]})
+        attached = []
+        observed_queues = []
+
+        @asynccontextmanager
+        async def fake_host(cfg, directory, metrics, container, **options):
+            attached.append((cfg, options))
+
+            async def run_agent():
+                observed_queues.append(RunControl(directory).pending())
+
+            yield SimpleNamespace(run=run_agent)
+
+        endings = (('done', True, True), (None, True, None), ('stopped', False, False), ('stopped', False, True))
+        for engine, (status, completed, released) in product(('codex', 'claude'), endings):
+            with self.subTest(engine=engine, completed=completed, released=released), tempfile.TemporaryDirectory() as folder:
+                control = RunControl(Path(folder))
+                queued = control.enqueue('message', '原主控尚未处理')
+                waiting = control.enqueue('note', '原模型尚未接收')
+                control.mark(waiting, 'waiting', '等待提交')
+                summary = {'completed': completed}
+                if status is not None:
+                    summary.update(status=status, game_released=released, retained_for_resume=not released)
+                directory = make_run(folder, **summary)
+                state = {'engine': engine, 'agent': 'map-test', 'model': 'gpt-6.2-sol' if engine == 'codex' else 'opus',
+                         'effort': 'medium',
+                         'session_id': 'existing-session', 'play_scope': 'map_task', 'completion_policy': 'stop',
+                         'cutscene_mode': 'agent', 'map_task': task}
+                state_path = directory / 'run_state.json'
+                state_path.write_text(json.dumps(state), encoding='utf-8')
+                (directory / 'metrics.json').write_text('{}', encoding='utf-8')
+                with patch('orchestrator.chat.host_runner', fake_host), \
+                     patch('orchestrator.chat.ensure_container', return_value='isolated-container'), \
+                     patch('orchestrator.runtimes.Runtime.token', return_value='t'):
+                    asyncio.run(chat(directory))
+                cfg, options = attached[-1]
+                self.assertEqual((cfg.play_scope, cfg.completion_policy, cfg.map_task), ('map_task', 'stop', task))
+                self.assertEqual(options, {'session_id': 'existing-session', 'resume': True,
+                                           'chat_only': True, 'naming_only': False, 'include_task': False})
+                task_section = '运行时地图任务:1'
+                self.assertIn(task_section, {section['id'] for section in guide_document(cfg)['sections']})
+                chat_guide = guide_document(cfg, include_task=options['include_task'])
+                self.assertIn(task_section, chat_guide['omitted_task_sections'])
+                self.assertNotIn('Collab/Lobby/Map', chat_guide['documents']['guide.md'])
+                self.assertEqual(json.loads(state_path.read_text(encoding='utf-8')), state)
+                statuses = {row['id']: row['status'] for row in control.snapshot()['actions']}
+                if released is not False:
+                    self.assertEqual(observed_queues[-1], [])
+                    self.assertEqual(statuses, {queued: 'error', waiting: 'error'})
+                else:
+                    self.assertEqual([row['id'] for row in observed_queues[-1]], [queued])
+                    self.assertEqual(statuses, {queued: 'queued', waiting: 'waiting'})
+        self.assertEqual(len(observed_queues), 8)
 
 
 if __name__ == "__main__":
@@ -102,9 +208,6 @@ class SuccessorSessionTests(unittest.TestCase):
             self.assertNotEqual(successor_run(run), new)          # 同一秒再开一次也不覆盖
 
     def test_fresh_chat_starts_a_new_session_then_resumes_it(self):
-        from contextlib import asynccontextmanager
-        from types import SimpleNamespace
-        from unittest.mock import patch
         calls, configs = [], []
 
         @asynccontextmanager

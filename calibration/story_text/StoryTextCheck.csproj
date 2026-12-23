@@ -13,6 +13,7 @@
     <PackageReference Include="BepInEx.AssemblyPublicizer.MSBuild" Version="0.4.1" PrivateAssets="all" ExcludeAssets="runtime" />
     <Compile Include="../../game-bridge/Source/StoryText.cs" Link="StoryText.cs" />
     <Compile Include="../../game-bridge/Source/StoryPlayback.cs" Link="StoryPlayback.cs" />
+    <Compile Include="../../game-bridge/Source/CampaignMods.cs" Link="CampaignMods.cs" />
     <Compile Include="../../game-bridge/Source/SceneControl.cs" Link="SceneControl.cs" />
     <Compile Include="../../game-bridge/Source/ReloadBoundary.cs" Link="ReloadBoundary.cs" />
     <Compile Include="../../game-bridge/Source/RoomAreaSelection.cs" Link="RoomAreaSelection.cs" />

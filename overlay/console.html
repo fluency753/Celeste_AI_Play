@@ -200,7 +200,7 @@
   .run-head .who { font-size: 17px; font-weight: 700; }
   .status-dot { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
   .status-dot i { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
-  .run-head .where { margin-left: auto; font-weight: 700; }
+  .run-head .where { margin-left: auto; max-width: 100%; min-width: 0; overflow-wrap: anywhere; font-weight: 700; }
   .run-head .where small { color: var(--muted); font-weight: 400; margin-left: 4px; }
   .clock { font: 600 44px/1.05 "Barlow Semi Condensed", "Bahnschrift SemiCondensed", "Bahnschrift", sans-serif; font-variant-numeric: tabular-nums; margin: 6px 0 2px; }
   .clock small { font-size: 0.6em; color: #C9D0DE; }
@@ -631,6 +631,7 @@
         </div>
         <label class="field" style="margin-top:8px">视频编码参数<input type="text" id="videoArgs" placeholder="默认见 configs/recording.json，例如 -c:v h264_nvenc -preset p5"></label>
         <label class="field" style="margin-top:8px">阻塞／错误回调命令<input type="text" id="pauseCallbackCommand" maxlength="4000" placeholder="留空关闭；在本机后台执行，事件 JSON 路径由 CELESTE_PAUSE_EVENT_FILE 提供"></label>
+        <label class="field" style="margin-top:8px">试玩结束回调命令<input type="text" id="finishCallbackCommand" maxlength="4000" placeholder="留空关闭；在本机后台执行，事件 JSON 路径由 CELESTE_FINISH_EVENT_FILE 提供"></label>
         <div class="hint">用于新开游玩与控制台续跑（留空即关闭）；正在进行的试玩不受影响。</div>
 
         <div class="group-title">HUD</div>
@@ -713,6 +714,25 @@
       <details class="more" style="margin-top:14px" id="mapTaskBox" hidden open>
         <summary>运行时地图任务</summary>
         <p class="hint" id="mapTaskProgress"></p>
+        <p class="hint" id="mapTaskRemaining" hidden></p>
+        <div id="liveMapTaskEditor" hidden>
+          <div class="controls">
+            <button class="btn small" type="button" id="loadLiveMapCatalog">读取本次地图目录</button>
+          </div>
+          <div class="row" style="margin-top:8px">
+            <label class="field">地图<select id="liveMapTaskMap"></select></label>
+            <label class="field">条件<select id="liveMapTaskKind">
+              <option value="clear">通关地图</option><option value="enter">进入地图</option>
+              <option value="room">到达房间</option><option value="lobby">完成 lobby</option>
+            </select></label>
+            <label class="field" id="liveMapTaskRoomField" hidden>房间名<input id="liveMapTaskRoom" type="text"></label>
+            <label class="field" id="liveMapTaskProofField" hidden>完成依据<select id="liveMapTaskProof"></select></label>
+          </div>
+          <div class="controls" style="margin:8px 0">
+            <button class="btn small primary" type="button" id="appendLiveMapGoal">追加到目标末尾</button>
+            <span class="note" id="liveMapTaskNote" role="status"></span>
+          </div>
+        </div>
         <div id="mapTaskRequests"></div>
       </details>
       <details class="more" style="margin-top:14px" id="planBox" hidden>
@@ -1874,6 +1894,21 @@ function readMapTask() {
   catch { throw new Error("地图任务配置不是有效的 JSON"); }
 }
 
+function mapTaskOptions(maps) {
+  return maps.map((row, index) => new Option(
+    [row.lobby_name || row.level_set, row.name_zh || row.name || row.sid, row.side_label || row.side,
+     row.lobby_role === "heart_side" ? "Heart Side" : "", row.sid].filter(Boolean).join(" · "), index));
+}
+
+function mapTaskGoal(row, kind, room) {
+  const goal = { kind, map: { sid: row.sid, mode: row.mode } };
+  if (kind === "room") {
+    goal.room = room.trim();
+    if (!goal.room) throw new Error("请填写实际房间名");
+  }
+  return goal;
+}
+
 async function loadMapTaskCatalog() {
   const button = $("loadMapCatalog");
   const select = $("mapTaskMap");
@@ -1885,9 +1920,7 @@ async function loadMapTaskCatalog() {
       mcp_port: Number($("mcpPort").value || 47780),
     });
     ui.taskMaps = catalog.maps;
-    select.replaceChildren(...ui.taskMaps.map((row, index) => new Option(
-      [row.lobby_name || row.level_set, row.name_zh || row.name || row.sid, row.side_label || row.side,
-       row.lobby_role === "heart_side" ? "Heart Side" : "", row.sid].filter(Boolean).join(" · "), index)));
+    select.replaceChildren(...mapTaskOptions(ui.taskMaps));
     note.textContent = "已读取 " + ui.taskMaps.length + " 个地图入口";
     updateSummary();
   } catch (e) {
@@ -1910,13 +1943,7 @@ function editMapTask(action) {
       if (!task.start) throw new Error("请先指定跨图起点");
       task.campaign = row.collab ? { kind: "collab", id: row.collab } : { kind: "level_set", id: row.level_set };
     } else {
-      const kind = $("mapTaskKind").value;
-      const goal = { kind, map };
-      if (kind === "room") {
-        goal.room = $("mapTaskRoom").value.trim();
-        if (!goal.room) throw new Error("请填写实际房间名");
-      }
-      task.goals.push(goal);
+      task.goals.push(mapTaskGoal(row, $("mapTaskKind").value, $("mapTaskRoom").value));
     }
     $("mapTask").value = JSON.stringify(task, null, 2);
     note.textContent = "";
@@ -1927,12 +1954,104 @@ function editMapTask(action) {
   }
 }
 
-function renderMapTask(task) {
+async function loadLiveMapTaskCatalog() {
+  const run = ui.controlRun;
+  const button = $("loadLiveMapCatalog");
+  button.disabled = true;
+  try {
+    const data = await getJSON("/api/control/map-catalog");
+    if (run !== ui.controlRun || data.run !== run) return;
+    ui.liveMapCatalog = data;
+    $("liveMapTaskMap").replaceChildren(new Option("请选择地图", ""), ...mapTaskOptions(data.maps));
+    updateLiveMapTaskFields();
+  } catch (e) {
+    if (run === ui.controlRun) toast(e.message, true);
+  } finally {
+    button.disabled = false;
+    renderMapTask(ui.control || {});
+  }
+}
+
+function updateLiveMapTaskFields() {
+  const kind = $("liveMapTaskKind").value;
+  const maps = ui.liveMapCatalog?.maps || [];
+  const lobby = maps[$("liveMapTaskMap").value];
+  $("liveMapTaskRoomField").hidden = kind !== "room";
+  $("liveMapTaskProofField").hidden = kind !== "lobby" || lobby?.lobby_role !== "lobby";
+  const choices = [new Option("按游戏通关登记", ""), new Option("收集大厅水晶心", "heart")];
+  if (!$("liveMapTaskProofField").hidden) {
+    maps.forEach((map, index) => {
+      if (map.lobby_role === "heart_side" && map.lobby_sid === lobby.sid) {
+        const name = map.name_zh || map.name || map.sid;
+        choices.push(new Option(`通关 ${name} · ${map.side_label || map.side || map.mode}`, index));
+      }
+    });
+  }
+  $("liveMapTaskProof").replaceChildren(...choices);
+  renderMapTask(ui.control || {});
+}
+
+async function appendLiveMapGoal() {
+  const map = ui.liveMapCatalog?.maps[$("liveMapTaskMap").value];
+  const task = ui.control?.chapter_plan?.map_task;
+  if (!map || !task || ui.liveMapCatalog.run !== ui.controlRun) return;
+  try {
+    const goal = mapTaskGoal(map, $("liveMapTaskKind").value, $("liveMapTaskRoom").value);
+    if (goal.kind === "lobby" && $("liveMapTaskProof").value) {
+      const proof = $("liveMapTaskProof").value;
+      const source = proof === "heart" ? map : ui.liveMapCatalog.maps[proof];
+      goal.proof = { kind: proof === "heart" ? "heart" : "clear", map: { sid: source.sid, mode: source.mode } };
+    }
+    ui.liveMapSubmitting = true;
+    renderMapTask(ui.control);
+    await sendControl("map_task_append", JSON.stringify({ goal, expected_total: task.total }),
+      (id, run) => { ui.liveMapAppend = { id, run }; });
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    ui.liveMapSubmitting = false;
+    renderMapTask(ui.control || {});
+  }
+}
+
+function showMapAppendReceipt() {
+  const pending = ui.liveMapAppend;
+  if (!pending || pending.run !== ui.controlRun) return;
+  const action = ui.control?.map_append_receipt;
+  if (action?.id !== pending.id || !["submitted", "error"].includes(action.status)) return;
+  ui.liveMapAppend = null;
+  toast(action.detail, action.status === "error");
+}
+
+function describeMapGoal(goal, name, side) {
+  const kind = {clear: "通关", enter: "入场", room: "到达房间", lobby: "完成大厅"}[goal.kind];
+  const label = side && side !== "A" && side !== "A面" ? side : goal.map.mode ? `mode ${goal.map.mode}` : "";
+  return [name || goal.map.sid, label, goal.room ? `${kind} ${goal.room}` : kind].filter(Boolean).join(" · ");
+}
+
+function renderMapTask(c) {
+  const task = c.chapter_plan?.map_task;
   $("mapTaskBox").hidden = !task;
   if (!task) return;
-  const state = task.completed ? "已达成" : task.unverifiable ? "无法自动核验 lobby 完成"
-    : task.started ? "目标 " + Math.min(task.index + 1, task.total) + " / " + task.total : "等待进入起点";
-  $("mapTaskProgress").textContent = state + " · " + (task.name || task.goal.map.sid) + " · " + task.goal.kind;
+  let state = `目标 ${task.index + 1} / ${task.total}`;
+  if (task.completed) state = "已达成";
+  else if (task.index >= task.total) state = "目标已登记，等待游戏结算";
+  else if (!task.started) state = "等待进入起点";
+  else if (task.unverifiable) state += " · 等待大厅原生通关登记";
+  $("mapTaskProgress").textContent = state + " · " + describeMapGoal(task.goal, task.name, task.side);
+  const remaining = $("mapTaskRemaining");
+  remaining.hidden = !task.remaining?.length;
+  remaining.textContent = remaining.hidden ? "" : "后续目标：" + task.remaining.map(goal => describeMapGoal(goal, goal.name, goal.side)).join(" → ");
+  $("liveMapTaskEditor").hidden = !c.connected || !c.map_task_append_control;
+  const mapSelect = $("liveMapTaskMap");
+  if (ui.liveMapCatalog?.run !== ui.controlRun && mapSelect.options.length) mapSelect.replaceChildren();
+  const append = (c.actions || []).find(action => action.kind === "map_task_append");
+  const lobbyGoal = $("liveMapTaskKind").value === "lobby";
+  const lobby = ui.liveMapCatalog?.maps[mapSelect.value];
+  const wrongLobby = lobbyGoal && !!lobby && lobby.lobby_role !== "lobby";
+  $("appendLiveMapGoal").disabled = !mapSelect.value || wrongLobby || ui.liveMapSubmitting
+    || ui.liveMapAppend?.run === ui.controlRun || ["queued", "working"].includes(append?.status);
+  $("liveMapTaskNote").textContent = wrongLobby ? "完成 lobby 须选择大厅地图" : append?.detail || "";
   const list = $("mapTaskRequests");
   const signature = JSON.stringify(task.requests);
   if (list.dataset.requests === signature) return;
@@ -1996,6 +2115,7 @@ function formOptions() {
     hud_port: withDefault("hudPort", "hud_port"), ffmpeg: $("ffmpeg").value.trim(),
     record_video_args: $("videoArgs").value.trim(), audio_offset_ms: numberOrNull("audioOffset"),
     pause_callback_command: $("pauseCallbackCommand").value.trim(),
+    finish_callback_command: $("finishCallbackCommand").value.trim(),
     recording_mode: $("recordingMode").value, freeze_chapter_select: $("freezeChapterSelect").checked,
     freeze_file_select: $("freezeFileSelect").checked, freeze_main_menu: $("freezeMainMenu").checked,
     tune, kb_deny: kbDeny(ui.mode), kb_allow: ui.mode === "explore" ? kbAllow(ui.mode) : [],
@@ -2207,7 +2327,8 @@ const MACHINE_FIELDS = [["runtime", "runMode", "select"], ["bridge_port", "bridg
   ["record_video_args", "videoArgs", "text"], ["audio_offset_ms", "audioOffset", "number"], ["recording_mode", "recordingMode", "select"],
   ["freeze_chapter_select", "freezeChapterSelect", "check"], ["freeze_file_select", "freezeFileSelect", "check"],
   ["freeze_main_menu", "freezeMainMenu", "check"], ["keep_obs_open", "keepObs", "check"], ["continuous_music", "continuousMusic", "check"],
-  ["agent_cpus", "agentCpus", "number"], ["pause_callback_command", "pauseCallbackCommand", "text"]];
+  ["agent_cpus", "agentCpus", "number"], ["pause_callback_command", "pauseCallbackCommand", "text"],
+  ["finish_callback_command", "finishCallbackCommand", "text"]];
 const MACHINE_TUNE_KEYS = ["agent_cpus"];            // 可调参数里属于本机的：开跑时写成 --tune
 const CLAUDE_ONLY_TUNES = ["thought_max_hanzi", "thought_temp_max_hanzi"];
 const USAGE_KEYS = ["max_usage", "quota_wait", "quota_wait_max_hours"];
@@ -2473,11 +2594,14 @@ async function refreshStatus() {
   light("lightRun", orch.running ? "active" : "off", "runDetail", orch.running ? `运行中 · ${runName || "启动中"}` : "空闲");
   const frozen = g.running && g.active && !orch.running;
   $("frozenBanner").hidden = !frozen;
-  const resumable = ui.runs.find(r => r.resumable && !r.parked);
+  const releaseTarget = s.release_target || {};
+  const resumable = ui.runs.find(r => r.resumable && !r.parked && r.dir === releaseTarget.run);
   $("resumeLatest").hidden = !resumable;
   if (frozen) $("frozenText").textContent = resumable
     ? `游戏冻结在 ${resumable.agent} 停下的地方（章节计时不走）。可以续跑这次运行，或交还控制让游戏恢复正常。`
-    : "游戏被接管、停在当前帧（章节计时不走），没有主控在运行。不续跑时交还控制，游戏恢复正常运行。";
+    : releaseTarget.process_id
+      ? `游戏进程 ${releaseTarget.process_id} 停在当前帧。可以手动交还控制。`
+      : "游戏被接管、停在当前帧（章节计时不走），没有主控在运行。不续跑时交还控制，游戏恢复正常运行。";
   if (orch.ownership_error && ui.dismissedLaunch !== orch.ownership_run) {
     $('launchText').textContent = orch.ownership_error;
     $('launchLog').textContent = '';
@@ -2558,11 +2682,11 @@ async function resumeRun(dir, newRecording = false) {
 }
 async function releaseGame() {
   try {
-    const r = await postJSON("/api/console/release", { line: ui.line });
+    const r = await postJSON("/api/console/release", { line: ui.line, target: (ui.status || {}).release_target });
     toast("已交还游戏控制，游戏恢复正常运行。" + (r && r.note ? r.note : ""), !!(r && r.note));
     await refreshStatus();
   }
-  catch (e) { toast(e.message, true); }
+  catch (e) { toast(e.message, true); await refreshStatus(); }
 }
 
 // ---------------------------------------------------------------- 当前运行：统计、控制与对话
@@ -2584,11 +2708,18 @@ async function refreshRun() {
       ui.hud = await getJSON("/hud/state" + lineQuery());
       syncClock(ui.hud && ui.hud.now, t0, Date.now() / 1000);
     } catch (e) { ui.hud = null; }
-    try { const c = await getJSON("/api/control" + lineQuery()); ui.control = c.control || {}; ui.controlRun = c.run; } catch (e) { ui.control = null; }
+    try {
+      const query = new URLSearchParams(lineQuery());
+      if (ui.liveMapAppend) query.set("map_append_id", ui.liveMapAppend.id);
+      const c = await getJSON("/api/control" + (query.size ? "?" + query : ""));
+      ui.control = c.control || {};
+      ui.controlRun = c.run;
+    } catch (e) { ui.control = null; }
     const m = ui.hud && ui.hud.metrics;
     const live = running() && m;
     $("runIdle").hidden = !!live; $("runLive").hidden = !live;
     if (live) renderRun(m);
+    showMapAppendReceipt();
     renderControls();
     const current = currentChapterId();
     document.querySelectorAll("#route button").forEach((b, i) => b.classList.toggle("current", running() && current === i));
@@ -2616,9 +2747,10 @@ function renderRun(m) {
   const [text, color] = (replaying && !["net_wait", "compacting"].includes(m.status)) ? STATUS.replaying : (STATUS[m.status] || [m.status || "—", "var(--muted)"]);
   $("runStatus").textContent = m.status === "studying" ? `${text} ${Math.round((m.kb_progress || 0) * 100)}%` : text;
   if (m.status === 'net_wait' && /at capacity|overloaded|modelCapacity/i.test(m.network_retry_reason || '')) $('runStatus').textContent = '模型容量不足，等待重试';
-  $('runStatus').title = m.network_retry_reason || '';
+  if (m.model_catalog_error && (m.activity_status || m.status) === 'paused') $('runStatus').textContent = '模型目录异常，已暂停';
+  $('runStatus').title = m.model_catalog_error || m.network_retry_reason || '';
   $("runDot").style.background = color;
-  const chapterName = chapterForSid(m.chapter)?.label || (m.chapter || "");
+  const chapterName = m.chapter_display_name || chapterForSid(m.chapter)?.label || (m.chapter || "");
   $("runWhere").replaceChildren(chapterDisplay(chapterName, m.chapter_side), Object.assign(document.createElement("small"), { textContent: m.room || "" }));
   const done = m.piece_done != null ? !!m.piece_done : (m.splits || []).some(s => s.chapter === m.chapter);
   const base = m.chapter_base || {};       // 按一局算，换图、换章不清零（与 HUD 相同）
@@ -2668,7 +2800,17 @@ function renderControls() {
     effort.dataset.levels = wanted;
   }
   if (document.activeElement !== effort) effort.value = c.effort_manual || "auto";
-  effort.disabled = !connected || !c.effort_control;
+  effort.disabled = !connected || !c.effort_control || !!c.model_catalog_error;
+  const effortAction = (c.actions || []).find(a => a.kind === 'effort');
+  const resumeAction = (c.actions || []).find(a => a.kind === 'resume');
+  effort.title = c.model_catalog_error || (effortAction?.status === 'error' ? effortAction.detail : '');
+  $('pauseToggle').title = resumeAction?.status === 'error' ? resumeAction.detail : (c.model_catalog_error || '');
+  const rejected = (c.actions || []).find(a => (a === effortAction || a === resumeAction) && a.status === 'error');
+  const rejectionKey = rejected && ui.controlRun + ':' + rejected.id;
+  if (connected && rejectionKey && $('pauseToggle').dataset.rejection !== rejectionKey) {
+    $('pauseToggle').dataset.rejection = rejectionKey;
+    toast(rejected.detail, true);
+  }
   const cut = $("liveCutscene");
   if (document.activeElement !== cut) cut.value = c.cutscene_mode || "auto";
   cut.disabled = !connected || !c.cutscene_control;
@@ -2702,7 +2844,7 @@ function renderControls() {
 
 // 运行中改之后要通关的范围（按段）：已完成（绿）、正在玩（金）与之前的段不能改，之后的段点选
 function renderPlan(c) {
-  renderMapTask(c.chapter_plan?.map_task);
+  renderMapTask(c);
   const plan = c.chapter_plan, box = $("planBox");
   box.hidden = !(c.chapters_control && plan && running());
   if (box.hidden) { ui.planDraft = null; return; }
@@ -2826,9 +2968,15 @@ function renderChapterPlan(c, plan) {
     changed ? `改为：${label(plan.current)}${names.length ? " → " + names.join(" → ") : "（通关后结束）"}` : "";
 }
 
-async function sendControl(kind, text = "") {
-  if (!ui.controlRun) return toast("还没有连上这次运行", true);
-  try { await postJSON("/api/control", { run: ui.controlRun, kind, text, line: ui.line }); await refreshRun(); return true; }
+async function sendControl(kind, text = "", queued) {
+  const run = ui.controlRun;
+  if (!run) return toast("还没有连上这次运行", true);
+  try {
+    const action = await postJSON("/api/control", { run, kind, text, line: ui.line, chat_only: Boolean(ui.control?.chat_only) });
+    queued?.(action.id, run);
+    await refreshRun();
+    return true;
+  }
   catch (e) { toast(e.message, true); return false; }
 }
 
@@ -2860,7 +3008,7 @@ async function sendMessage(event) {
   const text = $("message").value.trim();
   if (!text) return;
   $("send").disabled = true;
-  try { await postJSON("/api/control", { run: ui.controlRun, kind: "message", text, line: ui.line }); $("message").value = ""; toast("已发给智能体。"); }
+  try { await postJSON("/api/control", { run: ui.controlRun, kind: "message", text, line: ui.line, chat_only: Boolean(ui.control?.chat_only) }); $("message").value = ""; toast("已发给智能体。"); }
   catch (e) { toast(e.message, true); }
   finally { renderControls(); refreshFeed(); }
 }
@@ -4104,6 +4252,10 @@ $("mapTaskKind").addEventListener("change", () => {
   $("mapTaskRoomField").hidden = $("mapTaskKind").value !== "room";
 });
 $("loadMapCatalog").addEventListener("click", loadMapTaskCatalog);
+$("loadLiveMapCatalog").addEventListener("click", loadLiveMapTaskCatalog);
+$("liveMapTaskMap").addEventListener("change", updateLiveMapTaskFields);
+$("liveMapTaskKind").addEventListener("change", updateLiveMapTaskFields);
+$("appendLiveMapGoal").addEventListener("click", appendLiveMapGoal);
 $("addMapGoal").addEventListener("click", () => editMapTask("goal"));
 $("setMapStart").addEventListener("click", () => editMapTask("start"));
 $("setMapCampaign").addEventListener("click", () => editMapTask("campaign"));

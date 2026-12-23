@@ -404,23 +404,28 @@ def write_selection(values: dict, config_dir: Path | None = None) -> None:
 
 # ---------------------------------------------------------------- 进程
 
-def _obs_pids() -> list[int]:
+def _obs_pids(*, verify: bool = False) -> list[int]:
     """所有 obs64.exe 的进程号（tasklist 也看得到以管理员身份运行的）。"""
     if sys.platform != "win32":
         return []
-    out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq obs64.exe", "/FO", "CSV", "/NH"], capture_output=True,
-                         text=True, errors="replace", creationflags=NO_WINDOW).stdout
+    result = subprocess.run(["tasklist", "/FI", "IMAGENAME eq obs64.exe", "/FO", "CSV", "/NH"], capture_output=True,
+                            text=True, errors="replace", creationflags=NO_WINDOW)
+    if verify and result.returncode:
+        raise RuntimeError("无法核对正在运行的 OBS 进程")
+    out = result.stdout
     return [int(row[1]) for row in csv.reader(out.splitlines())
             if len(row) > 1 and row[0].lower() == "obs64.exe" and row[1].isdigit()]
 
 
-def obs_processes(private: bool) -> list[int]:
+def obs_processes(private: bool, *, verify: bool = False) -> list[int]:
     """正在运行的 OBS：private=True 只要私有 OBS（可执行文件在 local/obs 里），False 只要其他的（你自己的 OBS；
     读不到路径的，例如以管理员身份运行的，也算你自己的）。"""
     from orchestrator.gamewindow import process_path
     found = []
-    for pid in _obs_pids():
+    for pid in (_obs_pids(verify=True) if verify else _obs_pids()):
         path = process_path(pid)
+        if verify and not path:
+            raise RuntimeError(f"无法核对 OBS 进程 {pid} 的可执行文件路径")
         if (bool(path) and _inside(path, PRIVATE_ROOT)) == private:
             found.append(pid)
     return found

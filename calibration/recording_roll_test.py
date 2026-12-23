@@ -542,7 +542,7 @@ class RollTests(unittest.TestCase):
         cfg = SimpleNamespace(agent='fixture', create_save=False, bridge_port=48974, mcp_port=48980,
                               hud_mod=False, continuous_music=False, skip_enter=True)
         args = SimpleNamespace(previous={'dir': self.run}, new_recording=False, record=True,
-                               no_agent=True, prepared=None, keep_obs_open=True)
+                               no_agent=True, prepared=None, keep_obs_open=True, no_hud=True)
         summary = {key: 0 for key in ('decisions', 'deaths', 'elapsed_s', 'thinking_s', 'tool_s', 'play_game_s', 'auto_game_s')}
         summary.update(completed=True, stop_reason='fixture')
         received = []
@@ -578,7 +578,8 @@ class RollTests(unittest.TestCase):
         cfg = SimpleNamespace(agent='fixture', create_save=False, bridge_port=48974, mcp_port=48980,
                               hud_mod=False, continuous_music=False, skip_enter=True, **(cfg_extra or {}))
         args = SimpleNamespace(**{'previous': {'dir': self.run}, 'new_recording': False, 'record': True,
-                                  'no_agent': True, 'prepared': None, 'keep_obs_open': True, **(args_extra or {})})
+                                  'no_agent': True, 'prepared': None, 'keep_obs_open': True, 'no_hud': True,
+                                  **(args_extra or {})})
         summary = {key: 0 for key in ('decisions', 'deaths', 'elapsed_s', 'thinking_s', 'tool_s', 'play_game_s', 'auto_game_s')}
         summary.update(completed=True, stop_reason='fixture')
         received = []

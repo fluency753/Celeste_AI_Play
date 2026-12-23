@@ -18,6 +18,8 @@ def requires_login(error) -> bool:
     text = json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else str(value)
     return bool(re.search(
         r'token_expired|refresh[_ ]token[_ ](?:reused|expired|revoked)|refresh token.{0,80}already used|'
+        r'refresh token (?:has expired|was revoked)|'
+        r'your access token could not be refreshed\.\s+please log out and sign in again\.|'
         r'unauthori[sz]ed\s*\(401\)|\b401\s+unauthori[sz]ed|'
         r'\b(?:HTTP(?:\s+status)?|httpStatusCode|status(?:_?code)?)["\x27\s:=]+401\b',
         text, re.I))

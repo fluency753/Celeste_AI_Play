@@ -1,5 +1,5 @@
 - Name: CelesteAIBridge
-  Version: 1.29.0
+  Version: 1.30.0
   DLL: bin/CelesteAIBridge.dll
   SupportsCodeReload: false
   Dependencies:

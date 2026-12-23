@@ -270,12 +270,24 @@ class ChapterRecording:
         return self._summary()
 
     def _summary(self):
-        results=[e['result'] for e in self.data['entries'] if e.get('state')!='empty' and e.get('result')]
-        pending=any(e['state'] not in TERMINAL for e in self.data['entries'])
-        errors=[r.get('error') for r in results if r.get('state')=='failed']
-        return {'state':'finishing' if pending else 'failed' if errors else 'finished','pending':pending,
-                'error':'; '.join(str(e or '章节录像失败') for e in errors), 'frames':sum(r.get('frames',0) for r in results),
-                'chapters':results,'playlist':str(self.path),'dir':str(self.path.parent)}
+        return _playlist_summary(self.path, self.data)
+
+
+def _playlist_summary(path, data):
+    results = [entry['result'] for entry in data['entries'] if entry.get('state') != 'empty' and entry.get('result')]
+    pending = any(entry['state'] not in TERMINAL for entry in data['entries'])
+    errors = [result.get('error') for result in results if result.get('state') == 'failed']
+    return {'state': 'finishing' if pending else 'failed' if errors else 'finished', 'pending': pending,
+            'error': '; '.join(str(error or '章节录像失败') for error in errors),
+            'frames': sum(result.get('frames', 0) for result in results),
+            'chapters': results, 'playlist': str(path), 'dir': str(path.parent)}
+
+
+def read_playlist_summary(playlist):
+    path = Path(playlist).resolve()
+    data = json.loads(path.read_text(encoding='utf-8'))
+    ChapterRecording.validate(path, data)
+    return _playlist_summary(path, data)
 
 
 def _finish_closed_entry(path, item, log):

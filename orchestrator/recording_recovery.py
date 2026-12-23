@@ -63,6 +63,14 @@ def _hash(path):
     return digest.hexdigest()
 
 
+@contextmanager
+def hold_closed_media(capture, names):
+    with ExitStack() as locks:
+        for name in names:
+            locks.enter_context(_closed_file(capture / name))
+        yield
+
+
 def record_closed_capture(saved, capture, plugin):
     """Only the owner observing a clean encoder exit may issue this receipt."""
     if plugin.get('state') != 'finished' or type(plugin.get('frames')) is not int:
@@ -71,9 +79,7 @@ def record_closed_capture(saved, capture, plugin):
     required = set(MEDIA) - (set() if saved['options']['audio_source'] == 'game_nrt' else {'audio_play.wav'})
     if any(not (capture / name).is_file() for name in required):
         return
-    with ExitStack() as locks:
-        for name in required:
-            locks.enter_context(_closed_file(capture / name))
+    with hold_closed_media(capture, required):
         rows = list(_rows(capture / 'frames.csv'))
         play = sum(row[2] >= 0 for row in rows)
         if len(rows) != plugin['frames'] or _wave(capture / 'audio.wav')[1] != len(rows) * BLOCK:

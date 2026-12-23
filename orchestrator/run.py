@@ -73,10 +73,14 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
                     help='阻塞／错误暂停时在宿主执行的通知命令；默认关闭，命令行续跑沿用原命令（控制台续跑用当前本机设置），显式空字符串关闭')
     callback_args.add_argument('--no-pause-callback', dest='pause_callback_command', action='store_const', const='',
                               help='关闭本次运行的阻塞／错误回调（包括续跑）')
+    finish_args = ap.add_mutually_exclusive_group()
+    finish_args.add_argument('--finish-callback-command', default=None, help='试玩终止并收尾后在宿主执行的通知命令')
+    finish_args.add_argument('--no-finish-callback', dest='finish_callback_command', action='store_const', const='',
+                             help='关闭本次运行的试玩结束回调（包括续跑）')
     goal_args = ap.add_mutually_exclusive_group()
     goal_args.add_argument("--goal", metavar="TEXT", help="启动时登记本次试玩的文字目标")
     goal_args.add_argument("--goal-file", type=Path, metavar="JSON", help="从 UTF-8 JSON 登记试玩目标和自动停止条件")
-    goal_args.add_argument("--map-task", help="按已加载地图设置范围与顺序目标（JSON）")
+    goal_args.add_argument("--map-task", help="按已加载地图设置范围与顺序目标（JSON）；续跑只允许在原目标之后追加")
     ap.add_argument("--mode", choices=["speedrun", "explore"], default=None,
                     help="游玩模式（二选一）：speedrun 速通模式（Claude 执行器默认）：完整知识库，可选是否开放预置模拟器；"
                          "explore 探索模式（原生 GPT 默认）：只有基本操作与工具说明，不开放模拟器文件，可选限额短路线预测。"
@@ -367,15 +371,18 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
             machine_origin = apply_resume_machine(args, previous['state'], sys.argv[1:])
         except ValueError as exc:
             ap.error(str(exc))
-        print('[run] 续跑采用当前本机 HUD、ffmpeg、OBS 保留偏好与暂停回调命令；连接、执行环境、容器资源及录像沿原约束', flush=True)
+        print('[run] 续跑采用当前本机 HUD、ffmpeg、OBS 保留偏好与回调命令；连接、执行环境、容器资源及录像沿原约束', flush=True)
     cfg = RunConfig(agent=args.agent, save=args.save, model=args.model, effort=args.effort, provider=args.provider,
                     bridge_port=args.bridge_port, mcp_port=args.mcp_port, max_minutes=args.max_minutes,
                     play_speed=args.play_speed if args.play_speed is not None else 1,
                     auto_speed=args.auto_speed, skip_enter=args.skip_enter)
-    from .pause_callback import validate_command
+    from .pause_callback import COMMAND_KEYS, validate_command
     try:
-        cfg.pause_callback_command = validate_command(args.pause_callback_command if args.pause_callback_command is not None
-            else previous['state'].get('pause_callback_command', '') if previous else '')
+        for key, label in zip(COMMAND_KEYS, ('暂停', '试玩结束')):
+            value = getattr(args, key)
+            if value is None:
+                value = previous['state'].get(key, '') if previous else ''
+            setattr(cfg, key, validate_command(value, label))
     except ValueError as exc:
         ap.error(str(exc))
     cfg.chapter = args.chapter
@@ -384,25 +391,32 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
         value=getattr(args,key)
         setattr(cfg,key, value if value is not None else previous['state'].get(key,False) if previous else default)
     from .action_policy import ActionPermissions, configure, permissions_from_state
-    cfg.play_scope=args.scope or (previous['state'].get('play_scope','chapter') if previous else 'chapter')
+    saved_scope = previous['state'].get('play_scope', 'chapter') if previous else 'chapter'
+    cfg.play_scope = args.scope or saved_scope
     saved_task = previous['state'].get('map_task') if previous else None
-    if args.map_task or saved_task:
-        from .map_task import validate_task
+    if args.map_task is not None or saved_task is not None or saved_scope == 'map_task':
+        from .map_task import read_checkpoint, resume_spec, validate_task
         try:
-            cfg.map_task = validate_task(json.loads(args.map_task) if args.map_task else saved_task)
-        except ValueError as exc:
+            requested = validate_task(json.loads(args.map_task)) if args.map_task is not None else None
+            if previous:
+                cfg.map_task = resume_spec(read_checkpoint(previous['dir'], saved_task), requested)
+            else:
+                cfg.map_task = requested
+        except (OSError, ValueError) as exc:
             ap.error(str(exc))
-        if previous and saved_task != cfg.map_task:
-            ap.error('地图任务续跑须沿用原任务')
         if (args.scope or args.chapter is not None or args.chapters or args.segments or args.create_save
                 or args.allow_detour or args.cutscene_mode == 'auto' or args.goal or args.goal_file
-                or args.speedrun_target_ticks is not None or args.completion_policy == 'continue'):
+                or args.speedrun_target_ticks is not None):
             ap.error('地图任务使用独立范围与条件，导航与剧情由智能体自理')
         cfg.play_scope = 'map_task'
-    choosing_visited = cfg.play_scope == 'visited' and (not previous or previous['state'].get('play_scope') != 'visited')
+    choosing_visited = cfg.play_scope == 'visited' and saved_scope != 'visited'
     from .play_scope import completion_policy
-    cfg.completion_policy = completion_policy("chapter" if cfg.map_task else cfg.play_scope, args.completion_policy if args.completion_policy is not None else
-        previous['state'].get('completion_policy') if previous and not choosing_visited else None)
+    saved_policy = previous['state'].get('completion_policy') if previous and not choosing_visited else None
+    try:
+        cfg.completion_policy = completion_policy(
+            cfg.play_scope, args.completion_policy if args.completion_policy is not None else saved_policy)
+    except ValueError as exc:
+        ap.error(str(exc))
     permissions = ActionPermissions()
     previous_control = None
     if previous:
@@ -958,6 +972,7 @@ def write_run_state(run_dir: Path, cfg: RunConfig, session_id: str | None, previ
     state['navigation_remaining'] = [] if cfg.play_scope == 'visited' else [p.row() for p in map(Piece.of,current_plan)]
     state.update({key:getattr(cfg,key) for key in ('recording_mode','freeze_chapter_select','freeze_file_select','freeze_main_menu')})
     state['pause_callback_command'] = cfg.pause_callback_command
+    state['finish_callback_command'] = cfg.finish_callback_command
     if cfg.speedrun_target_ticks is not None:
         state['speedrun_target_ticks'] = cfg.speedrun_target_ticks
         if cfg.speedrun_summit_epilogue:
@@ -1004,7 +1019,7 @@ def check_provider(info: dict) -> None:
             raise SystemExit(f"连不上 {info.get('name')} 的接口转换网关（{url}）：{exc}。先在本机启动这个网关（地址见平台配置的 gateway_check）")
 
 
-def make_run_dir(agent: str, *, publish=True, bridge_port=47774) -> Path:
+def make_run_dir(agent: str, *, publish=True, bridge_port=47774, hud_port: int | None = None) -> Path:
     started = datetime.now()
     for second in range(60):
         stamp = (started + timedelta(seconds=second)).strftime('%Y%m%d-%H%M%S')
@@ -1016,6 +1031,8 @@ def make_run_dir(agent: str, *, publish=True, bridge_port=47774) -> Path:
         break
     else:
         raise RuntimeError('无法为本次试玩分配独立运行目录')
+    if hud_port is not None:
+        write_json(run_dir / 'hud_endpoint.json', {'port': hud_port})
     if publish:
         from .lines import publish_latest
         publish_latest(run_dir, bridge_port, root=REPO_ROOT)
@@ -1365,7 +1382,7 @@ def start_hud_window(port: int, run_dir: Path, *, private=False) -> subprocess.P
     录像里的网页 HUD 来自 OBS 的浏览器源，与它无关；OBS 的游戏采集也采不到这个窗口，所以录像里不会出现两份。"""
     if sys.platform != "win32":
         return None
-    from overlay.hud_startup import find_hud_window
+    from overlay.hud_startup import find_hud_window, run_hud_url
 
     if not private and find_hud_window():
         print("[run] 置顶 HUD 窗口已经开着，沿用", flush=True)
@@ -1373,10 +1390,13 @@ def start_hud_window(port: int, run_dir: Path, *, private=False) -> subprocess.P
     if importlib.util.find_spec("webview") is None:
         print("[run] 提示：没装 pywebview，不打开置顶 HUD 窗口（.venv 里 pip install -r requirements.txt）", flush=True)
         return None
-    command = [sys.executable, '-m', 'overlay.window', '--url', f'http://127.0.0.1:{port}/hud']
+    if not private and not run_hud_url(port, run_dir):
+        print(f"[run] 端口 {port} 没有显示本次运行的 HUD 服务，未打开置顶窗口。", flush=True)
+        return None
+    command = [sys.executable, '-m', 'overlay.window']
     with (run_dir / 'hud_window.log').open('ab') as log:
         if private:
-            command.append('--private-control')
+            command += ['--url', f'http://127.0.0.1:{port}/hud', '--private-control']
             proc = subprocess.Popen(command, cwd=REPO_ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=log, encoding='utf-8', creationflags=0x08000000)
         else:
@@ -1706,10 +1726,15 @@ async def _run_connected_session(cfg, args, run_dir, token, previous, study, met
         from .runtimes import runtime
         note = opening_note(cfg, previous, resumed_session, getattr(args, 'note_text', None),
                             include_rules=cfg.engine != 'claude')
+        # Rebinding the tool port can rebuild the same workspace without changing its login.
+        preflight = getattr(args, 'codex_preflight', None)
+        login_checked = preflight is not None and preflight[0] == container
+        login_options = {'refresh_login_on_start': not login_checked} if cfg.engine == 'codex' else {}
         return runtime(cfg.engine).runner(cfg, run_dir, session, metrics, container, study,
             game_server=server, token=token, session_id=session_id,
             resume=resumed_session is not None, resume_note=note,
             **restore_task_flags(cfg, previous, getattr(args, 'initial_goal', None)),
+            **login_options,
             playback=playback, start_paused=args.start_paused)
 
     try:
@@ -2008,6 +2033,7 @@ async def _run_connected_session(cfg, args, run_dir, token, previous, study, met
             except BaseException as error:
                 cleanup_errors.append(('工作区进度', error))
         recording = None
+        recording_error = None
         recording_stopped = not recorder
         if recorder:
             try:
@@ -2028,6 +2054,7 @@ async def _run_connected_session(cfg, args, run_dir, token, previous, study, met
                     recording = recorder.stop() if parked else recorder.stop(on_capture_stopped=release_after_capture)
                     recording_stopped = not recorder.started
             except BaseException as error:  # Recording failures still preserve the remaining cleanup.
+                recording_error = str(error)
                 print(f"[record] 停止录制失败：{error}", flush=True)
                 if not isinstance(error, Exception):
                     cleanup_errors.append(('录制收尾', error))
@@ -2044,14 +2071,20 @@ async def _run_connected_session(cfg, args, run_dir, token, previous, study, met
             goal = session.goals.snapshot()
             summary.update(stop_reason=goal["stop_reason"] if goal.get("completion_report") else reason,
                            completed=session.done and session.done_reason in ("章节完成", "分段完成", "地图目标达成"),
+                           custom_goal_reached=bool(goal.get('reached') and not session.goals.immediate),
                            user_stopped=session.user_stopped, agent_stop=getattr(session, "agent_stop", None), goal=goal,
                            chapters=cfg.chapters, splits=metrics.state.splits or [],
                            plan=[p.row() for p in cfg.plan] if cfg.plan else None,
                            total_time_ticks=total_time_ticks(metrics.state, session),
                            start_sid=session.start_sid, end_scene=session.end_scene, finish_error=finish_error, turns=runner.turns if runner else 0,
+                           game_process_id=getattr(session, 'game_process_id', None),
                            session_id=runner.session_id if runner else None, run_dir=str(run_dir),
                            resumed_from=str(previous["dir"]) if previous else None,
-                           kb_study=study.summary() if study else None, recording=recording)
+                           kb_study=study.summary() if study else None, recording=recording,
+                           retained_for_resume=shutdown == 'retain' or parked)
+            if recording_error is not None:
+                summary['recording_error'] = recording_error
+                summary['recording_pending'] = True
             if cfg.external_player:
                 summary['external_player'] = cfg.external_player
             if getattr(cfg, '_ownership_refused', False):
@@ -2180,9 +2213,10 @@ def publish_user_note(run_dir: Path, text: str | None) -> None:
 
 def restore_task_flags(cfg, previous, initial_goal=None) -> dict:
     """恢复试玩时规则里是否带任务目标、开场是否重述已登记目标。省略只用于 Codex（运行说明、配置 targets、
-    指南补读与已登记目标都从会话和工作区记录恢复）；Claude 续跑照旧带上，与原来相同。首次开局和用户新登记的目标两者都带。"""
+    指南补读与已登记目标都从会话和工作区记录恢复）；Claude 续跑照旧带上。地图任务的完整顺序通过指南交付，
+    正式续跑仍提供这一节。首次开局和用户新登记的目标两者都带。"""
     codex = getattr(cfg, 'engine', 'claude') == 'codex'
-    return {'include_task': previous is None or not codex,
+    return {'include_task': previous is None or not codex or getattr(cfg, 'map_task', None) is not None,
             'announce_goal': previous is None or initial_goal is not None or not codex}
 
 
@@ -2312,6 +2346,24 @@ def prepare_game_start(cfg, args, previous):
     if (args.record and getattr(cfg,'recording_mode','continuous') == 'chapter' or any(getattr(cfg,key,False) for key in
             ('freeze_chapter_select','freeze_file_select','freeze_main_menu'))) and hello.get('chapter_recording') != 1:
         raise SystemExit('按章录制与菜单冻结设置需要桥接 1.9.0；请先更新 Bridge，未启动录制或游戏输入')
+    if getattr(cfg, 'map_task', None):
+        from tools.bridge_client import BridgeClient
+        from .campaign_catalog import read_catalog
+        from .map_task import MapTask, read_checkpoint, resume_spec
+        if hello.get('map_task') is not True:
+            raise RuntimeError('地图任务需要支持持久范围和原生目标事件的 Bridge')
+        checkpoint = None
+        client = BridgeClient(port=cfg.bridge_port, timeout=30)
+        try:
+            catalog = read_catalog(client)
+            if previous:
+                # Read the goal list and its cursor together after acquiring the bridge.
+                checkpoint = read_checkpoint(previous['dir'], previous['state'].get('map_task'), required=True)
+                cfg.map_task = resume_spec(checkpoint, cfg.map_task if args.map_task is not None else None)
+                MapTask(cfg.map_task, catalog, previous['dir'], cfg.save_slot, save_state=False, checkpoint=checkpoint)
+        finally:
+            client.close()
+        cfg._map_task_start = catalog, checkpoint
     saved_recording = None
     try:
         parked_source = getattr(cfg, '_parked_source', None)
@@ -2363,6 +2415,16 @@ def prepare_game_start(cfg, args, previous):
         print("[run] 桥接还不支持游戏内 HUD（需要 0.13.0）：这次改用网页 HUD", flush=True)
         cfg.hud_mod = False
     return hello, saved_recording, resume_recording, recording_mode
+
+
+def start_map_task(cfg, run_dir):
+    """把开局前核对过的地图目录与续跑进度写进本次运行目录，建好这次的地图任务。"""
+    if not getattr(cfg, 'map_task', None):
+        return
+    from .map_task import MapTask
+    catalog, checkpoint = cfg._map_task_start
+    write_json(run_dir / 'campaign_catalog.json', catalog, indent=2)
+    cfg._map_task_runtime = MapTask(cfg.map_task, catalog, run_dir, cfg.save_slot, checkpoint=checkpoint)
 
 
 def _latest_pointer():
@@ -2420,8 +2482,11 @@ def _main(cfg, args) -> int:
             return 2
     from .runtimes import runtime
     token = None if args.no_agent or cfg.external_player else runtime(cfg.engine).token(cfg)
-    run_dir = (make_run_dir(cfg.agent, publish=False) if exclusive_host
-               else make_run_dir(cfg.agent, bridge_port=cfg.bridge_port))
+    hud_port = None if args.no_hud else args.hud_port
+    run_dir = (make_run_dir(cfg.agent, publish=False, hud_port=hud_port) if exclusive_host
+               else make_run_dir(cfg.agent, bridge_port=cfg.bridge_port, hud_port=hud_port))
+    if not exclusive_host:
+        start_map_task(cfg, run_dir)
     run_log.attach(run_dir)   # Timestamped copy of this process's output, including what came before.
     from .pause_callback import owner
     callback = owner(cfg, run_dir, args.previous['dir'] if args.previous else None)
@@ -2430,28 +2495,15 @@ def _main(cfg, args) -> int:
     recorder = None
     obs_launched = False
     handoff_needed = False
+    summary = None
+    summary_changed = False
     def open_game():
         nonlocal mod_hud, recorder, obs_launched, handoff_needed
         hello, saved_recording, resume_recording, recording_mode = (
             prepare_game_start(cfg, args, previous) if exclusive_host else game_setup)
         if exclusive_host:
             cfg._startup_owner_check()
-        if getattr(cfg, 'map_task', None):
-            from tools.bridge_client import BridgeClient
-            from .campaign_catalog import read_catalog
-            from .map_task import MapTask
-            if hello.get('map_task') is not True:
-                raise RuntimeError('地图任务需要支持持久范围和原生目标事件的 Bridge')
-            client = BridgeClient(port=cfg.bridge_port, timeout=30)
-            try:
-                catalog = read_catalog(client)
-            finally:
-                client.close()
-            run_dir.mkdir(parents=True, exist_ok=True)
-            write_json(run_dir / 'campaign_catalog.json', catalog, indent=2)
-            if previous:
-                shutil.copyfile(previous['dir'] / 'map_task.json', run_dir / 'map_task.json')
-            cfg._map_task_runtime = MapTask(cfg.map_task, catalog, run_dir, cfg.save_slot)
+            start_map_task(cfg, run_dir)
         if getattr(cfg, '_recording_resume_manifest', None):
             Recorder.link_saved(cfg._recording_resume_manifest, run_dir)
         mod_hud = start_mod_hud(cfg, run_dir)
@@ -2535,8 +2587,17 @@ def _main(cfg, args) -> int:
                         recorder.call = client.call
                         try:
                             # 已经停过一次（运行里收尾失败或超时）时只短等一下；失败只记下，不让收尾报堆栈退出
-                            recorder.stop(timeout=60.0 if recorder._stop.requested else 900.0)
+                            result = recorder.stop(timeout=60.0 if recorder._stop.requested else 900.0)
+                            if summary is not None and result is not None:
+                                summary['recording'] = result
+                                summary.pop('recording_error', None)
+                                summary.pop('recording_pending', None)
+                                summary_changed = True
                         except Exception as exc:  # noqa: BLE001
+                            if summary is not None:
+                                summary['recording_error'] = str(exc)
+                                summary['recording_pending'] = True
+                                summary_changed = True
                             print(f"[record] 收尾时停止录制失败：{exc}", flush=True)
                 finally:
                     try:
@@ -2560,6 +2621,16 @@ def _main(cfg, args) -> int:
                 close_obs()
             elif obs_launched:
                 print("[record] 保留 OBS：录像等待续跑，或已启用 --keep-obs-open；最终收尾前不要关闭 OBS", flush=True)
+    if (callback.finish_command and not summary.get('retained_for_resume')
+            and not getattr(cfg, '_recording_retained', False)
+            and not getattr(cfg, '_ownership_refused', False)):   # 没抢到会话：从没接管过游戏，不算试玩结束
+        try:
+            if summary_changed:
+                write_json(run_dir / 'summary.json', summary)
+        except OSError as exc:
+            run_log.log_exception('[callback] 结束摘要写入失败，未发结束通知', exc)
+        else:
+            callback.notify_finished(summary)
     print(f"[run] 结束：{summary['stop_reason']}；决策 {summary['decisions']} 次，死亡 {summary['deaths']} 次，"
           f"用时 {summary['elapsed_s']:.0f} 秒（思考 {summary['thinking_s']:.0f}，工具 {summary['tool_s']:.0f}，"
           f"游戏推进 {summary['play_game_s'] + summary['auto_game_s']:.0f}）"

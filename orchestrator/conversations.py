@@ -28,6 +28,13 @@ def read_json(path):
         return {}
 
 
+def login_refresh_allowance(directory):
+    if read_json(directory / 'run_state.json').get('engine') == 'codex':
+        from .codex_rpc import LOGIN_REFRESH_TIMEOUT
+        return LOGIN_REFRESH_TIMEOUT
+    return 0
+
+
 def selected_run(anchor):
     if anchor is None:
         return None
@@ -83,7 +90,7 @@ def start_chat(directory):
     started = time.time()
     host, _ = launch(["--run", str(directory)], service="chat")
     (directory / "chat_host.json").write_text(json.dumps({"directory": str(host), "wall": time.time()}), encoding="utf-8")
-    deadline = time.monotonic() + 20
+    deadline = time.monotonic() + 20 + login_refresh_allowance(directory)
     while time.monotonic() < deadline:
         snapshot = RunControl(directory).snapshot()
         if snapshot["connected"] and snapshot.get("wall", 0) >= started:

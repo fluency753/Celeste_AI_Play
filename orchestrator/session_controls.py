@@ -552,13 +552,17 @@ class SessionControls(PlayLifecycle):
         while True:
             self._host_memory_tick()
             self.metrics.refresh_wall_budget()
-            self.control.heartbeat(skip_busy=True, paused=self.paused and not self.pausing,
-                phase="pausing" if self.pausing else "chatting" if self.turn_active else "idle",
-                session_id=self.session_id, chat_only=self.chat_only, note_control=not self.external_transport,
-                wall_budget_control=self._can_adjust_wall_budget(),
-                **self._fast_status(),
-                **self._effort_status(), **self._goal_status(), **self._cutscene_status(), **self._chapter_status(), **self._sim_status(), **self._act_limit_status(), **self._chapter_reset_status(), **self._detour_status(), **self._bridge_reload_status(), **self._playback_status())
+            self._publish_control_state()
             await asyncio.sleep(.5)
+
+    def _publish_control_state(self):
+        self.control.heartbeat(skip_busy=True, paused=self.paused and not self.pausing,
+            phase="pausing" if self.pausing else "chatting" if self.turn_active else "idle",
+            session_id=self.session_id, chat_only=self.chat_only, note_control=not self.external_transport,
+            wall_budget_control=self._can_adjust_wall_budget(),
+            **self._fast_status(), **self._effort_status(), **self._goal_status(), **self._cutscene_status(),
+            **self._chapter_status(), **self._sim_status(), **self._act_limit_status(), **self._chapter_reset_status(),
+            **self._detour_status(), **self._bridge_reload_status(), **self._playback_status())
 
     def _applied_control(self, row, note, status):
         if self.external_transport:
@@ -578,7 +582,10 @@ class SessionControls(PlayLifecycle):
             from .pause_callback import owner
             owner(self.cfg, self.run_dir).resumed()
             if not self.external_transport:
-                self.resume_notice = notification('resume', facts='用户已恢复试玩；任务范围、权限和停止条件未改变。', cfg=self.cfg)
+                facts = ('用户已恢复试玩；默认 observe 会显示当前和后续地图目标。'
+                         if getattr(self.session, 'map_task', None)
+                         else '用户已恢复试玩；任务范围、权限和停止条件未改变。')
+                self.resume_notice = notification('resume', facts=facts, cfg=self.cfg)
 
     async def _resume_control(self, row):
         self._resume_play()
@@ -602,9 +609,22 @@ class SessionControls(PlayLifecycle):
             self.cfg.max_minutes = total_minutes
         self.metrics.update_wall_budget(self.cfg.budget_seconds)
 
+    def _append_map_goal(self, row):
+        try:
+            request = json.loads(row['text'])
+            self.session.append_map_goal(request['goal'], request['expected_total'])
+        except Exception as exc:
+            self.control.mark(row['id'], 'error', str(exc))
+        else:
+            self.control.mark(row['id'], 'submitted', '已追加地图目标')
+
     async def _controls(self):
+        map_append = None
         try:
             while True:
+                if map_append is not None and map_append.done():
+                    await map_append
+                    map_append = None
                 await self._check_goal()
                 for row in self.control.pending(skip_busy=True):
                     try:
@@ -635,6 +655,12 @@ class SessionControls(PlayLifecycle):
                                     self._applied_control(row, note, '目标已生效')
                                 else:
                                     self.control.mark(row["id"], "submitted", "目标条件已满足，正在保存录像")
+                        elif row["kind"] == "map_task_append":
+                            if self.session is None or self.chat_only or self.stop_requested or self.goal_finishing:
+                                raise ValueError('当前没有进行中的地图任务')
+                            if map_append is None and self.control.begin_map_append(row['id']):
+                                # Waiting for the game lock must not delay stop or pause controls.
+                                map_append = asyncio.create_task(asyncio.to_thread(self._append_map_goal, row))
                         elif row["kind"] == "map_task_entry":
                             if self.session is None or not getattr(self.session, 'map_task', None):
                                 raise ValueError('当前没有进行中的地图任务')
@@ -865,7 +891,7 @@ class SessionControls(PlayLifecycle):
                         if row["kind"] == "pause":
                             self.pausing = False
                 self._mark_delivered_notes()
-                if self.turn_active and self.turn_id and not self.turn_done.is_set():
+                if self.turn_active and self.turn_id and not self.turn_done.is_set() and self._can_steer_controls():
                     await self._yield_for_fast_change()
                     for row in list(self.pending_messages):
                         if row.get("attempted_turn") == self.turn_id:
@@ -886,14 +912,20 @@ class SessionControls(PlayLifecycle):
                             # 当前轮次刚结束或暂不能追加输入：下一轮带入，不丢消息。
                             self.control.mark(row["id"], "waiting", "等待下一轮提交")
                             await self._interrupt_user()
-                self.control.heartbeat(skip_busy=True, paused=self.paused, phase="chatting" if self.turn_active else "idle",
-                    session_id=self.session_id, chat_only=self.chat_only, note_control=not self.external_transport,
-                    wall_budget_control=self._can_adjust_wall_budget(),
-                    **self._fast_status(),
-                    **self._effort_status(), **self._goal_status(), **self._cutscene_status(), **self._chapter_status(), **self._sim_status(), **self._act_limit_status(), **self._chapter_reset_status(), **self._detour_status(), **self._bridge_reload_status(), **self._playback_status())
+                self._publish_control_state()
                 await asyncio.sleep(.1)
-        except asyncio.CancelledError:
-            raise
+        finally:
+            if map_append is not None:
+                # The final summary must see every append accepted by this controller.
+                cancelled = False
+                while not map_append.done():
+                    try:
+                        await asyncio.shield(map_append)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                map_append.result()
+                if cancelled:
+                    raise asyncio.CancelledError
 
     def _owns_bridge_connection(self):
         client = getattr(self.session, 'client', None) if self.session is not None else None
@@ -946,7 +978,8 @@ class SessionControls(PlayLifecycle):
                                       else '重载等待已取消，原录像与交接保留，试玩保持暂停')
                     raise
                 self._bridge_reload_failed = False
-                self.paused = True if self.session.done else result.get('owner_was_paused', was_paused)
+                self.paused = (self.session.done or getattr(self, '_model_catalog_fault', False)
+                               or result.get('owner_was_paused', was_paused))
                 if not self.paused and self.pause_at is not None:
                     self.paused_seconds += time.monotonic() - self.pause_at
                     self.pause_at = None
@@ -1044,11 +1077,15 @@ class SessionControls(PlayLifecycle):
             return  # a turn/start or turn/completed race; recheck state on the next control tick
         self._fast_yield_requested=key
 
+    def _can_steer_controls(self):
+        return True
+
     def _effort_status(self):
         return {'effort_control':not self.external_transport, 'interrupt_control': bool(getattr(self, 'supports_interrupt', False)),'effort':self.metrics.state.effort,
                 'park_control': self._can_park(),
                 'effort_pending':self.metrics.state.effort_pending,'effort_manual':self.manual_effort,
-                'effort_levels':getattr(self, 'runtime_efforts', self.capabilities.effort_levels)}
+                'effort_levels':getattr(self, 'runtime_efforts', self.capabilities.effort_levels),
+                'model_catalog_error':getattr(self.metrics.state, 'model_catalog_error', '')}
 
     def _can_park(self):
         # 挂起以切换：两个执行器相同（原生保存退出到菜单、交还游戏，之后接回原会话续跑）
@@ -1063,10 +1100,14 @@ class SessionControls(PlayLifecycle):
 
     def _chapter_status(self):
         if self.session is None or not hasattr(self.session, "chapter_plan") or self.chat_only:
-            return {"chapters_control": False}
-        return {"chapters_control": not (self.session.done or self.external_transport
-                                         or getattr(self.session, 'map_task', None)),
-                "chapter_plan": self.session.chapter_plan()}
+            return {"chapters_control": False, "map_task_append_control": False}
+        plan = self.session.chapter_plan()
+        task = plan.get('map_task')
+        return {"chapters_control": not (self.session.done or self.external_transport or task),
+                "map_task_append_control": bool(task and not (self.session.done or self.stop_requested or self.goal_finishing
+                                                               or task['completed'] or task['index'] >= task['total']
+                                                               or task['total'] >= 100)),
+                "chapter_plan": plan}
 
     def _goal_status(self):
         if self.session is None or not hasattr(self.session, "goals"):

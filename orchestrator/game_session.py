@@ -37,7 +37,7 @@ from .segments import (Piece, checkpoint_name, checkpoint_room, chapters_of, pie
 
 sys.path.insert(0, str(REPO_ROOT / "tools"))
 from tools.bridge_client import BridgeClient, StepNotSent  # noqa: E402
-from cutscene import (skip_by_pause_menu, leave_level_by_pause_menu, story_pending, story_input, story_decision,  # noqa: E402
+from cutscene import (skip_by_pause_menu, leave_level_by_pause_menu, pause_blocks_story, story_pending, story_input, story_decision,  # noqa: E402
                       cutscene_skippable)
 from tools.enter_save import PANEL_SIDES  # noqa: E402
 
@@ -1347,7 +1347,8 @@ class GameSession:
                 obs, image, _, notes = self._auto_advance(obs, image)
                 self.goals.check(self.goal_values(obs))
             elif (may_advance and self.cfg.cutscene_mode == 'auto' and obs.get('scene') == 'Level'
-                  and (level.get('inCutscene') or level.get('skippingCutscene'))
+                  and (level.get('inCutscene') or level.get('skippingCutscene')
+                       or (obs.get('pauseHint') and obs.get('input_format') != 'celeste_tas'))
                   and not self._ending_agent and not self._ending_pending):
                 # 自动跳过剧情：剧情（含跳过的淡出）还没结束就先推进完，不让智能体看着黑屏或剧情画面判断
                 obs, image, _, notes = self._auto_advance(obs, image)
@@ -1375,7 +1376,7 @@ class GameSession:
             if may_advance and not notes and self.cfg.cutscene_mode == 'agent':
                 if note := _manual_transition_note(obs):
                     notes.append(note)
-            if note := self._completion_panel_note(obs):
+            if (note := self._completion_panel_note(obs)) and note not in notes:
                 notes.append(note)
         if self.cfg.play_scope == 'visited':
             from .free_roam import instructions
@@ -1785,8 +1786,10 @@ class GameSession:
             raise ActError(f"未知的截断条件 {bad}；可用：{sorted(VALID_STOP_ON)}")
         # Completed remains true throughout the heart prompt and results. Once
         # reported, it must not truncate every subsequent agent confirmation.
+        obs = self.last_obs or {}
+        map_settlement = getattr(self, 'map_task', None) and (obs.get('level') or {}).get('completed')
         ending = ((self.cfg.cutscene_mode == 'agent' and self._pending_complete) or self._ending_agent
-                  or self._speedrun_retry_ending(self.last_obs or {})
+                  or map_settlement or self._speedrun_retry_ending(obs)
                   or self._detour_completed())
         if ending:
             stop = [item for item in stop if item != 'complete']
@@ -1807,7 +1810,7 @@ class GameSession:
 
     def _requires_single_run(self) -> bool:
         piece = getattr(self, 'piece', None)
-        return (not is_explore(self.cfg) and getattr(self.cfg, 'play_scope', 'chapter') != 'visited'
+        return (not is_explore(self.cfg) and getattr(self.cfg, 'play_scope', 'chapter') not in ('visited', 'map_task')
                 and not (getattr(self.cfg, 'speedrun_summit_epilogue', False) and piece == Piece(8))
                 and (piece is None or piece.whole()))
 
@@ -2081,7 +2084,7 @@ class GameSession:
             if result.get('block'):
                 from .action_policy import block_note
                 notes.append(block_note(result['block'], detour=detour_enabled(self.cfg)))
-            if note := self._completion_panel_note(obs):
+            if (note := self._completion_panel_note(obs)) and note not in notes:
                 notes.append(note)
 
         self.metrics.update(last_stop=result["stop"])
@@ -2261,11 +2264,11 @@ class GameSession:
         last = self.last_obs or {}
         if (self.cfg.cutscene_mode != 'auto' or self._ending_agent or not last or self._settled(last)
                 or self._handed_over(last) or self._detour_agent or self._agent_menu(last)
-                or self.token_death_recovering(last) or self._speedrun_retry_ending(last)):
+                or last.get('pauseHint') or self.token_death_recovering(last) or self._speedrun_retry_ending(last)):
             return []
         obs = enrich_obs(self.client.call("observe", image=False, entities=False, tiles=False)["obs"])
         if (obs.get('scene') != 'Level' or self._settled(obs) or self._handed_over(obs)
-                or self._agent_menu(obs) or self._speedrun_retry_ending(obs)):
+                or obs.get('pauseHint') or self._agent_menu(obs) or self._speedrun_retry_ending(obs)):
             return []
         obs, _, _, notes = self._auto_advance(obs, None)
         self.last_obs = obs
@@ -2319,6 +2322,8 @@ class GameSession:
         auto模式跳过剧情；agent模式在决策机会、实际输入节点或恢复控制时交回。
         显式 watch/advance/choose 后忽略本段的跳过机会，播至下一实际输入节点。"""
         mode = story_mode or self.cfg.cutscene_mode
+        map_task = getattr(self, 'map_task', None)
+        map_boundary = False
         self._note_first_goal_entry(obs)
         total, notes = 0, []
         history = []
@@ -2352,13 +2357,16 @@ class GameSession:
         t0 = time.monotonic()
 
         def log_step(inputs: list[str], result: dict, observation=None) -> None:
-            nonlocal total
+            nonlocal total, map_boundary
             total += result["consumed"] + result.get("loadingFrames", 0)
             self.metrics.add(frames_auto=result["consumed"])
             self._log_frames(result, expand_inputs(inputs, 10_000, LETTERS), "(自动推进)", auto=True)
             self._handle_events(result, observation)
+            map_boundary = map_boundary or bool(map_task and result.get('stop') == 'map_task_boundary')
 
         for _ in range(600):
+            if map_boundary:
+                break
             if self._summit_source(obs):
                 self._commit_completion(obs)
             if self.done or obs.get('mapPanel') or (mode != 'agent' and self.chapter_finished) or self.goals.stop_motion.is_set():
@@ -2370,7 +2378,9 @@ class GameSession:
             scene = obs.get('scene')
             level = obs.get('level') or {}
             skipping = scene == 'Level' and level.get('skippingCutscene')
-            paused = level.get('paused') or obs.get('pauseMenu')
+            paused = pause_blocks_story(obs)
+            pause_hint = bool(obs.get('pauseHint'))
+            explicit_story = mode == 'agent' or pause_hint
             # A retry leaves settlement input to the player. A native skip
             # already in progress still needs neutral frames to reach it.
             if (not skipping or paused) and self._speedrun_retry_ending(obs):
@@ -2390,8 +2400,9 @@ class GameSession:
             automatic_transition = _automatic_loader_transition(obs)
             remember(obs)
             node = story_input(obs)
-            if mode == 'agent' and node:
-                notes.append({'dialogue': '对白已完整显示，请决定 advance 或 skip。',
+            if explicit_story and node:
+                notes.append({'dialogue': ('地图提示已显示，读完后用 advance 或 act 确认。' if pause_hint
+                                           else '对白已完整显示，请决定 advance 或 skip。'),
                               'choice': '对话选项已就绪，请明确 choose，主控不会代选。',
                               'tutorial': '教学输入已就绪，请阅读提示并用 act 操作；不需要 wait。',
                               'memo': '旧纸页面正在等待输入：用 advance 或 act 发送 C 翻页，也可用 U/D 翻页、B 关闭；主控不代按。',
@@ -2405,6 +2416,10 @@ class GameSession:
                 break
             self._commit_completion(obs)
             if self.done or (mode != 'agent' and self.chapter_finished):break
+            if (map_task and (scene == 'AreaComplete' or level.get('completed'))
+                    and not (story_pending(obs) or automatic_transition or skipping)):
+                notes.append(self._completion_panel_note(obs))
+                break
             if mode == 'agent' and (self._pending_complete or scene in END_SCENES) and not (
                     story_pending(obs) or automatic_transition or skipping):
                 notes.append('结尾或结算由你操作：观察当前界面，用 act 发送确认 C、返回 B 或所需的空帧。以主控结算反馈为准。'
@@ -2472,7 +2487,7 @@ class GameSession:
             if (scene == "Level" and obs.get("controllable")
                     and (mode == 'agent' or not level.get('inCutscene')) and not watching_while_controllable):
                 break
-            if level.get("completed") and not story_pending(obs):
+            if not map_task and level.get("completed") and not story_pending(obs):
                 self._chapter_complete()
                 break
             if seeker_control(obs):
@@ -2483,7 +2498,7 @@ class GameSession:
                 notes.append('画面冻结、角色不可操作，游戏可能在等确认键（例如拿到磁带后的"B 面已解锁"、吃心后的诗句）：'
                              '请观察后用 act 发送 C 确认；主控不代按。')
                 break
-            if mode == 'agent':
+            if explicit_story:
                 playback = obs.get('storyPlaybackState') or {}
                 known_transition = (automatic_transition or scene == 'LevelLoader' or level.get('transitioning')
                                     or (obs.get('player') or {}).get('dead') or transition is not None)
@@ -2553,10 +2568,10 @@ class GameSession:
             else:
                 # 等游戏允许暂停时步子小一点（最多等 3 秒），能暂停了就尽早跳过
                 short = pause_wait and pause_waited < PAUSE_WAIT_FRAMES
-                inputs = (["1,C", "29"] if mode == 'auto' and level.get("dialogWaiting") and not level.get("paused")
+                inputs = (["1,C", "29"] if not explicit_story and level.get("dialogWaiting") and not level.get("paused")
                           else [str(min(1 if watching_while_controllable else 30, wait_budget - total))]
-                          if mode == 'agent' else ["10" if short else "30"])
-            stops = ["controllable", "story_input"] if mode == 'agent' else ["controllable", "complete", "story_input"]
+                          if explicit_story else ["10" if short else "30"])
+            stops = ["controllable", "story_input"] if explicit_story else ["controllable", "complete", "story_input"]
             if mode == 'agent' and stop_for_skip:
                 stops.append('story_decision')
             if watching_while_controllable or (mode == 'auto' and level.get('inCutscene') and obs.get('controllable')):
@@ -2617,6 +2632,8 @@ class GameSession:
                 frozen_frames += reply["result"]["consumed"]
             if idle:
                 idle_frames += reply["result"]["consumed"]
+        if map_boundary:
+            self._commit_map_task(obs)
         if (obs.get('level') or {}).get('skippingCutscene') and total >= wait_budget:
             notes.append('剧情跳过达到等待预算，已交回当前观测。')
         if confirms and not awaiting_confirm(obs):
@@ -2826,7 +2843,7 @@ class GameSession:
             options=(obs.get('level') or {}).get('dialogChoices') or []
             if action in {'advance','choose'} and obs.get('scene')=='Level' and 'dialogChoices' not in (obs.get('level') or {}):
                 refuse_input('推进或选择剧情需要更新桥接0.12.3，避免把分支对话误当普通翻页')
-            if action in {'advance','choose'} and ((obs.get('level') or {}).get('paused') or obs.get('pauseMenu')):
+            if action in {'advance','choose'} and pause_blocks_story(obs):
                 refuse_input('当前暂停菜单尚未关闭，不能把菜单确认当作对话确认')
             if action == 'advance' and options:
                 refuse_input('当前有对话选项，必须用 choose 明确指定 choice，或等待/跳过整段剧情')
@@ -2888,7 +2905,7 @@ class GameSession:
             if playback:obs['storyPlayback']=playback
             self._commit_completion(obs)
             auto_notes.extend(self._take_detour_notes())
-            if note := self._completion_panel_note(obs):
+            if (note := self._completion_panel_note(obs)) and note not in auto_notes:
                 auto_notes.append(note)
             self._update_metrics_from_obs(obs);self._write_workspace(obs)
             info={'action':action,'frames':used,'auto_frames':auto_frames,'auto_notes':auto_notes,
@@ -3574,6 +3591,13 @@ class GameSession:
                         self._persist_completion_pending()
                 else:self._chapter_complete()
 
+    def append_map_goal(self, goal, expected_total):
+        with self.lock:
+            if not self.map_task or self.done or self.client is None or self.goals.stop_motion.is_set():
+                raise ValueError('当前没有进行中的地图任务')
+            self.map_task.append_goal(goal, expected_total)
+            self.cfg.map_task = self.map_task.spec
+
     def request_map_entry(self, sid, mode, reason):
         from .map_task import Map
         with self.lock:
@@ -3850,6 +3874,10 @@ class GameSession:
             self._save_chapter_plan()
 
     def _completion_panel_note(self, obs):
+        if (getattr(self, 'map_task', None) and not self.done
+                and (obs.get('scene') == 'AreaComplete' or (obs.get('level') or {}).get('completed'))):
+            return ('当前地图的结算由你操作，余下地图目标仍由主控核验。'
+                    '可用 act 按画面确认，或用空帧推进淡出，stop_on 可用 story_input 和 controllable。')
         if (self.cfg.cutscene_mode == 'agent' and self._pending_complete and not self.done
                 and self._at_chapter_menu(obs) and not self._at_chapter_select(obs)):
             if obs.get('saving'):
@@ -3864,6 +3892,8 @@ class GameSession:
         """当前章节通关：记下分段成绩；还有下一章就等进入下一章，否则本次运行完成。
         主控托管模式的最终章：先不结束，片尾在这次动作里走完（_finish_ending），走不完交给智能体。
         计划外地图（--allow-detour）的通关另记一条绕行成绩，不动分段成绩与计划（_detour_complete）。"""
+        if getattr(self, 'map_task', None):
+            return  # Only observed map-task facts can close a campaign task.
         if self._in_detour():
             if not self.done:
                 self._detour_complete()
@@ -3999,7 +4029,7 @@ class GameSession:
         level = obs.get('level') or {}
         return (self.cfg.cutscene_mode == 'auto' and (detour_enabled(self.cfg) or self._in_detour() or self._speedrun_menu_allowed())
                 and obs.get('scene') == 'Level'
-                and bool(level.get('paused') or obs.get('pauseMenu')) and not level.get('inCutscene')
+                and pause_blocks_story(obs) and not level.get('inCutscene')
                 and not level.get('skippingCutscene'))
 
     # ---- 计划章节的计时：每段会话（返回地图后重进、重启章节、游戏重启）的章节计时累加，计划外地图不算 ----
@@ -4184,6 +4214,8 @@ class GameSession:
 
         for _ in range(600):
             scene = obs.get('scene')
+            if obs.get('pauseHint'):
+                raise RuntimeError('地图提示仍打开，请先阅读并用确认键处理，再继续结算。')
             if final:
                 self.end_scene = scene
                 if self._summit_source(obs) and obs.get('saving') is False:

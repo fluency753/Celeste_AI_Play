@@ -65,10 +65,10 @@ internal sealed class ActionPolicy {
             // Completion and departure grants apply only to authenticated
             // return/save callbacks, never to an unknown operation. Other scenes retain normal menu controls.
             if (Engine.Scene is Level or IntroVignette && !Permissions.AllowsAll &&
-                    !ChapterResetGuard.IsSafe(item))
+                    !ChapterResetGuard.IsSafe(item) && !CampaignMods.IsPauseHintItem(item))
                 return new("chapter_reset_blocked", "menu.unknown_item", "menu_item",
-                    "Only authenticated native resume, retry, skip cutscene and cancel callbacks may be confirmed without all action permissions",
-                    "resume/retry/skip_cutscene/cancel", ChapterResetGuard.LabelOf(item));
+                    "Only recognized resume, retry, skip cutscene, cancel and in-game hint callbacks may be confirmed without all action permissions",
+                    "resume/retry/skip_cutscene/cancel/in-game hint", ChapterResetGuard.LabelOf(item));
             return null;
         }
         if (Permissions.Allows(action)) return null;

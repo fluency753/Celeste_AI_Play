@@ -209,6 +209,9 @@ class CodexCapacityTests(unittest.IsolatedAsyncioTestCase):
                     session.done_reason = '隔离验证完成'
 
             async def request(method, params, *, timeout=None):
+                if method == 'model/list':
+                    from calibration.model_catalog_test import model
+                    return {'data': [model('test')]}
                 if method == 'thread/start':
                     if environment == 'host':
                         return {'thread': {'id': 'same-thread'}, 'model': 'test', 'sandbox': {'type': 'dangerFullAccess'}}
@@ -525,12 +528,14 @@ class CodexCapacityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row['status'] for row in result['control_actions'] if row['kind'] == 'interrupt'], ['submitted'])
 
     async def test_budget_cutoff_interrupts_without_waiting_for_inflight_image(self):
-        delivery_order = []
+        delivery_order, audit = [], []
 
         async def act(runner, session, metrics, actions):
             actions.append(await runner._request('item/tool/call', {
                 'callId': 'image-at-cutoff', 'tool': 'celeste_act',
                 'arguments': {'inputs': ['1,R'], 'thought': '测试最后一次动作的观测'}}))
+            audit.extend(json.loads(line) for line in
+                         (runner.run_dir/'tool_deliveries.jsonl').read_text(encoding='utf-8').splitlines())
             runner.cfg.max_minutes = 0  # Also let the fixture stop if the expected steer never happened.
             await self.until(lambda: 'interrupt' in delivery_order)
 
@@ -552,6 +557,7 @@ class CodexCapacityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['steps'], [['1,R']])
         self.assertFalse(result['actions'][0]['success'], result['actions'][0])
         self.assertIn('图像送达未确认', '\n'.join(item['text'] for item in result['actions'][0]['contentItems']))
+        self.assertEqual((audit[-1]['event'], audit[-1]['reason']), ('observation_unconfirmed', 'wall_budget'))
         self.assertFalse(result['runner'].paused)
         self.assertEqual(result['shutdown'], 'release')
         self.assertEqual(delivery_order, ['interrupt', 'image cancelled'])
@@ -815,6 +821,9 @@ class CapacityRecordingLifecycleTests(unittest.IsolatedAsyncioTestCase):
             def create_rpc(directory, on_event, on_request, **options):
                 runners.append(on_event.__self__)
                 async def request(method, params, *, timeout=None):
+                    if method == 'model/list':
+                        from calibration.model_catalog_test import model
+                        return {'data': [model('test')]}
                     if method == 'thread/start':
                         return {'thread': {'id': 'retained-thread'}, 'model': 'test',
                                 'activePermissionProfile': {'id': params['permissions']}}

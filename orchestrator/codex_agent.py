@@ -75,10 +75,13 @@ class CodexRunner(ModelRecovery, SessionControls):
     def __init__(self, cfg, run_dir, session, metrics, container, study=None, *, game_server=None,
                  session_id=None, resume=False, resume_note=None, playback=None,
                  prepare_only=False, start_paused=False, chat_only=False, naming_only=False,
-                 include_task=True, announce_goal=True):
+                 include_task=True, announce_goal=True, refresh_login_on_start=True):
         self.cfg, self.run_dir, self.session, self.metrics = cfg, run_dir, session, metrics
         self.execution = execution_environment(cfg, engine='codex')
         self.container, self.study, self.game_server = container, study, game_server
+        # Keep the preparation start from KbStudy and count down on the clock shared by pauses.
+        self._study_deadline = (metrics.stage_elapsed() + study.deadline() - time.monotonic()
+                                if study is not None else None)
         self.session_id, self.resume, self.resume_note = session_id, resume, resume_note
         self.playback, self.prepare_only = playback, prepare_only
         self.chat_only = chat_only
@@ -93,6 +96,10 @@ class CodexRunner(ModelRecovery, SessionControls):
         self._budget_expired = False
         self._turn_start_sent = False
         self._observation_delivery_lock = asyncio.Lock()
+        self._model_catalog_lock = asyncio.Lock()
+        self._model_catalog_fault = False
+        self._starting_effort = None
+        self._run_exiting = False
         self.fatal = None
         self.model_waiting = False
         self.retain_on_model_failure = False
@@ -116,7 +123,7 @@ class CodexRunner(ModelRecovery, SessionControls):
         self.rpc = CodexRPC(run_dir / "codex-control", self._event, self._rpc_request, container=container,
                             before_start=self._start_native_gate, before_send=self._before_rpc_send,
                             environment={'MCP_PORT': str(cfg.mcp_port), 'CELESTE_NATIVE_TOKEN': self.native_token},
-                            placement=self.execution)
+                            placement=self.execution, refresh_login_on_start=refresh_login_on_start)
         self._events = None
         self._last_public = 0.0
         self._network_usage = None
@@ -432,10 +439,19 @@ class CodexRunner(ModelRecovery, SessionControls):
             else:
                 self._drop_receipt(receipt)
 
-    def _steerable(self, origin_turn):
+    def _steerable(self, origin_turn, *, allow_expired=False):
         return bool(origin_turn and self.turn_id == origin_turn and self.turn_active
                     and not self.turn_done.is_set() and not self.stop_requested and not self.pausing
-                    and not self._budget_expired)
+                    and (allow_expired or not self._budget_expired))
+
+    @staticmethod
+    def _steer_rejected_for_inactive_turn(exc, origin_turn):
+        # App-server can reject a stale turn before sending its turn/completed notification.
+        if not isinstance(exc, CodexRPCError) or not isinstance(exc.error, dict) or exc.error.get('code') != -32600:
+            return False
+        message = exc.error.get('message')
+        return isinstance(message, str) and (message == 'no active turn to steer'
+            or message.startswith(f'expected active turn id `{origin_turn}` but found `') and message.endswith('`'))
 
     async def _steer_receipt(self, origin_turn, items, receipt):
         if not self._steerable(origin_turn):
@@ -631,8 +647,13 @@ class CodexRunner(ModelRecovery, SessionControls):
                         if reason := request_void():
                             raise ValueError(reason)
                         dispatched = True
+                        required_observation_epoch = (
+                            getattr(self.session, 'reload_epoch', 0)
+                            if name == 'celeste_observe' and getattr(self.session, 'reload_observation_required', False)
+                            else None)
                         result = await self._call_game(name, args, request_void, ident)
-                        return await self._game_response(result, name, ident, origin_turn)
+                        return await self._game_response(result, name, ident, origin_turn,
+                                                         required_observation_epoch=required_observation_epoch)
                 else:
                     dispatched = True
                     result = await self._call_game(name, args, request_void, ident)
@@ -709,7 +730,7 @@ class CodexRunner(ModelRecovery, SessionControls):
                 '不需要重复任何游戏操作。'}], 'success': False}, origin_turn)
         return await self._notes_response({'contentItems': [{'type': 'inputText', 'text': '文件结果已提交到同轮输入。'}], 'success': True}, origin_turn)
 
-    async def _game_response(self, result, tool, call_id, origin_turn):
+    async def _game_response(self, result, tool, call_id, origin_turn, *, required_observation_epoch=None):
         """Code-mode may stringify any tool value: images must never enter that value."""
         content, attachments = [], []
         for block in result.content:
@@ -717,43 +738,59 @@ class CodexRunner(ModelRecovery, SessionControls):
             if data['type']=='text':content.append({'type':'inputText','text':data['text']})
             elif data['type']=='image':
                 source = (data.get('_meta') or {}).get('celeste') or {'role': 'observation'}
-                self._audit_delivery('observation_image', tool=tool, call_id=str(call_id), source=source)
+                self._audit_delivery('observation_image', tool=tool, call_id=str(call_id), turn=origin_turn,
+                                     source=source)
                 label = json.dumps(source, ensure_ascii=False, separators=(',', ':'))
                 attachments.extend([
                     {'type': 'text', 'text': f'【{tool} 图像】' + label},
                     {'type': 'image', 'url': f"data:{data['mimeType']};base64,{data['data']}"}])
-        if attachments:
-            def budget_cutoff(message, error=None):
-                self._audit_delivery('observation_unconfirmed' if error else 'observation_cancelled',
-                                     tool=tool, call_id=str(call_id), reason='wall_budget',
-                                     **({'error': str(error)} if error else {}))
-                content.append({'type': 'inputText', 'text': message + '。正文中的游戏执行结果仍有效，勿重复已执行动作。'})
-                return {'contentItems': content, 'success': False}
-
+        if attachments or required_observation_epoch is not None:
             async with self._observation_delivery_lock:
-                if self.wall_budget_expired():
-                    return budget_cutoff('现实时间预算已用完，未提交图像')
-                try:
-                    if (not origin_turn or self.turn_id != origin_turn or not self.turn_active
-                            or self.turn_done.is_set() or self.paused or self.pausing or self.stop_requested):
-                        raise RuntimeError('原轮次已停止或试玩已暂停')
-                    response = await self.rpc.request('turn/steer', {'threadId': self.session_id,
-                        'expectedTurnId': origin_turn, 'input': attachments}, timeout=15)
-                    if not isinstance(response, dict) or response.get('turnId') != origin_turn:
-                        raise RuntimeError('图像交付未确认原轮次')
-                    self._audit_delivery('observation_queued', tool=tool, call_id=str(call_id),
-                                         images=sum(item['type'] == 'image' for item in attachments))
-                except (RuntimeError, OSError, TimeoutError) as exc:
-                    if self.wall_budget_expired():
-                        return budget_cutoff('现实时间预算已用完，图像送达未确认', exc)
-                    self._audit_delivery('observation_unconfirmed', tool=tool, call_id=str(call_id), error=str(exc))
+                cutoff = self.wall_budget_expired()
+                cancelled = cutoff or self.paused or not self._steerable(origin_turn)
+                delivery_error = None
+                if attachments and not cancelled:
+                    try:
+                        response = await self.rpc.request('turn/steer', {'threadId': self.session_id,
+                            'expectedTurnId': origin_turn, 'input': attachments}, timeout=15)
+                        if not isinstance(response, dict) or response.get('turnId') != origin_turn:
+                            raise RuntimeError('图像交付未确认原轮次')
+                    except (RuntimeError, OSError, TimeoutError) as exc:
+                        delivery_error = exc
+                        cancelled = self._steer_rejected_for_inactive_turn(exc, origin_turn)
+                    # The budget interrupt does not wait for this delivery: it may have ended the turn meanwhile.
+                    cancelled = cancelled or self.paused or not self._steerable(origin_turn, allow_expired=True)
+                if cancelled:
+                    expired = cutoff or self.wall_budget_expired()
+                    # The tool history marks only an image already on its way at the cutoff as unconfirmed.
+                    self._audit_delivery('observation_unconfirmed' if expired and delivery_error else 'observation_cancelled',
+                                         tool=tool, call_id=str(call_id), turn=origin_turn,
+                                         reason='wall_budget' if expired else 'turn_unavailable',
+                                         **({'error': str(delivery_error)} if delivery_error else {}))
+                    if (required_observation_epoch is not None
+                            and required_observation_epoch == getattr(self.session, 'reload_epoch', 0)):
+                        self.session.reload_observation_required = True
+                    subject = '图像' if attachments else '观测'
+                    notice = (f'现实时间预算已用完，未提交{subject}。' if cutoff
+                              else f'现实时间预算已用完，{subject}送达未确认。' if expired
+                              else f'原轮次已结束或试玩已暂停，{subject}未确认送达。')
+                    content.append({'type': 'inputText', 'text':
+                        notice + '正文中的游戏执行结果仍有效，勿重复已执行动作。'})
+                    return {'contentItems': content, 'success': False}
+                if delivery_error is not None:
+                    self._audit_delivery('observation_unconfirmed', tool=tool, call_id=str(call_id), turn=origin_turn,
+                                         error=str(delivery_error))
                     if tool == 'celeste_observe' and getattr(self.session, 'reload_epoch', 0):
                         self.session.reload_observation_required = True
-                    self._agent_pause('观测图像交付失败', kind='error', category='observation_delivery', error=exc)
+                    self._agent_pause('观测图像交付失败', kind='error', category='observation_delivery', error=delivery_error)
                     content.append({'type': 'inputText', 'text':
-                        '图像交付失败：' + str(exc) + '。上面的游戏执行结果仍有效，勿重复已执行动作；'
+                        '图像交付失败：' + str(delivery_error) + '。上面的游戏执行结果仍有效，勿重复已执行动作；'
                         '试玩保持暂停，请结束本轮并等待处理。恢复后重新observe，不沿用旧图。'})
                     return await self._notes_response({'contentItems': content, 'success': False}, origin_turn)
+                if attachments:
+                    self._audit_delivery('observation_queued', tool=tool, call_id=str(call_id), turn=origin_turn,
+                                         images=sum(item['type'] == 'image' for item in attachments))
+        if attachments:
             content.append({'type': 'inputText', 'text': '图像已提交到同轮输入。'})
         return await self._notes_response({'contentItems':content,'success':not result.is_error}, origin_turn)
 
@@ -769,10 +806,13 @@ class CodexRunner(ModelRecovery, SessionControls):
         # 单独的准备会话、存档命名与唤起的聊天从这次会话开始算。
         return self.cfg.budget_seconds - self._elapsed(started)
 
+    def _budget_exhausted(self, started):
+        return not self._model_catalog_fault and self._budget_remaining(started) <= 0
+
     def _open_play_at_study_deadline(self):
         """试玩里的准备阶段到了上限：开放游戏工具并开始计现实用时（与 Claude 执行器相同）。"""
-        if (self.study is None or self.prepare_only or not self._has_play_budget() or self.metrics.playing
-                or time.monotonic() < self.study.deadline()):
+        if (self.study is None or self.paused or not self._has_play_budget() or self.metrics.playing
+                or self.metrics.stage_elapsed() < self._study_deadline):
             return
         self.study.force_open()
         self.metrics.start_play()
@@ -810,9 +850,114 @@ class CodexRunner(ModelRecovery, SessionControls):
             self._audit_delivery('token_change_queued', turn=origin_turn)
 
     async def _validate_effort(self, value):
-        from .model_catalog import resolve_selection
-        _, effort = await asyncio.to_thread(resolve_selection, self.metrics.state.model, value)
-        return effort
+        from .model_catalog import resolve_effort
+        return resolve_effort(await self._read_runtime_model(), value)
+
+    async def _read_runtime_model(self, *, recover=False):
+        from .model_catalog import read_models, RuntimeModelCatalogError
+        from .model_profile import hud_fields
+
+        async with self._model_catalog_lock:
+            if self._model_catalog_fault and not recover:
+                raise RuntimeModelCatalogError(self.metrics.state.model_catalog_error + '。试玩已暂停。')
+            model = self.metrics.state.model
+            try:
+                catalog = await read_models(self.rpc, include_hidden=True)
+                selected = next((row for row in catalog['models'] if row['id'] == model), None)
+                if selected is None:
+                    raise ValueError(f'目录缺少正在使用的模型 {model} 或其推理档位')
+                if self._has_play_budget() and not recover:
+                    current = self.metrics.state.effort
+                    if current not in selected['efforts']:
+                        raise ValueError(f'目录缺少当前正在使用的推理档位 {current}')
+                    if self._starting_effort is not None and self._starting_effort not in selected['efforts']:
+                        raise ValueError(f'目录缺少正在启动轮次的推理档位 {self._starting_effort}')
+            except (RuntimeError, OSError, ValueError) as exc:
+                detail = str(exc).strip().partition('\n')[0] or type(exc).__name__
+                reason = f'当前会话的模型目录异常（{model}）。{detail}'
+                if reason != self.metrics.state.model_catalog_error:
+                    print(f'[codex] {reason}', flush=True)
+                self.runtime_efforts = []
+                self.metrics.update(effort_levels=None, model_catalog_error=reason)
+                if self._has_play_budget() and not self._model_catalog_fault:
+                    self._model_catalog_fault = True
+                    self.paused = True  # Close the input gate before draining an accepted action.
+                    self._hold_play_time('paused')
+                    async with self.action_lock:
+                        self._agent_pause(reason, kind=None)
+                        try:
+                            self._publish_control_state()
+                        except (OSError, sqlite3.Error) as error:
+                            print(f'[codex] 暂停状态暂未写入控制台：{error}', flush=True)
+                        self._failure_callback(reason, category='model_catalog', error=exc)
+                raise RuntimeModelCatalogError(reason + ('。试玩已暂停。' if self._model_catalog_fault else '')) from exc
+            self.runtime_efforts = selected['efforts']
+            if not recover:
+                self._reconcile_runtime_effort(selected)
+            self.metrics.update(**hud_fields(self.cfg, model, selected['label']),
+                                effort_levels=self.runtime_efforts,
+                                model_catalog_error=self.metrics.state.model_catalog_error if recover else '')
+            return selected
+
+    def _reconcile_runtime_effort(self, selected):
+        from .model_catalog import resolve_effort
+
+        def supported(value):
+            if value is not None:
+                try:
+                    return resolve_effort(selected, value)
+                except ValueError:
+                    return None
+            return None
+
+        manual = supported(self.manual_effort)
+        if self.manual_effort != manual:
+            if manual is None:
+                print(f'[codex] 当前模型已无手动档位 {self.manual_effort}，恢复自动调整。', flush=True)
+            self.manual_effort = manual
+            if self.control:
+                self.control.set_effort(manual)
+        current, pending = self.metrics.state.effort, self.metrics.state.effort_pending
+        target = manual or supported(pending)
+        if target is None and current not in self.runtime_efforts:
+            target = selected['default_effort']
+            print(f'[codex] 当前模型已无档位 {current}，下轮采用目录默认档位 {target}。', flush=True)
+        if target == current:
+            target = None
+        if pending != target:
+            self.metrics.request_effort(target, '按当前模型目录重新核对待生效档位')
+
+    async def _resume_control(self, row):
+        if self._model_catalog_fault:
+            selected = await self._read_runtime_model(recover=True)
+            draining_turn = self.turn_active
+            # Wait for a dispatched start to identify its turn, then finish that
+            # turn before reopening input and starting a new timing group.
+            try:
+                async with asyncio.timeout(15):
+                    while self.turn_active and self.turn_id is None:
+                        await asyncio.sleep(.05)
+                    await self._interrupt_user()
+                    while self.turn_active:
+                        await asyncio.sleep(.05)
+            except (RuntimeError, OSError) as exc:
+                if self.turn_active:
+                    reason = f'模型目录已恢复，当前轮次未能结束。{exc or type(exc).__name__}'
+                    self.metrics.update(model_catalog_error=reason)
+                    raise ValueError(reason) from exc
+            if self._run_exiting or self.stop_requested or self.rpc.reader.done():
+                raise ValueError('当前 App Server 正在结束，继续前须接回原运行。')
+            if draining_turn:
+                selected = await self._read_runtime_model(recover=True)
+                if self._run_exiting or self.stop_requested or self.rpc.reader.done():
+                    raise ValueError('当前 App Server 正在结束，继续前须接回原运行。')
+            self._reconcile_runtime_effort(selected)
+            self._model_catalog_fault = False
+            self.metrics.update(model_catalog_error='')
+        await super()._resume_control(row)
+
+    def _can_steer_controls(self):
+        return not self._model_catalog_fault
 
     async def _interrupt_user(self):
         if self.turn_active and self.turn_id and not self.turn_done.is_set():
@@ -1084,18 +1229,6 @@ class CodexRunner(ModelRecovery, SessionControls):
         pending_effort = canonical_codex_effort(resolved_model, self.metrics.state.effort_pending)
         self.metrics.update(model=resolved_model, effort=current_effort,
                             effort_pending=pending_effort if pending_effort != current_effort else None)
-        # Live controls must not use the catalog currently being browsed for
-        # a different, new conversation in the HUD.
-        catalog_label = None
-        if self.control:
-            from .model_catalog import load_models
-            try:
-                catalog = await asyncio.to_thread(load_models)
-                selected = next((m for m in catalog['models'] if m['id'] == result['model']), {})
-                self.runtime_efforts = selected.get('efforts') or []
-                catalog_label = selected.get('label')
-            except (RuntimeError, OSError, ValueError, TimeoutError):
-                self.runtime_efforts = []
         # 模型档案给 HUD：configs/codex.json 的显示名与上下文上限，没写显示名时用模型目录的
         from .model_profile import hud_fields, profile_state
         resolved_profile = profile_state(self.cfg, resolved_model=result['model'])
@@ -1112,8 +1245,7 @@ class CodexRunner(ModelRecovery, SessionControls):
                 raise CodexLoginRequired(self.container)
             from .prompt_guide import publish_guide
             publish_guide(self.cfg, guide=guide)
-        self.metrics.update(**hud_fields(self.cfg, result['model'], catalog_label),
-                            effort_levels=list(getattr(self, 'runtime_efforts', None) or []) or None)
+        self.metrics.update(**hud_fields(self.cfg, resolved_model))
         if self.manual_effort and self.manual_effort != self.metrics.state.effort:
             self.metrics.request_effort(self.manual_effort,'恢复用户的手动推理强度设置')
         (self.run_dir / "codex_session.json").write_text(json.dumps({
@@ -1159,6 +1291,7 @@ class CodexRunner(ModelRecovery, SessionControls):
                 self.metrics.track_wall_budget(self._play_budget_remaining)
                 if self._play_budget_remaining() <= 0:
                     return "现实时间预算用完"
+            from .model_catalog import RuntimeModelCatalogError
             await self.claim_thread()
             self.persist_thread_state()
             if self.control:
@@ -1168,26 +1301,30 @@ class CodexRunner(ModelRecovery, SessionControls):
                     self.metrics.update(status="chat_idle" if self.chat_only else "paused")
                 self.control_task = asyncio.create_task(self._controls())
                 self.heartbeat_task = asyncio.create_task(self._heartbeat())
+                try:
+                    await self._read_runtime_model()
+                except ValueError:
+                    pass  # The catalog check has already published and, in play, paused the run.
             self._start_token_worker()
             message = self._first_prompt()
             opening = not self.chat_only
             retry_rows, retry_input = [], False
             while True:
                 self._open_play_at_study_deadline()
-                if self._budget_remaining(started) <= 0:
+                if self._budget_exhausted(started):
                     self._stop_budget_clock()
                     break
                 if self.stop_requested:
                     return await self._stopped_reason()
                 if self.session is not None and self.session.done:
                     return self.session.done_reason
-                while self.paused and not self.pending_messages:
+                while self._model_catalog_fault or (self.paused and not self.pending_messages):
                     if self.session is not None and self.session.done:
                         return self.session.done_reason
                     if self.stop_requested:
                         return await self._stopped_reason()
                     if self.rpc.reader.done():
-                        raise ConnectionError(self._rpc_disconnect_message("暂停期间 Codex app-server 已断开"))
+                        raise ConnectionError(self._rpc_disconnect_message('暂停期间 Codex app-server 已断开'))
                     if self.control_task.done():
                         self.control_task.result()
                         raise RuntimeError("用户控制通道已停止")
@@ -1197,7 +1334,7 @@ class CodexRunner(ModelRecovery, SessionControls):
                     return await self._stopped_reason()
                 if self.session is not None and self.session.done:
                     return self.session.done_reason
-                if self._budget_remaining(started) <= 0:
+                if self._budget_exhausted(started):
                     self._stop_budget_clock()
                     break
                 fresh = list(self.pending_messages)
@@ -1221,6 +1358,7 @@ class CodexRunner(ModelRecovery, SessionControls):
                 self._begin_model_turn(fast=self.turn_fast, service_tier=tier, effort=effort, runtime="codex")
                 offered_notes = self._fresh_notes()
                 turn_input = message + ('\n\n' + '\n'.join(text for _, text in offered_notes) if offered_notes else '')
+                self._starting_effort = effort
                 try:
                     response = await self._request_turn_start({"threadId": self.session_id, "effort": effort,
                         "serviceTierForTurn": tier,
@@ -1238,6 +1376,20 @@ class CodexRunner(ModelRecovery, SessionControls):
                         raise TimeoutError('预算已用完，未收到 Codex 轮次启动确认。主控将收尾专用进程。') from error
                     raise
                 except RuntimeError as exc:
+                    if (self._has_play_budget() and not self._model_catalog_fault
+                            and isinstance(exc, CodexRPCError) and isinstance(exc.error, dict)
+                            and exc.error.get('code') == -32602
+                            and not (requires_login(exc) or is_usage_limit(exc))):
+                        try:
+                            await self._read_runtime_model()
+                        except RuntimeModelCatalogError:
+                            pass  # The rejected request did not accept inputs; the catalog owns the pause.
+                    self._starting_effort = None
+                    if self._model_catalog_fault and not (requires_login(exc) or is_usage_limit(exc)):
+                        self._end_model_turn()
+                        self.turn_active, self.turn_id = False, None
+                        retry_rows, retry_input = assigned, True
+                        continue
                     if is_usage_limit(exc) and self.control:
                         self._hold_model_failure()
                         for row in assigned:
@@ -1261,6 +1413,7 @@ class CodexRunner(ModelRecovery, SessionControls):
                     self._hold_model_failure()
                     raise RuntimeError('Codex 轮次启动事件与回执不一致，已保留原试玩现场。')
                 self.turn_id = acknowledged_turn
+                self._starting_effort = None
                 opening = False
                 retry_rows, retry_input = [], False
                 self.note_reminders.acknowledge(offered_notes)
@@ -1272,7 +1425,7 @@ class CodexRunner(ModelRecovery, SessionControls):
                     if self.stop_requested:
                         return await self._stopped_reason()
                     self._open_play_at_study_deadline()
-                    if self._budget_remaining(started) <= 0:
+                    if self._budget_exhausted(started):
                         self._stop_budget_clock()
                         if not self.turn_done.is_set():
                             await self._confirm_budget_interrupt()
@@ -1296,8 +1449,11 @@ class CodexRunner(ModelRecovery, SessionControls):
                     raise RuntimeError(self.fatal)
                 interrupted = self.turn_result.get("status") == "interrupted" and self.user_interrupted
                 self.user_interrupted = False
+                error = self.turn_result.get('error')
+                if self._model_catalog_fault and not (requires_login(error) or is_usage_limit(error)):
+                    message = self._continue_turn_prompt(f'继续准备，用 {self._reader_name()} 分页读取尚未读完的资料。')
+                    continue
                 if self.turn_result.get("status") != "completed" and not interrupted:
-                    error = self.turn_result.get('error')
                     if requires_login(error):
                         raise CodexLoginRequired(self.container)
                     if is_model_unavailable(error):
@@ -1321,9 +1477,15 @@ class CodexRunner(ModelRecovery, SessionControls):
         except (ConnectionError, TimeoutError):
             # Without an acknowledgement the turn might already have run tools.
             # Retain ownership for explicit recovery, never resend blindly.
+            self._run_exiting = True
             self._hold_model_failure()
+            async with self._model_catalog_lock:
+                pass  # Publish a concurrent catalog pause before shutting down its control task.
             raise
         except RuntimeError as exc:
+            self._run_exiting = True
+            async with self._model_catalog_lock:
+                pass  # A terminal model response can race the catalog's pause callback.
             if is_usage_limit(exc):
                 reason = 'Codex 账号额度用完'
                 if self.session is not None and not (self.chat_only or self.prepare_only):
@@ -1367,6 +1529,9 @@ class CodexRunner(ModelRecovery, SessionControls):
         finally:
             primary = sys.exception()
             self.turn_active = False
+            if primary is not None and self._model_catalog_fault:
+                self._run_exiting = True
+                self._hold_model_failure()
             cleanup_errors = []
             try:
                 self.metrics.finish_wall_budget()

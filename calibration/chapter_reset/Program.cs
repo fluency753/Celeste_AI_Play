@@ -1,9 +1,12 @@
 using System.Reflection;
+using System.IO.Compression;
 using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
 using Celeste;
+using Celeste.Mod;
 using CelesteAI.Bridge;
 using Monocle;
+using Mono.Cecil.Cil;
 using MonoMod.RuntimeDetour;
 using MonoMod.Cil;
 using Bridge = CelesteAI.Bridge.Bridge;
@@ -192,6 +195,294 @@ foreach (string safe in new[] { "menu_pause_resume", "menu_pause_retry", "menu_p
     Feed("C"); menu.orig_Update();
     Check(pressed == before + 1 && confirmed == pressed && job.StopReason == null, "Safe confirmation blocked: " + safe);
 }
+var nativePause = typeof(Level).GetMethod("orig_Pause", flags)!;
+var registerRetry = (ILContext.Manipulator)typeof(Hooks).GetMethod("ILRetryRegistration", flags)!
+    .CreateDelegate(typeof(ILContext.Manipulator));
+var retryMethod = nativeCallbacks["menu_pause_retry"].Method;
+var previousSaveForRetry = SaveData.Instance;
+var previousAreasForRetry = AreaData.Areas;
+AreaData.Areas = new() { new AreaData { ID = 0, SID = "test/retry" } };
+SaveData.Instance = (SaveData)RuntimeHelpers.GetUninitializedObject(typeof(SaveData));
+typeof(SaveData).GetField("_cached_Areas_Safe", flags)!.SetValue(SaveData.Instance, new List<AreaStats> { new(0) });
+TextMenu PauseWithRetry(bool canRetry = true) {
+    var level = Level();
+    level.CanRetry = canRetry;
+    Scene(level);
+    nativePause.Invoke(level, new object[] { 0, false, false });
+    var menu = level.Entities.ToAdd.OfType<TextMenu>().Single();
+    menu.Focused = true;
+    menu.AutoScroll = false;
+    return menu;
+}
+int RetryIndex(TextMenu menu) => menu.Items.FindIndex(item => item is TextMenu.Button button && button.Label == "menu_pause_retry");
+void ConfirmRetry(TextMenu menu, bool allowed, string context, bool direction = false) {
+    Feed("");
+    menu.Selection = RetryIndex(menu) - (direction ? 1 : 0);
+    var job = Job(permissions: new(true, true, false));
+    int before = pressed;
+    Feed(direction ? "D,C" : "C");
+    menu.orig_Update();
+    Check(pressed == before + (allowed ? 1 : 0) && (job.StopReason == null) == allowed, context);
+}
+var decoratorCalls = new List<int>();
+ILContext.Manipulator DecorateRetry(Func<Action, Action> wrap) => il => {
+    var cursor = new ILCursor(il);
+    Check(cursor.TryGotoNext(MoveType.After,
+        ins => ins.OpCode == OpCodes.Ldftn && ins.Operand is Mono.Cecil.MethodReference method && method.Name == retryMethod.Name,
+        ins => ins.MatchNewobj<Action>()), "Test decorator could not locate the native Retry callback");
+    cursor.EmitDelegate(wrap);
+};
+ILContext.Manipulator TraceRetry(int id) => DecorateRetry(native => () => {
+    if (id > 0) decoratorCalls.Add(id);
+    native();
+});
+foreach (bool registerFirst in new[] { true, false }) {
+    using var first = new ILHook(nativePause, registerFirst ? registerRetry : TraceRetry(1));
+    using var second = new ILHook(nativePause, TraceRetry(2));
+    using var third = new ILHook(nativePause, registerFirst ? TraceRetry(1) : registerRetry);
+    var menu = PauseWithRetry();
+    decoratorCalls.Clear();
+    ConfirmRetry(menu, true, "Two decorated callbacks blocked at the real native Retry item", direction: true);
+    Check(decoratorCalls.Order().SequenceEqual(new[] { 1, 2 }), "Stacked Mod decorators must both execute exactly once");
+
+    menu = PauseWithRetry();
+    Action recorded = menu.Items[RetryIndex(menu)].OnPressed;
+    menu.Items[RetryIndex(menu)].OnPressed += () => throw new Exception("Late appended callback executed");
+    ConfirmRetry(menu, false, "A changed delegate retained the original item's retry identity");
+    menu.Items[RetryIndex(menu)].OnPressed = () => throw new Exception("Late replacement executed");
+    ConfirmRetry(menu, false, "A replaced delegate inherited the original item's retry identity");
+    var fake = Menu("menu_pause_retry");
+    fake.Items[0].OnPressed = recorded;
+    ConfirmRetry(fake, false, "A different item borrowed the original item's retry identity");
+
+    menu = PauseWithRetry();
+    ((Level)Engine.Scene).Session = (Session)RuntimeHelpers.GetUninitializedObject(typeof(Session));
+    ConfirmRetry(menu, false, "Retry button retained authority after its level's Session changed");
+    menu = PauseWithRetry();
+    Scene(Level(((Level)Engine.Scene).Session));
+    ConfirmRetry(menu, false, "Retry button retained authority in a different Level with the same Session");
+    menu = PauseWithRetry(canRetry: false);
+    Check(menu.Items[RetryIndex(menu)].Disabled, "Game-disabled Retry changed state");
+}
+using (var registration = new ILHook(nativePause, registerRetry)) {
+    using (var replacement = new ILHook(nativePause, DecorateRetry(_ => () => throw new Exception("Replacement ran"))))
+        ConfirmRetry(PauseWithRetry(), false, "A Mod replaced the native Retry before Pressed");
+
+    Scene(Level());
+    var foreign = NativeCallback("menu_pause_retry");
+    using (var replacement = new ILHook(nativePause, DecorateRetry(_ => () => foreign())))
+        ConfirmRetry(PauseWithRetry(), false, "A Mod supplied a Retry continuation for another menu");
+
+    static Action Compose(Action first, Action second) => () => { first(); second(); };
+    using (var additional = new ILHook(nativePause, DecorateRetry(native => Compose(native, foreign))))
+        ConfirmRetry(PauseWithRetry(), false, "A decorator with two captured continuations was not rejected");
+
+    using (var retained = new ILHook(nativePause, DecorateRetry(native => () => GC.KeepAlive(native))))
+        ConfirmRetry(PauseWithRetry(), false, "Retaining the original delegate without forwarding gained Retry identity");
+    using (var repeated = new ILHook(nativePause, DecorateRetry(native => () => { native(); native(); })))
+        ConfirmRetry(PauseWithRetry(), false, "A decorator with two native Retry calls was not rejected");
+    var otherReceiver = new RetryReceiver(() => throw new Exception("Unverified receiver ran"));
+    using (var swapped = new ILHook(nativePause, DecorateRetry(native => new RetryReceiver(native, otherReceiver).Invoke)))
+        ConfirmRetry(PauseWithRetry(), false, "A decorator called the continuation field of another receiver");
+    using (var merged = new ILHook(nativePause, DecorateRetry(native => new RetryReceiver(native, otherReceiver).InvokeMerged)))
+        ConfirmRetry(PauseWithRetry(), false, "A branch supplied another receiver to the continuation field read");
+    bool skipForwarding = true;
+    using (var skipped = new ILHook(nativePause, DecorateRetry(native => () => { if (!skipForwarding) native(); })))
+        ConfirmRetry(PauseWithRetry(), false, "A decorator allowed a normal return without invoking Retry");
+    int repeatForwarding = 2;
+    using (var looped = new ILHook(nativePause, DecorateRetry(native => () => {
+        for (int i = 0; i < repeatForwarding; i++) native();
+    })))
+        ConfirmRetry(PauseWithRetry(), false, "A decorator reached the same forwarding call twice through a loop");
+    using (var mutated = new ILHook(nativePause, DecorateRetry(native => new MutatingRetryReceiver(native).Invoke)))
+        ConfirmRetry(PauseWithRetry(), false, "A decorator reassigned its captured callback before forwarding");
+    var valueReplacement = new ValueRetryReceiver(() => throw new Exception("Replacement value receiver ran"));
+    using (var boxed = new ILHook(nativePause, DecorateRetry(native => new ValueRetryReceiver(native, [valueReplacement]).Invoke)))
+        ConfirmRetry(PauseWithRetry(), false, "A value-type decorator replaced its receiver before forwarding");
+
+    Action? originalRetry = null;
+    using var captured = new ILHook(nativePause, DecorateRetry(native => {
+        originalRetry = native;
+        return () => native();
+    }));
+    var rebound = PauseWithRetry();
+    object ownerTarget = originalRetry!.Target!;
+    var binding = nativeCallbacks["menu_pause_retry"].Binding;
+    var ownerFields = (FieldInfo[])binding.GetType().GetProperty("Owner")!.GetValue(binding)!;
+    foreach (var field in ownerFields.SkipLast(1)) ownerTarget = field.GetValue(ownerTarget)!;
+    ownerFields[^1].SetValue(ownerTarget, Level(((Level)Engine.Scene).Session));
+    ConfirmRetry(rebound, false, "A wrapper retained Retry identity after its original native callback was rebound");
+}
+Console.WriteLine("PASS: real native pause menus retain two stacked retry decorators in both hook orders, with exact item, delegate, Level and Session");
+
+if (args.Length > 1 && args[1] != "--sj-hint") {
+    using var zip = ZipFile.OpenRead(args[1]);
+    using var source = zip.GetEntry("dll/VivHelper.dll")!.Open();
+    using var dll = new MemoryStream();
+    source.CopyTo(dll);
+    dll.Position = 0;
+    var assembly = AssemblyLoadContext.Default.LoadFromStream(dll);
+    var moduleType = assembly.GetType("VivHelper.VivHelperModule", throwOnError: true)!;
+    var module = (EverestModule)RuntimeHelpers.GetUninitializedObject(moduleType);
+    var session = RuntimeHelpers.GetUninitializedObject(assembly.GetType("VivHelper.VivHelperModuleSession", throwOnError: true)!);
+    typeof(EverestModule).GetProperty("_Session", flags)!.SetValue(module, session);
+    moduleType.GetField("Instance", flags)!.SetValue(null, module);
+    var modHook = (ILContext.Manipulator)assembly.GetType("VivHelper.Entities.SpawnPointHooks", throwOnError: true)!
+        .GetMethod("Level_OrigPauseHook", flags)!.CreateDelegate(typeof(ILContext.Manipulator));
+    using var viv = new ILHook(nativePause, modHook);
+    ConfirmRetry(PauseWithRetry(), false, "The real VivHelper hook should reproduce the unregistered retry misclassification");
+    using var registration = new ILHook(nativePause, registerRetry);
+    ConfirmRetry(PauseWithRetry(), true, "The installed VivHelper IL hook blocked the real Retry menu");
+    Check((bool)session.GetType().GetProperty("PausedRetryCheck", flags)!.GetValue(session)!,
+        "The installed VivHelper callback did not retain its pre-retry effect");
+    Console.WriteLine("PASS: installed VivHelper IL hook retains its flag and executes the native Retry callback");
+}
+int sjHintIndex = Array.IndexOf(args, "--sj-hint");
+if (sjHintIndex >= 0) {
+    using var pauseAudio = new Hook(typeof(Audio).GetMethod("CreateSnapshot", new[] { typeof(string), typeof(bool) })!,
+        (Func<string, bool, FMOD.Studio.EventInstance>)((_, _) => null!));
+    var assembly = AssemblyLoadContext.Default.LoadFromAssemblyPath(Path.GetFullPath(args[sjHintIndex + 1]));
+    var module = (EverestModule)RuntimeHelpers.GetUninitializedObject(
+        assembly.GetType("Celeste.Mod.StrawberryJam2021.StrawberryJam2021Module", throwOnError: true)!);
+    module.Metadata = new EverestModuleMetadata { Name = "StrawberryJam2021", Version = new(1, 0, 13) };
+    var modules = (List<EverestModule>)typeof(Everest).GetField("_Modules", flags)!.GetValue(null)!;
+    var controllerType = assembly.GetType("Celeste.Mod.StrawberryJam2021.Entities.HintController", throwOnError: true)!;
+    var addHint = (Everest.Events.Level.CreatePauseMenuButtonsHandler)controllerType
+        .GetMethod("Level_OnCreatePauseMenuButtons", flags)!.CreateDelegate(typeof(Everest.Events.Level.CreatePauseMenuButtonsHandler));
+    string hintKey = "StrawberryJam2021_Menu_Hint".ToUpperInvariant();
+    Dialog.Language.Cleaned[hintKey] = Dialog.Language.Dialog[hintKey] = "提示";
+    typeof(Tracker).GetProperty("TrackedComponentTypes", flags)!.SetValue(null, new Dictionary<Type, List<Type>>());
+    var level = Level();
+    typeof(Session).GetField("Flags", flags)!.SetValue(level.Session, new HashSet<string>());
+    level.Session.Level = "hint-test";
+    level.CanRetry = true;
+    Scene(level);
+    var sceneProperty = typeof(Entity).GetProperty("Scene", flags)!;
+    void AddHintFixtureEntity(Entity entity) {
+        sceneProperty.SetValue(entity, level);
+        level.Entities.entities.Add(entity);
+        level.Entities.current.Add(entity);
+    }
+    TextMenu OpenHintTestMenu() {
+        level.Pause();
+        var current = level.Entities.ToAdd.OfType<TextMenu>().Last();
+        level.Entities.toAdd.Remove(current);
+        AddHintFixtureEntity(current);
+        current.Focused = true;
+        current.AutoScroll = false;
+        return current;
+    }
+    modules.Add(module);
+    Everest.Events.Level.OnCreatePauseMenuButtons += addHint;
+    try {
+        var noHint = OpenHintTestMenu();
+        Check(!noHint.Items.OfType<TextMenu.Button>().Any(item => item.Label == "提示"), "A room without a HintController gained a hint");
+        level.Entities.entities.Remove(noHint);
+        level.Entities.current.Remove(noHint);
+        var data = new EntityData { Values = new() { ["dialogId1"] = "fixture_hint_dialog", ["singleUse1"] = true } };
+        var controller = (Entity)Activator.CreateInstance(controllerType, data, Microsoft.Xna.Framework.Vector2.Zero)!;
+        AddHintFixtureEntity(controller);
+        var menu = OpenHintTestMenu();
+        var item = menu.Items.OfType<TextMenu.Button>().Single(button => button.Label == "提示");
+        var policy = new ActionPolicy(new(), settingsMenus: false);
+        Check(policy.CheckMenu(item) == null, "Actual Strawberry Jam hint was blocked without reset permissions");
+        Check(policy.CheckMenu(new TextMenu.Button("提示") { Container = menu, OnPressed = () => { } })?.RuleId == "menu.unknown_item",
+            "Localized text alone granted the hint role");
+        var original = item.OnPressed;
+        item.OnPressed += () => throw new Exception("Unexpected extra menu callback");
+        Check(policy.CheckMenu(item)?.RuleId == "menu.unknown_item", "Extra callback retained the hint role");
+        item.OnPressed = original;
+        Action cancel = menu.OnCancel;
+        Action otherCancel = () => throw new Exception("Unrelated cancellation ran while opening a hint");
+        foreach (var altered in new[] { otherCancel, cancel + otherCancel }) {
+            menu.OnCancel = altered;
+            Feed("");
+            menu.Selection = menu.Items.IndexOf(item);
+            var blockedHint = Job();
+            Feed("C");
+            menu.orig_Update();
+            Check(blockedHint.StopReason == "chapter_reset_blocked" && level.PauseMainMenuOpen,
+                "A changed cancellation callback inherited the hint permission");
+        }
+        menu.OnCancel = cancel;
+        Scene(Level());
+        Check(policy.CheckMenu(item)?.RuleId == "menu.unknown_item", "Hint callback from a previous scene was authorized");
+        Scene(level);
+        using (var bytes = new MemoryStream()) {
+            using (var writer = new System.Text.Json.Utf8JsonWriter(bytes)) {
+                writer.WriteStartObject();
+                typeof(StateExtractor).GetMethod("WritePauseMenu", flags)!.Invoke(null, new object[] { writer, menu });
+                writer.WriteEndObject();
+            }
+            using var json = System.Text.Json.JsonDocument.Parse(bytes.ToArray());
+            Check(json.RootElement.GetProperty("pauseMenu").GetProperty("items").EnumerateArray().Any(value =>
+                value.TryGetProperty("id", out var id) && id.GetString() == "strawberryjam2021_menu_hint"), "Hint identity did not reach menu observation");
+        }
+        Feed("");
+        menu.Selection = menu.Items.IndexOf(item);
+        var job = Job();
+        StepJob MenuWait() => new(1, new() { InputFrame.Parse("C") }, new[] { "menu_prompt" }, 1,
+            false, "level", new SnapshotOptions(), false);
+        var nav = MenuWait();
+        Check(nav.StopReason == null, "Ordinary pause menu prevented navigation before any hint");
+        Feed("C");
+        menu.orig_Update();
+        Check(job.StopReason == null && level.Paused && !level.PauseMainMenuOpen && level.Entities.toRemove.Contains(menu),
+            "Confirming the actual hint did not close the menu and start a paused dialogue");
+        Check(StoryText.PlaybackState(level) == ("playing", "pause_hint") && StoryText.InputNode(level) == null,
+            "Hint opening was not recognized, or prematurely requested input");
+        Check(nav.CheckChapterLoaded() && nav.StopReason == "menu_prompt", "Menu navigation did not stop at the opening hint");
+        Check(MenuWait().StopReason == "menu_prompt", "An existing hint did not stop navigation before its first confirm");
+        var coroutine = controller.Components.OfType<Coroutine>().Single();
+        var parent = coroutine.Current;
+        coroutine.Update();
+        var say = (System.Collections.IEnumerator)parent.Current;
+        // Substitute parsed glyphs for font/texture loading. Keep the real Mod
+        // parent, native Say iterator and game session pause/unpause effects.
+        var box = (Textbox)RuntimeHelpers.GetUninitializedObject(typeof(Textbox));
+        box.Visible = box.Opened = box.waitingForInput = true;
+        box.ease = 1;
+        box.text = new FancyText.Text { Nodes = new() { new FancyText.Char {
+            Character = '提', Fade = 1, Color = Microsoft.Xna.Framework.Color.White,
+        } } };
+        box.runRoutine = new Coroutine(box.RunRoutine());
+        AddHintFixtureEntity(box);
+        say.GetType().GetFields(flags).Single(field => field.FieldType == typeof(Textbox)).SetValue(say, box);
+        say.GetType().GetField("<>1__state", flags)!.SetValue(say, 1);
+        Check(StoryText.InputNode(level) == "dialogue" && StoryText.PlaybackState(level) == ("input", "pause_hint"),
+            "Owned paused dialogue did not become an input node");
+        using (var bytes = new MemoryStream()) {
+            using (var writer = new System.Text.Json.Utf8JsonWriter(bytes)) {
+                writer.WriteStartObject();
+                StoryText.Write(writer, level);
+                writer.WriteEndObject();
+            }
+            using var json = System.Text.Json.JsonDocument.Parse(bytes.ToArray());
+            Check(json.RootElement.GetProperty("pauseHint").GetBoolean() &&
+                json.RootElement.GetProperty("story")[0].GetProperty("text").GetString() == "提", "Visible hint text did not reach observation");
+        }
+        box.Opened = false;
+        coroutine.Update();
+        coroutine.Update();
+        Check(!level.Paused, "The native hint did not return to gameplay once the textbox closed");
+        var again = OpenHintTestMenu();
+        var disabled = again.Items.OfType<TextMenu.Button>().Single(button => button.Label == "提示");
+        Check(disabled.Disabled, "Single-use hint lost the native disabled state");
+        Feed("");
+        again.Selection = again.Items.IndexOf(disabled) - 1;
+        Job();
+        Feed("D");
+        again.orig_Update();
+        Check(again.Current != disabled && level.PauseMainMenuOpen && !CampaignMods.TryGetPauseHint(level, out _),
+            "Native menu navigation selected a used single-use hint");
+    } finally {
+        Everest.Events.Level.OnCreatePauseMenuButtons -= addHint;
+        modules.Remove(module);
+    }
+    Console.WriteLine("PASS: Strawberry Jam's real pause hint menu, input hook, tracked dialogue, and single-use flag");
+}
+SaveData.Instance = previousSaveForRetry;
+AreaData.Areas = previousAreasForRetry;
 // Same frame navigation must use the real TextMenu selection order, both ways.
 foreach (bool intoDanger in new[] { true, false }) {
     Feed(""); var menu = intoDanger ? Menu("menu_pause_resume", "menu_pause_restartarea") : Menu("menu_pause_restartarea", "menu_pause_resume");
@@ -1088,6 +1379,28 @@ GC.KeepAlive(callbackEffects); // Keep external-effect detours installed through
 
 sealed class ProbeButton(string label, Action onConfirm) : TextMenu.Button(label) {
     public override void ConfirmPressed() => onConfirm();
+}
+
+sealed class RetryReceiver(Action action, RetryReceiver? receiver = null, bool useSelf = false) {
+    private readonly Action continuation = action;
+    public void Invoke() => receiver!.continuation();
+    public void InvokeMerged() => (useSelf ? this : receiver!).continuation();
+}
+
+sealed class MutatingRetryReceiver(Action action) {
+    private Action continuation = action;
+    public void Invoke() {
+        continuation = () => throw new Exception("New callback ran");
+        continuation();
+    }
+}
+
+struct ValueRetryReceiver(Action action, ValueRetryReceiver[]? receiver = null) {
+    private Action continuation = action;
+    public void Invoke() {
+        this = receiver![0];
+        continuation();
+    }
 }
 
 delegate bool TestToken(int timeout, out long token);

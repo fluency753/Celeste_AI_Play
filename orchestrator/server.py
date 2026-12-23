@@ -19,6 +19,7 @@ from .telemetry import publish
 from .kb_study import KbStudy
 from .observation import describe_attempts, describe_obs, describe_step, upscale_png
 from .efforts import valid_effort
+from .model_catalog import RuntimeModelCatalogError
 from .modes import act_frame_cap, act_frame_min, collision_image_mode, game_tools, is_explore
 from .prompting import fill
 from .collision_view import render_collision_view
@@ -486,7 +487,8 @@ def build_server(session: GameSession, study: KbStudy | None = None, *, catalog:
                 finally:
                     metrics.decision_end(result)
                 save_context = bool(getattr(session.cfg, "save_context", False))
-                parts = [describe_step(outcome.result, max_rows=8, brief=save_context)]
+                parts = [describe_step(outcome.result, max_rows=8, brief=save_context,
+                                       one_map_completion=bool(getattr(session, 'map_task', None)))]
                 if accounting is not None:
                     accounting.on_death(metrics.state.deaths - deaths_before)
                     credit(outcome.obs)
@@ -908,6 +910,9 @@ def build_server(session: GameSession, study: KbStudy | None = None, *, catalog:
         if policy:
             try:
                 level = await policy(level) or level
+            except RuntimeModelCatalogError as exc:
+                journal.log_failure(exc, phase='set_effort')
+                raise ToolError(str(exc)) from exc
             except ValueError as exc:
                 journal.log_failure(exc, phase='set_effort')
                 return [str(exc)]

@@ -26,3 +26,4 @@ obs_data_get_string
 obs_data_get_double
 obs_data_release
 obs_queue_task
+os_gettime_ns

@@ -1,19 +1,81 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using Celeste;
 using Celeste.Mod;
 using Celeste.Mod.Entities;
+using Monocle;
 
 namespace CelesteAI.Bridge;
 
 internal static class CampaignMods {
     private const BindingFlags PublicInstance = BindingFlags.Instance | BindingFlags.Public;
+    private const BindingFlags InstanceFields = PublicInstance | BindingFlags.NonPublic;
     private const string LobbyHelper = "Celeste.Mod.CollabUtils2.UI.ReturnToLobbyHelper";
+    internal const string PauseHintMenuId = "strawberryjam2021_menu_hint";
 
     internal static EverestModule? Loaded(string name) =>
         Everest.Modules.FirstOrDefault(module => module.Metadata.Name == name);
+
+    private static Type? HintControllerType() {
+        var mod = Loaded("StrawberryJam2021");
+        // This release's callback closes the native pause menu then shows a Textbox in the same Level.
+        return mod?.Metadata.Version.ToString() == "1.0.13"
+            ? mod.GetType().Assembly.GetType("Celeste.Mod.StrawberryJam2021.Entities.HintController") : null;
+    }
+
+    internal static bool IsPauseHintItem(TextMenu.Item item) {
+        if (Engine.Scene is not Level { Paused: true, PauseMainMenuOpen: true } level ||
+                item.GetType() != typeof(TextMenu.Button) || item.Container is not { } menu || menu.Scene != level ||
+                level.Entities.toRemove.Contains(menu) || item.OnPressed is not { } callback ||
+                callback.GetInvocationList().Length != 1 || callback.Method.Name != "<Level_OnCreatePauseMenuButtons>b__1" ||
+                callback.Method.DeclaringType is not { } closure || HintControllerType() is not { } controllerType ||
+                closure.DeclaringType != controllerType || callback.Target is not { } target) return false;
+        return ReferenceEquals(closure.GetField("menu", InstanceFields)?.GetValue(target), menu) &&
+            closure.GetField("hintController", InstanceFields)?.GetValue(target) is Entity controller &&
+            controller.GetType() == controllerType && controller.Scene == level && !level.Entities.toRemove.Contains(controller) &&
+            HasNativePauseCancel(level, menu);
+    }
+
+    private static bool HasNativePauseCancel(Level level, TextMenu menu) {
+        // Shown by the SJ callback before it starts dialogue. Standard Everest
+        // 6642 appends its Unpause event to the original Level menu cancel.
+        if (menu.OnCancel?.GetInvocationList() is not { Length: 1 or 2 } calls) return false;
+        var cancel = calls[0];
+        if (cancel.Method.Name != "<Pause>b__3" || cancel.Method.DeclaringType is not { } owner ||
+                owner.DeclaringType != typeof(Level) || cancel.Target is not { } target ||
+                !ReferenceEquals(owner.GetField("<>4__this", InstanceFields)?.GetValue(target), level) ||
+                !ReferenceEquals(owner.GetField("menu", InstanceFields)?.GetValue(target), menu)) return false;
+        return calls.Length == 1 || (calls[1].Method.DeclaringType == typeof(Level) &&
+            calls[1].Method.Name.StartsWith("<Pause>g__Unpause|", StringComparison.Ordinal) && ReferenceEquals(calls[1].Target, level));
+    }
+
+    internal static bool TryGetPauseHint(Level level, out Textbox? box) {
+        box = null;
+        if (!level.Paused || level.Frozen || level.PauseMainMenuOpen || level.SkippingCutscene || level.RetryPlayerCorpse != null ||
+                HintControllerType() is not { } controllerType || StoryText.SceneEntity<TextMenu>(level) != null) return false;
+
+        foreach (var controller in StoryText.SceneEntities<Entity>(level)) {
+            if (controller.GetType() != controllerType || !controller.Active || controller.Components == null) continue;
+            foreach (var component in controller.Components) {
+                if (component is not Coroutine routine) continue;
+                foreach (var iterator in StoryPlayback.RoutineChain(routine)) {
+                    if (!StoryText.IsRoutine(iterator, controllerType, "ShowHintSequence") ||
+                            !ReferenceEquals(iterator.GetType().GetField("<>4__this", InstanceFields)?.GetValue(iterator), controller)) continue;
+                    // The native Say iterator holds the exact Textbox created for this hint (Everest 6642).
+                    if (iterator.Current is IEnumerator say && StoryText.IsRoutine(say, typeof(Textbox), "Say")) {
+                        var fields = say.GetType().GetFields(InstanceFields).Where(field => field.FieldType == typeof(Textbox)).ToArray();
+                        if (fields.Length == 1 && fields[0].GetValue(say) is Textbox current &&
+                                current.Scene == level && !level.Entities.toRemove.Contains(current)) box = current;
+                    }
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
 
     // Collab Utils 2 1.13.6 writes completed stats for a Heart Side's lobby
     // when RegisterCompletion handles the Heart Side. Other versions may expose

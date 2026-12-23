@@ -53,7 +53,9 @@ internal static class CampaignCatalog {
                 writer.WriteNumber("mode", nativeMode);
                 writer.WriteString("level_set", area.LevelSet);
                 writer.WriteString("name", Bridge.CleanName(area.Name));
-                if (chinese != null) writer.WriteString("name_zh", Bridge.CleanName(area.Name, chinese));
+                if (!string.IsNullOrEmpty(area.Name) && chinese?.Cleaned.TryGetValue(area.Name.DialogKeyify(), out string? translated) == true &&
+                    !string.IsNullOrWhiteSpace(translated))
+                    writer.WriteString("name_zh", translated);
                 writer.WriteString("collab", collab);
                 writer.WriteString("lobby_sid", lobby);
                 writer.WriteString("lobby_role", role);

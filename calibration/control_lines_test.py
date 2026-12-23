@@ -398,8 +398,9 @@ console.log(JSON.stringify(out));
     def test_requests_carry_the_selected_line(self):
         page = (Path(__file__).resolve().parents[1] / 'overlay' / 'console.html').read_text(encoding='utf-8')
         for needle in ('getJSON("/api/console/status" + lineQuery())', 'getJSON("/hud/state" + lineQuery())',
-                       'getJSON("/api/control" + lineQuery())', 'postJSON("/api/console/start", { options: formOptions(), line: ui.line })',
-                       'postJSON("/api/console/release", { line: ui.line })'):
+                       'const query = new URLSearchParams(lineQuery());', 'getJSON("/api/control" + (query.size ? "?" + query : ""))',
+                       'postJSON("/api/console/start", { options: formOptions(), line: ui.line })',
+                       'postJSON("/api/console/release", { line: ui.line, target: (ui.status || {}).release_target })'):
             self.assertIn(needle, page)
         import re
         bodies = re.findall(r'postJSON\("/api/control", \{([^}]*)\}', page)

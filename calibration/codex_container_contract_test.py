@@ -93,13 +93,19 @@ class ContainerContractTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_transport_starts_only_container_appserver_and_closes_owned_process(self):
         with tempfile.TemporaryDirectory() as folder:
-            rpc = CodexRPC(Path(folder), container='test-container', environment={'MCP_PORT':'12345'})
+            rpc = CodexRPC(Path(folder), container='test-container', environment={'MCP_PORT':'12345'},
+                           refresh_login_on_start=True)
             stream = asyncio.StreamReader()
-            stream.feed_data(b'{"id":1,"result":{}}\n')
             proc = SimpleNamespace(stdout=stream, returncode=None)
+            messages = []
             class Input:
                 def write(self, data):
-                    pass
+                    message = json.loads(data)
+                    messages.append(message)
+                    if message['method'] == 'initialize':
+                        stream.feed_data(b'{"id":1,"result":{}}\n')
+                    elif message['method'] == 'account/read':
+                        stream.feed_data(b'{"id":2,"result":{"account":{"type":"chatgpt"},"requiresOpenaiAuth":true}}\n')
                 async def drain(self):
                     pass
                 def close(self):
@@ -119,6 +125,8 @@ class ContainerContractTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('codex', argv)
                 self.assertIn('MCP_PORT=12345', argv)
                 ready.assert_called_once_with('test-container', require_login=True)
+                self.assertEqual([msg['method'] for msg in messages], ['initialize', 'initialized', 'account/read'])
+                self.assertEqual(messages[-1]['params'], {'refreshToken': True})
                 await rpc.close()
                 stop.assert_called_with('test-container', rpc.owner)
 

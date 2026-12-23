@@ -50,9 +50,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         SERVED['data' if self.path == '/data' else 'page'] += 1
-        body = b'{}' if self.path == '/data' else b'<html><body>Isolated HUD host test</body></html>'
+        if self.path == '/hud/state':
+            body = json.dumps({'config': {}, 'metrics': {}, 'run': str(Path(sys.argv[1]).parent)}).encode()
+        else:
+            body = b'{}' if self.path == '/data' else b'<html><body>Isolated HUD host test</body></html>'
         self.send_response(200)
-        self.send_header('Content-Type', 'application/json' if self.path == '/data' else 'text/html')
+        self.send_header('Content-Type', 'application/json' if self.path in ('/data', '/hud/state') else 'text/html')
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
