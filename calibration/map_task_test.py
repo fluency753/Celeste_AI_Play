@@ -237,6 +237,8 @@ class MapTaskTest(unittest.TestCase):
                 text = prompt(mode=mode, engine=engine, map_task=task, play_scope='map_task')
                 self.assertIn(hint, text)
                 self.assertIn('申请范围外地图', text)
+                self.assertIn(('celeste_' if engine == 'codex' else '') + 'request_map_entry：申请范围外地图', text)
+                self.assertNotIn('{tool:', text)
                 self.assertNotIn('提交达成报告', text)
                 plain = prompt(mode=mode, engine=engine)
                 self.assertNotIn(hint, plain)

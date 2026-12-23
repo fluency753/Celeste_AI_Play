@@ -47,16 +47,16 @@ from .kb_study import KbStudy
 from .metrics import Metrics
 from .execution import execution_environment, workspace_capabilities
 from .play_lifecycle import MAX_IDLE_TURNS
+from .prompt_environment import GAME_NAMES
 from .session_controls import RuntimeCapabilities, SessionControls
 from .session_store import load_json, write_json
 from .prompting import (play_prompt, study_prompt, resume_prompt, net_resume_prompt, model_resume_prompt,
                         first_play_prompt)
 from .telemetry import publish
 
-GAME_TOOLS = ['mcp__celeste__' + name for name in
-              ('observe', 'act', 'set_effort', 'cutscene', 'exit_level', 'simulate', 'stop_run', 'finish_goal', 'travel',
-               'goto_room', 'start_speedrun_recording', 'practice_savestate', 'switch_target', 'console_command')]
 NARRATE_TOOL = "mcp__celeste__narrate"   # 所有模式都有：更新 HUD 上的解说（算思考时间，不算工具）
+# 放行给 Claude Code 的游戏工具：--permission-mode dontAsk 下，没列在这里的工具登记了也会被直接拒绝
+GAME_TOOLS = ['mcp__celeste__' + name for name in GAME_NAMES if name != 'narrate']
 # /effort 命令成功时 Claude Code 的回复，例如 "Set effort level to low (this session only): ..."
 EFFORT_OK = re.compile(r"^Set effort level to ([A-Za-z0-9][A-Za-z0-9_.-]*)(?=\s|$)")
 # 额度用完时 Claude Code 给出的提示（没收到 rejected 限额事件时的后备判断），例如
