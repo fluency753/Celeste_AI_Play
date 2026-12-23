@@ -23,6 +23,7 @@ import time
 from .config import REPO_ROOT
 
 DEFAULT_BRIDGE_PORT = 47774
+HUD_PORT = 47790        # 控制台与 HUD 服务，两条线共用
 MUTEX_BASE = 'Local\\CelesteAIPlayController'
 RUNTIME_SETTINGS = 'modsettings-CelesteAIRuntime.celeste'
 SECOND_LINE_PREF = 'second_line_dir'
@@ -61,6 +62,20 @@ def by_bridge(bridge_port) -> Line | None:
         if bridge_port == line.bridge_port:
             return line
     return None
+
+
+def port_owner(port, bridge_port) -> str | None:
+    """这个端口是不是已经有固定用途：是就说明是谁的。bridge_port 那条线自己的录制时钟端口不算；
+    自定义桥接端口的游戏按第一条线算。"""
+    own = by_bridge(bridge_port) or FIRST
+    for line in LINES:
+        if port == line.bridge_port:
+            return f'{line.label}的桥接端口'
+        if port == line.mcp_port:
+            return f'{line.label}的游戏工具端口'
+        if port == line.clock_port and line is not own:
+            return f'{line.label}的录制时钟端口'
+    return '控制台与 HUD 服务的端口' if port == HUD_PORT else None
 
 
 def controller_mutex(bridge_port: int = DEFAULT_BRIDGE_PORT) -> str:

@@ -11,6 +11,7 @@ if __package__ in (None, ''):
 from orchestrator.game_instance import info
 from orchestrator.game_process import controller_lease, idle_bridge_listener
 from orchestrator.game_watch import game_dir_from
+from orchestrator.lines import port_owner
 from orchestrator.recording import Recorder
 from orchestrator.recording_recovery import MEDIA, hold_closed_media
 from orchestrator.session_store import load_json
@@ -21,7 +22,9 @@ from tools.obs_setup import obs_processes, private_root
 def rebind(game_dir: Path, run_dir: Path, bridge_port: int, save_slot: int, previous_port: int, clock_port: int) -> int:
     if not info(game_dir):
         raise ValueError('录制时钟维护要求指定 AI 专用游戏副本')
-    with controller_lease():
+    if owner := port_owner(clock_port, bridge_port):
+        raise ValueError(f'{clock_port} 是{owner}，请给录制时钟换一个别的端口')
+    with controller_lease(bridge_port):     # 只看这个游戏所在的控制线，另一条线照常
         if not private_root() or obs_processes(private=True, verify=True):
             raise RuntimeError('先关闭本工作树的便携 OBS，再迁移录像时钟')
         pid = idle_bridge_listener(bridge_port)
