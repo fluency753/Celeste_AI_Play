@@ -71,12 +71,13 @@ def launch_record(bridge_port: int = 47774) -> Path:
     return LAUNCH_RECORD if bridge_port == 47774 else LAUNCH_RECORD.with_name(f"last_launch-{int(bridge_port)}.json")
 
 
-def orchestrator_status(bridge_port: int = 47774) -> dict:
+def orchestrator_status(bridge_port: int = 47774, *, mcp_port: int | None = None) -> dict:
     """这条控制线（默认第一条）有没有主控在运行：这条线的主控互斥量、游戏工具端口、这条线最新运行目录里还在更新且
-    没写总结的统计、控制台为它启动的宿主，任一成立就算在运行。"""
+    没写总结的统计、控制台为它启动的宿主，任一成立就算在运行。
+    bridge_port 是桥接端口，不是工具端口；mcp_port 只给自定义桥接端口的运行用（两条控制线的工具端口是固定的）。"""
     from orchestrator.lines import by_bridge, controller_mutex
     line = by_bridge(bridge_port)
-    mcp_port = line.mcp_port if line else 47780
+    mcp_port = line.mcp_port if line else mcp_port or 47780
     launch = _read_json(launch_record(bridge_port))
     host = _read_json(Path(launch["host"]) / "status.json") if launch.get("host") else {}
     run = latest_run(bridge_port)
@@ -99,10 +100,29 @@ def orchestrator_status(bridge_port: int = 47774) -> dict:
             "crash": None if running or failed else _crash(run)}
 
 
+def _run_controller(state, bridge_port: int) -> dict:
+    """用这次运行自己的工具端口，查 bridge_port 上的主控。"""
+    return orchestrator_status(bridge_port, mcp_port=_run_port(state, 'mcp_port', None))
+
+
+def line_view(line_port: int = 47774) -> tuple[Path | None, dict, dict]:
+    """控制台在这条控制线上显示哪次运行：(运行目录, 它的 run_state, 主控状态)。
+    自定义桥接端口的运行记在 runs/latest.txt 里，算在第一条线上；它已经停下、第一条线自己的主控还在跑时，显示后者。"""
+    from orchestrator.lines import by_bridge, run_bridge_port
+    custom = latest_run() if line_port == 47774 else None
+    if custom is not None and by_bridge(port := run_bridge_port(custom)) is None:
+        state = _read_json(custom / "run_state.json")
+        controller = _run_controller(state, port)
+        if controller["running"] or not orchestrator_status(line_port)["running"]:
+            return custom, state, controller
+    run = latest_run(line_port)
+    return run, _read_json(run / "run_state.json") if run else {}, orchestrator_status(line_port)
+
+
 def any_running() -> bool:
     """任何一条控制线上有主控在运行（换代码、改知识库与提示词、重启服务这类影响所有试玩的操作前查它）。"""
     from orchestrator.lines import LINES
-    return any(orchestrator_status(line.bridge_port)["running"] for line in LINES)
+    return any(line_view(line.bridge_port)[2]["running"] for line in LINES)
 
 
 def lines_payload() -> list[dict]:
@@ -116,15 +136,13 @@ def lines_payload() -> list[dict]:
         if (line.number == 2 and second is None and not _mutex_exists(controller_mutex(line.bridge_port))
                 and not _port_open(line.mcp_port)):
             continue
-        status_ = orchestrator_status(line.bridge_port)
+        run, state, status_ = line_view(line.bridge_port)
         if line.number == 2 and second is None and not status_["running"]:
             continue
-        run = Path(status_["run"]) if status_["run"] else None
-        state = _read_json(run / "run_state.json") if run else {}
         game = configured_dir() if line.number == 1 else second     # 第一条线只看明确配置的位置，不做自动查找
         rows.append({**line.payload(), "running": status_["running"], "agent": state.get("agent"),
-                     "run": status_["run"], "game_dir": str(game) if game else None,
-                     "game": game_status(line.bridge_port)})
+                     "run": str(run) if run else None, "game_dir": str(game) if game else None,
+                     "game": game_status(_run_port(state, 'bridge_port', line.bridge_port))})
     return rows
 
 
@@ -210,10 +228,10 @@ def _release_target(run, state, line_port: int = 47774):
 def status(bridge_port: int = 47774) -> dict:
     """控制台状态灯与当前运行：默认第一条控制线；lines 是所有已启用的线（只有一条时只有它）。"""
     line_of(bridge_port)
-    run = latest_run(bridge_port)
-    state = _read_json(run / "run_state.json") if run else {}
+    run, state, orchestrator = line_view(bridge_port)
     target, game = _release_target(run, state, bridge_port)
-    orchestrator = orchestrator_status(target['bridge_port'])
+    if target['bridge_port'] != _run_port(state, 'bridge_port', bridge_port):
+        orchestrator = orchestrator_status(target['bridge_port'])      # 交还的是这条线默认端口上的游戏
     summary = _read_json(run / "summary.json") if run else {}
     return {"now": time.time(), "orchestrator": orchestrator, "game": game, "obs": obs_status(), "release_target": target,
             "line": bridge_port, "lines": lines_payload(),
@@ -898,7 +916,7 @@ def _button_template(name):
 
 # ---------------------------------------------------------------- 关于页
 
-CONSOLE_VERSION = "1.68.4"     # 控制台的版本（启动器 CelesteAIConsole.exe 的文件版本相同）
+CONSOLE_VERSION = "1.68.5"     # 控制台的版本（启动器 CelesteAIConsole.exe 的文件版本相同）
 GITHUB = "https://github.com/fluency753/Celeste_AI_Play"
 AUTHORS = [{"name": "Fluency", "url": "https://space.bilibili.com/490510003"},
            {"name": "Mechanic Pig", "url": "https://space.bilibili.com/384651096"}]
@@ -1510,16 +1528,15 @@ def line_assign(data: dict) -> dict:
 def release(bridge_port: int = 47774, *, expected_target=None) -> dict:
     """交还游戏控制（游戏恢复正常运行）：只在确认这条控制线没有主控在运行时连一次桥接。"""
     global _manual_release_target
-    directory = latest_run(bridge_port)
+    directory, state, _ = line_view(bridge_port)
     run_path = str(directory) if directory else None
-    state = _read_json(directory / 'run_state.json') if directory else {}
     target, _ = _release_target(directory, state, bridge_port)
     if expected_target is not None and expected_target != target:
         raise ValueError('游戏控制目标已改变，请刷新状态后重试')
     bridge_port = target['bridge_port']
     if target['run'] is None:
         directory = None
-    if orchestrator_status(bridge_port)["running"]:
+    if _run_controller(state, bridge_port)["running"]:
         raise ValueError("主控还在运行，不能从控制台交还控制")
     from tools.bridge_client import BridgeClient
     client = BridgeClient(port=bridge_port, timeout=900)

@@ -216,6 +216,49 @@ class ConsoleLineTests(unittest.TestCase):
         self.assertFalse(self.api.orchestrator_status(47774)['running'])
         self.assertTrue(self.api.any_running())
 
+    def test_a_run_on_a_custom_bridge_port_belongs_to_the_first_line(self):
+        own = make_run(self.root, 'own', '20261214-010000', 47774)
+        custom = make_run(self.root, 'custom', '20261214-020000', 47888)
+        (custom / 'run_state.json').write_text(json.dumps(
+            {'agent': 'custom', 'save': 'test', 'bridge_port': 47888, 'mcp_port': 47891}), encoding='utf-8')
+        lines.publish_latest(own, 47774, root=self.root)
+        lines.publish_latest(custom, 47888, root=self.root)
+        busy = set()        # 正开着的主控锁与工具端口
+        with (patch.object(self.api, '_mutex_exists', side_effect=lambda name: name in busy),
+              patch.object(self.api, '_port_open', side_effect=lambda port: port in busy),
+              patch.object(self.api, 'game_status', side_effect=lambda port: {'running': True, 'active': port == 47888, 'port': port}),
+              patch.object(self.api, 'obs_status', return_value={}), patch.object(self.api, '_manual_release_target', None),
+              patch('orchestrator.lines.second_line_dir', return_value=self.root / 'copy'),
+              patch('orchestrator.gamepaths.configured_dir', return_value=None),
+              patch('tools.bridge_client.BridgeClient') as bridge):
+            bridge.return_value.call.return_value = {}
+            for held in ('Local\\CelesteAIPlayController-47888', 47891):     # 锁或它自己的工具端口，任一个在就算在跑
+                with self.subTest(held=held):
+                    busy.clear()
+                    busy.add(held)
+                    shown = self.api.status()
+                    self.assertEqual(shown['run']['dir'], str(custom))
+                    self.assertTrue(shown['orchestrator']['running'])
+                    self.assertEqual(shown['release_target'], {'run': str(custom), 'bridge_port': 47888})
+                    first, second = shown['lines']
+                    self.assertEqual((first['running'], first['agent'], first['game']['port']), (True, 'custom', 47888))
+                    self.assertFalse(second['running'])
+                    self.assertTrue(self.api.any_running())
+                    with self.assertRaisesRegex(ValueError, '主控还在运行'):
+                        self.api.release()
+            bridge.assert_not_called()
+            busy.clear()
+            busy.add(47780)         # 它停了，第一条线自己的主控还在跑
+            shown = self.api.status()
+            self.assertEqual((shown['run']['dir'], shown['orchestrator']['running']), (str(own), True))
+            busy.clear()            # 都停了：回到最近一次运行，可以交还它的游戏
+            shown = self.api.status()
+            self.assertEqual((shown['run']['dir'], shown['orchestrator']['running']), (str(custom), False))
+            self.assertFalse(self.api.any_running())
+            self.assertTrue(self.api.release(expected_target=shown['release_target'])['released'])
+            self.assertEqual(bridge.call_args.kwargs['port'], 47888)
+            self.assertIsNone(self.api.status(47784)['run']['dir'])
+
     def test_launch_records_are_kept_per_line(self):
         self.assertEqual(self.api.launch_record(47774), self.api.LAUNCH_RECORD)
         self.assertEqual(self.api.launch_record(47784).name, 'last_launch-47784.json')

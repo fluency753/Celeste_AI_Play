@@ -6,7 +6,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from orchestrator.control import RunControl
 from orchestrator.launch_options import build, command_line, normalize, resume_args
@@ -229,7 +229,8 @@ class ConsoleRunsTests(unittest.TestCase):
                 active[47888] = True
                 controller.reset_mock()
                 current = console_api.status()
-                self.assertEqual(controller.call_args.args, (47888,))      # 桥接端口，不是工具端口 47891
+                self.assertIn(call(47888, mcp_port=47891), controller.call_args_list)
+                self.assertNotIn(47891, [query.args[0] for query in controller.call_args_list])   # 按桥接端口查，不是工具端口
                 self.assertEqual(current['game']['port'], 47888)
                 self.assertEqual(current['release_target'], {'run': str(run), 'bridge_port': 47888})
                 with self.assertRaisesRegex(ValueError, '控制目标已改变'):
@@ -237,7 +238,7 @@ class ConsoleRunsTests(unittest.TestCase):
                 bridge.assert_not_called()
                 controller.reset_mock()
                 self.assertTrue(console_api.release(expected_target=current['release_target'])['released'])
-                self.assertEqual(controller.call_args.args, (47888,))
+                self.assertEqual(controller.call_args, call(47888, mcp_port=47891))
                 self.assertEqual(bridge.call_args.kwargs['port'], 47888)
                 saved.assert_called_once_with(run)
                 saved.reset_mock()
