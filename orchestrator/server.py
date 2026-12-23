@@ -595,7 +595,7 @@ def build_server(session: GameSession, study: KbStudy | None = None, *, catalog:
 
     @optional_tool(catalog or getattr(session, 'map_task', None) is not None, name='request_map_entry',
                    description='向用户申请进入已加载但在当前地图任务范围外的具体地图。提交实际 SID、原生 mode 和理由。'
-                               '批准前等待；重复查询返回现有决定。', structured_output=False)
+                               '由用户决定，不用反复查询；没有别的事可做时结束本轮。重复提交返回现有决定。', structured_output=False)
     async def request_map_entry(sid: str, mode: int, reason: str) -> list:
         async with journal.execution(call_lock):
             if (note := gated('request_map_entry')) is not None:
@@ -605,6 +605,9 @@ def build_server(session: GameSession, study: KbStudy | None = None, *, catalog:
             except ValueError as err:
                 journal.not_executed()
                 raise ToolError(str(err)) from err
+            if request['state'] == 'pending':
+                request = {**request, 'note': '等用户决定，不用反复查询。可以先做范围内的其他事；没有别的事可做时结束本轮' + (
+                    '。' if getattr(session.cfg, 'external_player', None) else '，有了结果主控会告诉你并继续。')}
             return [json.dumps(request, ensure_ascii=False)]
 
     @optional_tool(getattr(session, 'allow_goal_report', True) and not getattr(session, 'map_task', None), name='finish_goal',

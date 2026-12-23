@@ -309,7 +309,7 @@
 <script>
 "use strict";
 const params = new URLSearchParams(location.search);
-const PAGE_VERSION = 88;   // 与 configs/hud.json 的 page_version 一致（calibration/mod_hud_test.py 检查）
+const PAGE_VERSION = 89;   // 与 configs/hud.json 的 page_version 一致（calibration/mod_hud_test.py 检查）
 const UNLIMITED_BUDGET_MINUTES = 999999;   // 现实时间上限不小于它时剩余预算显示“不限”（与 overlay/modhud.py 一致）
 const OBS_SURFACE = params.get('surface') === 'obs';
 window.addEventListener('pywebviewready', () => window.pywebview?.api?.player_ready?.());
@@ -334,6 +334,7 @@ const STATUS = {
   quota_wait:["等待额度重置", "idle", false],
   net_wait:  ["模型连接中断，等待重试", "retrying", false],
   model_wait:["模型被换，正在换回", "retrying", false],
+  map_wait:  ["等待批准地图申请", "idle", false],
   done:      ["已完成", "idle", false],
   stopped:   ["已结束", "idle", false],
 };

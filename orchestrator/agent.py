@@ -776,7 +776,11 @@ class ClaudeRunner(SessionControls):
                     self.completed_preparation = True
                     self.stop_reason = '知识库准备完成'
                     return True
+                waited = not self.user_interrupted and await self._wait_for_map_decision(lambda: not reader.done())
+                if waited and reader.done():
+                    continue       # 等待期间 Claude Code 退出了：回到循环开头按退出处理
                 self.idle_turns = (self.idle_turns + 1 if self._tool_calls_this_turn == 0
+                                   and not waited and not self._open_map_requests()   # 申请还没处理：不算空转
                                    and not self.user_interrupted and not self.paused and not self.chat_only else 0)
                 if self.idle_turns >= MAX_IDLE_TURNS:
                     self.stop_reason = f"连续 {MAX_IDLE_TURNS} 轮没有调用工具"
@@ -1036,6 +1040,7 @@ class ClaudeRunner(SessionControls):
         self.turn_active = True
         self.turn_done.clear()
         self._tool_calls_this_turn = 0
+        self._begin_tool_count()
         self._rules_inflight = None
         digest = self._startup_rules_digest
         if digest and (self._force_rules or digest != self._rules_digest):
@@ -1276,6 +1281,7 @@ class ClaudeRunner(SessionControls):
             for index, block in enumerate(message.get("content") or []):
                 if block.get("type") == "tool_use":
                     self.metrics.add(tool_calls=1)
+                    self._count_waiting_tool(block.get("name"))
                 if block.get('type') == 'text' and block.get('text'):
                     if self.naming_only:
                         self.naming_reply = block['text']

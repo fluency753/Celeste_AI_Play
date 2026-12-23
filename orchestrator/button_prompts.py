@@ -18,6 +18,7 @@ _LABELS = {
     'goal': '更新目标',
     'goal_clear': '清除目标',
     'chapters': '更新章节范围',
+    'map_task_entry': '地图申请的结果',
     'action_permissions': '更新操作权限',
     'sim_update': '更新推演设置',
     'cutscene_mode': '切换导航与剧情模式',

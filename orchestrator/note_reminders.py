@@ -156,6 +156,10 @@ class NoteReminders:
             self.pending.pop(str(key), None)
             self.pending[str(key)] = (self.cycle, str(text))
 
+    def has_user_message(self):
+        with self.lock:
+            return any(kind.startswith('user:') for kind in self.pending)
+
     def take_delivered(self):
         with self.lock:
             done, self.delivered = self.delivered, []

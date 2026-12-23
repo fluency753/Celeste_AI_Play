@@ -587,6 +587,7 @@ class CodexRunner(ModelRecovery, SessionControls):
         ident = params.get("callId") or name
         self.called_tools.append(requested)
         self.metrics.add(tool_calls=1)
+        self._count_waiting_tool(name)
         game = is_game_tool(name)
         detail = (args.get("description") or args.get("file_path") or
                   (f"{args.get('pattern')} @ {args.get('path') or '/workspace'}" if name in FILE_TOOLS and args.get('pattern')
@@ -1348,6 +1349,7 @@ class CodexRunner(ModelRecovery, SessionControls):
                     message += '\n' + self._paused_notice()
                 self.turn_done.clear()
                 self.turn_result = None
+                self._begin_tool_count()
                 self.turns += 1
                 self.message_text.clear()
                 self.turn_active, self.turn_id = True, None
@@ -1473,6 +1475,9 @@ class CodexRunner(ModelRecovery, SessionControls):
                     self.completed_preparation = True
                     return "知识库准备完成"
                 message = self._continue_turn_prompt(f"继续准备，用 {self._reader_name()} 分页读取尚未读完的资料。")
+                if (not interrupted and await self._wait_for_map_decision(lambda: not self.rpc.reader.done())
+                        and self.rpc.reader.done()):
+                    raise ConnectionError(self._rpc_disconnect_message('等待批准地图申请期间 Codex app-server 已断开'))
             return await self._budget_stop_reason()
         except (ConnectionError, TimeoutError):
             # Without an acknowledgement the turn might already have run tools.

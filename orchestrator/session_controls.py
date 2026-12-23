@@ -28,6 +28,13 @@ def held_notes(owner):
     return '\n\n'.join(text for _, text in held)
 
 
+def map_decision(request):
+    label = f"{request['name']}（SID {request['map']['sid']}，mode {request['map']['mode']}）"
+    if request['state'] == 'approved':
+        return f'用户批准了范围外地图的申请：{label}。这张地图和返回所属大厅的路线已放行，到当前目标完成为止。'
+    return f'用户拒绝了范围外地图的申请：{label}。这张地图仍然不能进入。'
+
+
 def mark_note(owner, ident, detail):
     control = getattr(owner, 'control', None)
     if control is not None:
@@ -117,6 +124,8 @@ class SessionControls(PlayLifecycle):
         self.action_lock = asyncio.Lock()
         self._wall_budget_lock = threading.Lock()
         self.pause_at, self.paused_seconds = None, 0.0
+        self._deciding_map_entry, self._announced_map_requests = False, {}
+        self._begin_tool_count()
         self.control_task = None
         self.heartbeat_task, self.pausing = None, False
         self.token_drift = None
@@ -573,10 +582,8 @@ class SessionControls(PlayLifecycle):
 
     def _resume_play(self):
         was_paused = self.paused
-        if self.pause_at is not None and not getattr(self, 'model_waiting', False):
-            self.paused_seconds += time.monotonic() - self.pause_at
-            self.pause_at = None
-            self.metrics.resume(quota=False)
+        if not getattr(self, 'model_waiting', False):
+            self._release_play_time()
         self.paused = False
         if was_paused:
             from .pause_callback import owner
@@ -665,7 +672,15 @@ class SessionControls(PlayLifecycle):
                             if self.session is None or not getattr(self.session, 'map_task', None):
                                 raise ValueError('当前没有进行中的地图任务')
                             request = json.loads(row['text'])
-                            await asyncio.to_thread(self.session.resolve_map_entry, request['id'], request['approve'])
+                            self._deciding_map_entry = True     # 结果排进通知之前，等着的会话先不续轮
+                            try:
+                                decided = await asyncio.to_thread(self.session.resolve_map_entry, request['id'], request['approve'])
+                                if not self.external_transport:
+                                    # 随下一次工具结果或下一轮送达：不打断正在进行的一轮，暂停时也不唤起会话
+                                    self.note_reminders.system_message('map_task_entry:' + decided['id'],
+                                        notification('map_task_entry', facts=map_decision(decided), cfg=self.cfg))
+                            finally:
+                                self._deciding_map_entry = False
                             self.control.mark(row['id'], 'submitted', '已批准地图申请' if request['approve'] else '已拒绝地图申请')
                         elif row["kind"] == "chapters":
                             if self.session is None or self.session.done or self.chat_only:

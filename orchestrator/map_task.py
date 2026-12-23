@@ -364,6 +364,12 @@ class MapTask:
             return event['kind'] in ('enter', 'room') and event['room'] == goal['room']
         return event['kind'] == goal['kind']
 
+    def pending_requests(self):
+        """当前目标下用户还没决定的范围外地图申请。"""
+        state = self.state
+        return [r for r in state.get('requests', []) if r['index'] == state['index']
+                and r['state'] == 'pending' and state['index'] < len(self.goals)]
+
     def status(self):
         state = self.state
         goals = self.goals
@@ -373,8 +379,7 @@ class MapTask:
                        or any(row.get('clears_lobby_sid') == key.sid for row in self.maps.values()))
         return {'goal': goal, 'name': self._map_name(key), 'side': self._map_side(key),
                 'allowed': [key.json() for key in sorted(self.allowed(state))],
-                'requests': [r for r in state.get('requests', []) if r['index'] == state['index']
-                             and r['state'] == 'pending' and state['index'] < len(goals)],
+                'requests': self.pending_requests(),
                 'remaining': [self._describe_goal(future) for future in goals[state['index'] + 1:]],
                 'index': state['index'], 'total': len(goals), 'started': state['started'],
                 'completed': state['completed'], 'unverifiable': goal['kind'] == 'lobby' and not known_proof and not state['completed']}

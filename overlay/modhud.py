@@ -68,7 +68,8 @@ STATUS = {
     "tool": ("运行工具", "tool"), "compacting": ("压缩上下文", "thinking"), "executing": ("执行中", "executing"),
     "auto": ("自动推进", "idle"), "retrying": ("自动重试", "retrying"), "replaying": ("规划回放", "replay"),
     "quota_wait": ("等待额度重置", "idle"), "net_wait": ("模型连接中断，等待重试", "retrying"),
-    "model_wait": ("模型被换，正在换回", "retrying"), "done": ("已完成", "idle"), "stopped": ("已结束", "idle"),
+    "model_wait": ("模型被换，正在换回", "retrying"), "map_wait": ("等待批准地图申请", "idle"),
+    "done": ("已完成", "idle"), "stopped": ("已结束", "idle"),
 }
 EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"]
 DEFAULT_COLORS = {
