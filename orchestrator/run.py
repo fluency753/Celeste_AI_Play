@@ -2326,8 +2326,10 @@ def resume_recording_mode(cfg, args, saved, hello) -> str:
     return Recorder.resume_mode(saved, hello)
 
 
-def main() -> int:
+def main(claim=None) -> int:
     cfg, args = parse_args()
+    if claim is not None:
+        claim(cfg, args)
     try:
         return _main(cfg, args)
     except BaseException as exc:
@@ -2665,8 +2667,19 @@ def claim_controller_lease():
         raise SystemExit(str(exc)) from None
 
 
+def claim_agent_label(cfg, args):
+    """拿住这次的智能体标签直到主控退出；别的主控正在用时，在连接游戏、动容器之前就退出。"""
+    from .game_process import hold_agent_label
+    if args.no_agent:
+        return
+    try:
+        hold_agent_label(cfg.agent, cfg.knowledge_profile == 'explore')
+    except RuntimeError as exc:
+        raise SystemExit(str(exc)) from None
+
+
 if __name__ == "__main__":
     sys.path.insert(0, str(REPO_ROOT))
     run_log.install()   # Held until the run directory exists, then written to its controller.log.
     _controller_lease = claim_controller_lease()  # held until this process exits
-    sys.exit(main())
+    sys.exit(main(claim_agent_label))

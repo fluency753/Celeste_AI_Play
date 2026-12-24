@@ -87,6 +87,12 @@ class CarryTmpTests(unittest.TestCase):
         self.assertEqual(fake.restored, fake.archive)
         self.assertEqual(list((self.root / "local" / "container_tmp").iterdir()), [])  # 核对无误后删掉本机打包
 
+    def test_a_container_used_by_another_controller_is_not_rebuilt(self):
+        fake = FakeDocker({"tmp/a.py": b"1"})
+        with patch("orchestrator.lines.mutex_exists", return_value=True), self.assertRaisesRegex(RuntimeError, "正在被另一个主控使用"):
+            self.ensure(fake)
+        self.assertEqual(self.order(fake), [])
+
     def test_save_failure_leaves_the_container_alone(self):
         fake = FakeDocker({"tmp/a.py": b"1"}, save_fails=True)
         with self.assertRaises(RuntimeError):

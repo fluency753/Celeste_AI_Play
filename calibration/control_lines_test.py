@@ -290,6 +290,41 @@ class ConsoleLineTests(unittest.TestCase):
                 self.api.start({})
             launch.assert_called_once()
 
+    def test_a_label_playing_on_the_other_line_cannot_be_started_or_resumed(self):
+        # 同一个标签是同一个容器：第二条线照样开跑的话，会把第一条线正在玩的智能体关掉
+        busy = {'Local\\CelesteAIPlayController', 'Local\\celeste-agent-shared-explore'}
+        rows = [{'dir': str(self.root / name), 'agent': name, 'mode': 'explore', 'resumable': True, 'parked': False,
+                 'bridge_port': 47784} for name in ('shared', 'another')]
+        def start(agent, mode='explore', *more):
+            with (patch('orchestrator.launch_options.build', return_value=['--agent', agent, '--mode', mode, *more]),
+                  patch('orchestrator.lines.launch_argv', return_value=['--bridge-port', '47784', '--no-record'])):
+                self.api.start({}, bridge_port=47784)
+        with (patch.object(self.api, '_mutex_exists', side_effect=lambda name: name in busy),
+              patch.object(self.api, '_profile', return_value='default'), patch.object(self.api, 'runs', return_value=rows),
+              patch('orchestrator.launch_options.resume_args', return_value=['--agent', 'x']),
+              patch.object(self.api, '_launch', return_value={}) as launch):
+            with self.assertRaisesRegex(ValueError, '正在用智能体标签 shared'):
+                start('shared')
+            with self.assertRaisesRegex(ValueError, '智能体标签 shared，等那边结束再续跑'):
+                self.api.resume(rows[0]['dir'])
+            launch.assert_not_called()
+            start('another')
+            start('shared', 'speedrun')                 # 速通和探索是两个容器
+            start('shared', 'explore', '--no-agent')
+            self.api.resume(rows[1]['dir'])
+            busy.clear()
+            start('shared')
+            self.assertEqual(launch.call_count, 5)
+
+    def test_a_busy_line_is_reported_before_its_own_label(self):
+        busy = {'Local\\CelesteAIPlayController-47784', 'Local\\celeste-agent-x-explore'}
+        with (patch('orchestrator.launch_options.build', return_value=['--agent', 'x', '--mode', 'explore', '--no-record']),
+              patch('orchestrator.lines.launch_argv', return_value=['--bridge-port', '47784']),
+              patch.object(self.api, '_mutex_exists', side_effect=lambda name: name in busy),
+              patch.object(self.api, '_profile', return_value='default'),
+              self.assertRaisesRegex(ValueError, '第二条线已有主控在运行')):
+            self.api.start({}, bridge_port=47784)
+
     def test_line_buttons_appear_only_with_a_second_line(self):
         def latest(port=None, root=None):
             self.assertNotEqual(port, 47784, '不该为没启用的第二条线翻找运行')

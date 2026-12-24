@@ -928,7 +928,7 @@ def _button_template(name):
 
 # ---------------------------------------------------------------- 关于页
 
-CONSOLE_VERSION = "1.68.14"     # 控制台的版本（启动器 CelesteAIConsole.exe 的文件版本相同）
+CONSOLE_VERSION = "1.68.15"     # 控制台的版本（启动器 CelesteAIConsole.exe 的文件版本相同）
 GITHUB = "https://github.com/fluency753/Celeste_AI_Play"
 AUTHORS = [{"name": "Fluency", "url": "https://space.bilibili.com/490510003"},
            {"name": "Mechanic Pig", "url": "https://space.bilibili.com/384651096"}]
@@ -1457,6 +1457,12 @@ def _launch(argv: list[str], bridge_port: int = 47774) -> dict:
     return {"host": str(host), "status": status_}
 
 
+def _label_in_use(agent: str | None, explore: bool, bridge_port: int) -> bool:
+    """这条线空着，智能体标签却正被另一条线上的主控拿着（这条线自己忙时由 _launch 报“已有主控”）。"""
+    from orchestrator.lines import agent_mutex
+    return bool(agent) and not orchestrator_status(bridge_port)["running"] and _mutex_exists(agent_mutex(agent, explore))
+
+
 def start(options: dict, profile: str | None = None, extra: list[str] | None = None, bridge_port: int = 47774) -> dict:
     """profile：不给时用控制台选中的配置；extra：追加在后面的命令行参数。两者只给实机冒烟
     （tools/smoke_run.py）用：指定内置的“默认”配置、附上停止条件，不改控制台选中的配置。
@@ -1472,6 +1478,10 @@ def start(options: dict, profile: str | None = None, extra: list[str] | None = N
     if ((not switches or switches[-1] == "--record") and not orchestrator_status(port)["running"]
             and any(orchestrator_status(line.bridge_port)["running"] for line in LINES if line.bridge_port != port)):
         raise ValueError("另一条控制线正在试玩：两条线不同时录像。这次请关掉“OBS 录屏”再开始")
+    given = dict(zip(argv, argv[1:]))
+    if "--no-agent" not in argv and _label_in_use(given.get("--agent"), given.get("--mode") == "explore", port):
+        raise ValueError(f"另一条控制线正在用智能体标签 {given['--agent']}：同一个标签是同一个容器和工作区，"
+                         "两条线要用不同的标签。换一个标签再开始")
     return {**_launch(argv, port), "command": command_line(argv)}
 
 
@@ -1487,6 +1497,8 @@ def resume(run_dir: str, fresh_session: bool = False, new_recording: bool = Fals
     if not row or not row["resumable"]:
         raise ValueError("只能续跑已挂起的试玩或最近一次仍保持冻结的运行")
     port = row.get("bridge_port", 47774)       # 续跑回到原来那条控制线
+    if _label_in_use(row.get("agent"), row.get("mode") == "explore", port):
+        raise ValueError(f"另一条控制线正在用这次试玩的智能体标签 {row['agent']}，等那边结束再续跑")
     if row.get("parked"):
         if fresh_session:
             raise ValueError("挂起续跑须接回原会话，不能另起新会话")

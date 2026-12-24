@@ -7,7 +7,8 @@
   （副本 Saves 里的 modsettings-CelesteAIRuntime.celeste），撤销时改回默认。
 
 每条线各有一把“只许一个主控”的锁、各自的最新运行指针（runs/lines/<桥接端口>.txt）和控制台启动记录；
-两条线互不阻挡。runs/latest.txt 只记第一条线（网页 HUD、OBS 浏览器源、聊天会话照旧跟随它），
+两条线互不阻挡。智能体标签另有一把锁：容器和工作区按标签分开，两条线用同一个标签会互相顶掉容器，所以后来的那个会被拒绝。
+runs/latest.txt 只记第一条线（网页 HUD、OBS 浏览器源、聊天会话照旧跟随它），
 第二条线只记在自己的指针里，控制台用 ?line=<桥接端口> 查看和控制它。
 第二条线不录像：OBS 只连一个时钟端口，录像只在第一条线上做。
 """
@@ -83,6 +84,13 @@ def controller_mutex(bridge_port: int = DEFAULT_BRIDGE_PORT) -> str:
     if type(bridge_port) is not int or not 1024 <= bridge_port <= 65535:
         raise ValueError('桥接端口无效')
     return MUTEX_BASE if bridge_port == DEFAULT_BRIDGE_PORT else f'{MUTEX_BASE}-{bridge_port}'
+
+
+def agent_mutex(agent: str, explore: bool) -> str:
+    """“这个智能体标签正在用”的锁，名字就是容器名：标签和模式相同的试玩共用一个容器和工作区。
+    Windows 的目录不分大小写，只差大小写的两个标签也是同一个工作区。"""
+    from .container import container_name
+    return 'Local\\' + container_name(agent + ('-explore' if explore else '')).lower()
 
 
 def mutex_exists(name: str) -> bool:

@@ -396,6 +396,9 @@ def ensure_container(cfg: RunConfig, log=print) -> str:
         stale = not _sim_mount_matches(cfg, mounted) or not _ref_mount_matches(cfg, mounted) or git_stale or container_image != image_id or any(current.get(k, LABEL_DEFAULTS.get(k)) != v
                                                    for k, v in _labels(cfg).items())
         if stale:
+            from .game_process import agent_label_busy
+            if agent_label_busy(cfg.agent, cfg.knowledge_profile == "explore"):
+                raise RuntimeError(f"容器 {name} 正在被另一个主控使用，没有重建它。两条控制线要用不同的智能体标签；请换一个标签，或等那边结束")
             log(f"[container] {name} 的镜像或配置已变化，重建（工作区、会话与 /tmp 保留）")
             archive, expected = _save_tmp(name)
             _workspace_git(cfg)  # A long /tmp backup must not hide a changed layout.

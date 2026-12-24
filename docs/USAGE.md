@@ -88,7 +88,7 @@ docker build -t celeste-agent:0.1 agent-container
 
 第一次构建约 1～2 分钟。镜像里有固定版本的 Claude Code（2.1.354）、Python 3 与 numpy、scipy、numba、pillow、networkx、gcc / g++，没有任何游戏文件。
 
-验收脚本会创建（或复用）智能体容器 `celeste-agent-<标签>`（上例是 `celeste-agent-opus`），逐项检查并打印"通过 / 不通过"：
+验收脚本会创建（或复用）智能体容器 `celeste-agent-<标签>`（上例是 `celeste-agent-opus`），逐项检查并打印"通过 / 不通过"。这个标签正在试玩、准备或聊天时会拒绝，等它结束再验收：
 
 | 类别 | 检查内容 |
 | --- | --- |

@@ -240,6 +240,16 @@ def main():
                         help='接班会话：同一工作区与容器里开一个全新的会话，新建运行目录记下它，之后 --resume 新目录续跑')
     args = parser.parse_args()
     try:
+        state = load_json(args.run / "run_state.json")
+    except (OSError, ValueError):
+        state = {}                       # 读不出来的运行由 chat() 报告
+    if state.get("agent"):
+        from .game_process import hold_agent_label
+        try:
+            hold_agent_label(state["agent"], state.get("knowledge_profile") == "explore")
+        except RuntimeError as exc:
+            raise SystemExit(str(exc)) from None
+    try:
         asyncio.run(chat(args.run.resolve(), args.name_save, args.allow_programs, args.sim, args.fresh_session))
     except BaseException as exc:
         directory = run_log.current_directory()   # Refusals before the session starts stay in the console log.
