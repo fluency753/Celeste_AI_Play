@@ -142,14 +142,16 @@ internal static class CampaignMods {
                 !ReferenceEquals(owner.GetField("level")?.GetValue(callback.Target), level))
             return false;
         // Exact callback identities from the installed release, not menu text.
+        // The confirmation's buttons are b__0 save, b__1 do not save and b__2 cancel;
+        // b__3 and b__4 are the menu's own pause and back handlers, never an item.
         switch (callback.Method.Name) {
-            case "<openReturnToLobbyConfirmMenu>b__4":
+            case "<openReturnToLobbyConfirmMenu>b__2":
                 return true;
             case "<onCreatePauseMenuButtons>b__1":
-            case "<openReturnToLobbyConfirmMenu>b__3":
+            case "<openReturnToLobbyConfirmMenu>b__1":
                 action = "return_to_map";
                 break;
-            case "<openReturnToLobbyConfirmMenu>b__2":
+            case "<openReturnToLobbyConfirmMenu>b__0":
                 action = "save_quit";
                 break;
             default:

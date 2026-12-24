@@ -315,7 +315,7 @@ using (var registration = new ILHook(nativePause, registerRetry)) {
 }
 Console.WriteLine("PASS: real native pause menus retain two stacked retry decorators in both hook orders, with exact item, delegate, Level and Session");
 
-if (args.Length > 1 && args[1] != "--sj-hint") {
+if (args.Length > 1 && !args[1].StartsWith("--")) {
     using var zip = ZipFile.OpenRead(args[1]);
     using var source = zip.GetEntry("dll/VivHelper.dll")!.Open();
     using var dll = new MemoryStream();
@@ -336,6 +336,76 @@ if (args.Length > 1 && args[1] != "--sj-hint") {
     Check((bool)session.GetType().GetProperty("PausedRetryCheck", flags)!.GetValue(session)!,
         "The installed VivHelper callback did not retain its pre-retry effect");
     Console.WriteLine("PASS: installed VivHelper IL hook retains its flag and executes the native Retry callback");
+}
+int collabIndex = Array.IndexOf(args, "--collab");
+if (collabIndex >= 0) {
+    // The installed Collab Utils 2 builds its own menus here, so the bridge's callback table is compared with the
+    // real compiler-generated names instead of a copy of them.
+    using var zip = ZipFile.OpenRead(args[collabIndex + 1]);
+    using var source = zip.GetEntry("bin/CollabUtils2.dll")!.Open();
+    using var dll = new MemoryStream();
+    source.CopyTo(dll);
+    dll.Position = 0;
+    var assembly = AssemblyLoadContext.Default.LoadFromStream(dll);
+    object Part(string name) => Activator.CreateInstance(assembly.GetType("Celeste.Mod.CollabUtils2." + name, throwOnError: true)!)!;
+    var moduleType = assembly.GetType("Celeste.Mod.CollabUtils2.CollabModule", throwOnError: true)!;
+    var module = (EverestModule)RuntimeHelpers.GetUninitializedObject(moduleType);
+    module.Metadata = new EverestModuleMetadata { Name = "CollabUtils2", Version = new(1, 13, 6) };
+    var session = Part("CollabSession");
+    typeof(EverestModule).GetProperty("_Session", flags)!.SetValue(module, session);
+    typeof(EverestModule).GetProperty("_Settings", flags)!.SetValue(module, Part("CollabSettings"));
+    moduleType.GetField("Instance", flags)!.SetValue(null, module);
+    var modules = (List<EverestModule>)typeof(Everest).GetField("_Modules", flags)!.GetValue(null)!;
+    modules.Add(module);
+    const string Lobby = "test/lobby";
+    AreaData.Areas.Add(new AreaData { ID = AreaData.Areas.Count, SID = Lobby });
+    session.GetType().GetProperty("LobbySID")!.SetValue(session, Lobby);
+    string Key(string id) => Dialog.Language.Dialog[id.ToUpperInvariant()] = Dialog.Language.Cleaned[id.ToUpperInvariant()] = id;
+    string back = Key("collabutils2_returntolobby"), save = Key("collabutils2_returntolobby_confirm_save"),
+        leave = Key("collabutils2_returntolobby_confirm_donotsave"), cancel = Key("collabutils2_returntolobby_confirm_cancel"),
+        plainLeave = Key("menu_return_continue"), plainCancel = Key("menu_return_cancel");
+    var helper = assembly.GetType("Celeste.Mod.CollabUtils2.UI.ReturnToLobbyHelper", throwOnError: true)!;
+    void Admit(string sid) => MapTaskBoundary.Bind(System.Text.Json.JsonSerializer.SerializeToElement(
+        new { owner = "lobby-menu", slot = 0, maps = new[] { new { sid, mode = 0 } } }));
+    TextMenu.Button[] Confirmation(bool canSave) {
+        session.GetType().GetProperty("SaveAndReturnToLobbyAllowed")!.SetValue(session, canSave);
+        var level = Level();
+        Scene(level);
+        helper.GetMethod("openReturnToLobbyConfirmMenu", flags)!.Invoke(null, new object[] { level, 0 });
+        return level.Entities.ToAdd.OfType<TextMenu>().Single().Items.OfType<TextMenu.Button>().ToArray();
+    }
+    string? Rule(TextMenu.Item item, ActionPermissions permissions) =>
+        new ActionPolicy(permissions, settingsMenus: false).CheckMenu(item)?.RuleId;
+    ActionPermissions none = new(), task = new(true, true, false), saving = new(false, false, true);
+    try {
+        Admit(Lobby);
+        var withSave = Confirmation(canSave: true);
+        Check(withSave.Select(item => item.Label).SequenceEqual(new[] { save, leave, cancel }), "Collab Utils 2 changed its return-to-lobby confirmation");
+        Check(Rule(withSave[0], task) == "permission.save_quit" && Rule(withSave[0], saving) == null, "Saving before the lobby return does not follow save_quit");
+        Check(Rule(withSave[1], task) == null && Rule(withSave[1], none) == "permission.return_to_map"
+            && Rule(withSave[1], saving) == "permission.return_to_map", "Leaving without saving does not follow return_to_map");
+        Check(Rule(withSave[2], none) == null, "Cancelling the lobby return was blocked");
+        var plain = Confirmation(canSave: false);
+        Check(plain.Select(item => item.Label).SequenceEqual(new[] { plainLeave, plainCancel }), "Collab Utils 2 changed its confirmation without saving");
+        Check(Rule(plain[0], task) == null && Rule(plain[0], none) == "permission.return_to_map" && Rule(plain[1], none) == null,
+            "The confirmation without saving is misclassified");
+
+        var paused = Level();
+        Scene(paused);
+        var pauseMenu = Menu("menu_pause_return");
+        helper.GetMethod("onCreatePauseMenuButtons", flags)!.Invoke(null, new object[] { paused, pauseMenu, false });
+        var entry = pauseMenu.Items.OfType<TextMenu.Button>().Single();
+        Check(entry.Label == back && Rule(entry, task) == null && Rule(entry, none) == "permission.return_to_map",
+            "The pause menu's return-to-lobby button does not follow return_to_map");
+
+        Admit("test/elsewhere");
+        Check(Rule(Confirmation(canSave: true)[1], task) == "map_task.lobby_return", "A lobby outside the map task scope was admitted");
+    } finally {
+        MapTaskBoundary.Clear();
+        modules.Remove(module);
+        AreaData.Areas.RemoveAt(AreaData.Areas.Count - 1);
+    }
+    Console.WriteLine("PASS: installed Collab Utils 2 return-to-lobby menus map save, leave and cancel to their own permissions and keep the map scope");
 }
 int sjHintIndex = Array.IndexOf(args, "--sj-hint");
 if (sjHintIndex >= 0) {
