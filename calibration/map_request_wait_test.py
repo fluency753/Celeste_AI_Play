@@ -183,6 +183,8 @@ class MapRequestCases:
         await self.play([[ASK]])
         await self.waits(1)
         for number in range(MAX_IDLE_TURNS + 1):       # 每次只回话、不调用工具
+            # 上一轮还没结束就发的消息会并进那一轮（Codex），不另开一轮：等它回到等待再发下一句
+            await self.until(lambda: len(self.messages) == number + 1 and self.metrics.state.status == 'map_wait')
             self.runner.control.enqueue('message' if number % 2 else 'note', f'第 {number} 句话')
             await self.until(lambda: len(self.messages) == number + 2)
             self.assertIn(f'第 {number} 句话', self.messages[-1])
