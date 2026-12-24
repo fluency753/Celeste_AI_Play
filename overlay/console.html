@@ -1166,7 +1166,7 @@ const ui = { options: null, segOff: {}, status: null, control: null, controlRun:
              chapters: [0], sides: [], mode: "explore", map: "celeste", hudTouched: false, previewTimer: 0, previewOk: false, lastFeed: "",
              tune: {}, kb: {}, kbFile: null, kbView: "edit", page: "run", aboutLoaded: false,
              profiles: null, profileBaseline: null, profileDirty: false, settingsLoading: true, settingsError: null,
-             modelsLoading: false, leaving: false, line: 47774, lineSaves: {}, launchShown: new Set(), launchDismissed: new Set() };
+             modelsLoading: false, leaving: false, line: 47774, lineSaves: {}, lineDrafts: {}, launchShown: new Set(), launchDismissed: new Set() };
 
 // ---------------------------------------------------------------- 控制线（orchestrator/lines.py）
 // 第一条线（桥接 47774）的请求不带参数，与只有一个游戏时完全一样；选中第二条线时，状态、当前运行与控制都带上 line。
@@ -1193,6 +1193,8 @@ function renderLineBar() {
 async function selectLine(port) {
   if (port === ui.line) return;
   ui.lineSaves[ui.line] = $("save").value;      // 两个游戏的存档各是各的：切回来时还是这条线原来选的那个
+  ui.lineDrafts[ui.line] = $("message").value;  // 写到一半的话留在原来那条线，免得发给另一条
+  $("message").value = ui.lineDrafts[port] || "";
   ui.line = port; ui.control = null; ui.controlRun = null; ui.hud = null; ui.lastFeed = "";
   if (ui.taskMaps) {                            // 目录是从原来那个游戏里读的，两个游戏装的图可能不同
     ui.taskMaps = null; $("mapTaskMap").replaceChildren();
@@ -2643,6 +2645,7 @@ async function refreshStatus() {
 }
 
 async function refreshRuns() {
+  if (!ui.status) await refreshStatus();      // 要先知道哪几条线在跑，不然刚打开页面时正在跑的会显示成异常退出
   try { ui.runs = await getJSON("/api/console/runs"); } catch (e) { return; }
   const list = $("runs");
   list.replaceChildren(...ui.runs.map(r => {
@@ -2652,7 +2655,9 @@ async function refreshRuns() {
     title.textContent = `${r.agent} · ${when}`;
     const meta = document.createElement("span"); meta.className = "meta";
     const mode = r.mode === "explore" ? "探索" : "速通";
-    const current = running() && ui.status && ui.status.run && ui.status.run.dir === r.dir;
+    // 哪条线上正在跑的都算“进行中”，不只是现在看的这条线
+    const current = linesList().some(l => l.running && l.run === r.dir)
+                 || running() && ui.status && ui.status.run && ui.status.run.dir === r.dir;
     // 续跑回到这次运行原来的那条控制线：那条线上有主控在运行时不能续跑
     const lineBusy = (r.bridge_port ?? FIRST_LINE) === ui.line ? running()
                    : linesList().some(l => l.bridge_port === r.bridge_port && l.running);
@@ -2661,12 +2666,13 @@ async function refreshRuns() {
       + (r.total_time_ticks ? ` · 章节计时 ${ticksText(r.total_time_ticks)}` : "") + (r.deaths != null ? ` · 死亡 ${r.deaths}` : "");
     const side = document.createElement("span"); side.className = "side";
     const tag = document.createElement("span"); tag.className = "tag";
-    if (r.completed) { tag.classList.add("ok"); tag.textContent = "通关"; }
+    if (current) { tag.textContent = r.recording_pending ? "正在录像" : "无录像"; }
+    else if (r.completed) { tag.classList.add("ok"); tag.textContent = "通关"; }
     else if (r.parked) { tag.textContent = r.resumable ? "已挂起 · 可续跑" : "挂起 · 待交还游戏"; }
     else if (r.resumable) { tag.classList.add("frozen"); tag.textContent = "游戏冻结中"; }
     else if (r.game_released === false) { tag.textContent = "停下时保持冻结"; }
     else tag.textContent = r.recording ? (r.pure ? "录像 + 纯享版" : "有录像") : "无录像";
-    if(r.recording_pending)tag.textContent += ' · 录像待续接／收尾';
+    if (r.recording_pending && !current) tag.textContent += " · 录像待续接／收尾";
     if(r.chapter_videos?.length)tag.textContent += ` · ${r.chapter_videos.length} 章视频`;
     side.appendChild(tag);
     if (r.resumable) {

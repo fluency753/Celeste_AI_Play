@@ -24,6 +24,7 @@ class ConsoleLinesPageTests(unittest.TestCase):
         except ImportError:
             self.skipTest('Playwright is needed to check the console')
         self.expect, self.catalogs, self.hold, self.held = expect, [], None, None
+        self.busy = getattr(self, 'busy', False)
 
         async def handle(route):
             url = urlparse(route.request.url)
@@ -41,6 +42,10 @@ class ConsoleLinesPageTests(unittest.TestCase):
                     'machine': {}, 'last': {}, 'profiles': {'stored': True, 'selected': 'mine', 'profiles': [{'id': 'mine', 'name': '我的'}],
                         'current': {'id': 'mine', 'name': '我的', 'readonly': False, 'form': {'pins': [], 'mode': 'explore'}}}})
             if url.path == '/api/console/status':
+                if self.busy:
+                    await asyncio.sleep(.3)      # 比运行记录晚到
+                    return await route.fulfill(json={'game': {}, 'obs': {}, 'orchestrator': {'running': True}, 'run': {'dir': f'runs/{line}', 'state': {}},
+                                                     'lines': [{**row, 'running': True, 'run': f'runs/{row["bridge_port"]}'} for row in ROWS]})
                 broken = {'failed': True, 'launched_wall': self.started, 'host_exit_code': 2, 'log_tail': '第一条线的报错'}
                 return await route.fulfill(json={'game': {}, 'obs': {}, 'lines': ROWS,
                                                  'orchestrator': {'running': False, **(broken if line == FIRST else {})}})
@@ -52,6 +57,10 @@ class ConsoleLinesPageTests(unittest.TestCase):
                     self.held.set()
                     await self.hold.wait()
                 return await route.fulfill(json={'run': f'runs/{line}', 'control': {}})
+            if url.path == '/api/console/runs':
+                return await route.fulfill(json=[{'dir': f'runs/{port}', 'agent': name, 'stamp': f'20261224-0004{number}0', 'bridge_port': port, 'line': number,
+                                                  'finished': port is None, 'recording_pending': port == FIRST, 'game_released': None}
+                                                 for number, port, name in ((2, SECOND, 'b'), (1, FIRST, 'a'), (3, None, '以前的'))])
             if url.path == '/api/models':
                 return await route.fulfill(json={'models': [{'id': 'opus', 'efforts': ['high'], 'default_effort': 'high'}]})
             return await route.fulfill(json={'/api/console/kb': {'documents': [], 'deny': [], 'allow': []}, '/api/console/runs': [],
@@ -111,6 +120,29 @@ class ConsoleLinesPageTests(unittest.TestCase):
             await page.evaluate('document.getElementById("refreshSaves").click()')
             await page.wait_for_function('!document.getElementById("refreshSaves").disabled')
             await self.expect(page.locator('#save')).to_have_value('slot:0')
+        self.run_page(check)
+
+    def test_runs_on_both_lines_are_listed_as_running(self):
+        self.busy = True
+        async def check(page):
+            rows = page.locator('#runs li')
+            for number in (1, 2):
+                await self.switch(page, number)
+                await page.evaluate('refreshRuns()')
+                await self.expect(rows).to_have_count(3)
+                await self.expect(rows.nth(0)).to_contain_text('进行中')
+                await self.expect(rows.nth(1)).to_contain_text('进行中')
+                self.assertEqual(await page.locator('#runs li .tag').all_text_contents(), ['无录像', '正在录像', '无录像'])
+        self.run_page(check)
+
+    def test_a_half_written_message_stays_on_its_line(self):
+        async def check(page):
+            await page.evaluate('document.getElementById("message").value = "给第一条线的话"')
+            await self.switch(page, 2)
+            await self.expect(page.locator('#message')).to_have_value('')
+            await page.evaluate('document.getElementById("message").value = "给第二条线的话"')
+            await self.switch(page, 1)
+            await self.expect(page.locator('#message')).to_have_value('给第一条线的话')
         self.run_page(check)
 
     def test_a_late_reply_for_the_other_line_is_dropped(self):
