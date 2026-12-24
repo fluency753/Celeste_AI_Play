@@ -227,7 +227,7 @@ winget install Gyan.FFmpeg
 .\.venv\Scripts\python.exe tools\build_obs_plugin.py
 ```
 
-不写 `--obs-dir` 时，脚本依次在 `configs\local.recording.json` 的 `obs_dir`、`C:\Program Files\obs-studio` 与各个 Steam 库里找 OBS；找不到或装在别处时用 `--obs-dir "<OBS 安装目录>"` 指定。
+不写 `--obs-dir` 时，建过私有 OBS（`local\obs`）就装进它；没建过就依次在 `configs\local.recording.json` 的 `obs_dir`、`C:\Program Files\obs-studio` 与各个 Steam 库里找。找不到或装在别处时用 `--obs-dir "<OBS 安装目录>"` 指定：指定了就只用那一份，目录不对时报错退出，不会装到别的 OBS 里。用的是哪一份，脚本开始时先打印出来。
 
 新建 `configs\local.recording.json`（只写要改的键，默认值在 `configs\recording.json`）：
 

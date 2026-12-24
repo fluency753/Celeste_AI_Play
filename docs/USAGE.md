@@ -483,7 +483,7 @@ M5 验收（2026-10-23，桥接 0.7.0，当时的网页 HUD）：`python calibra
    .\.venv\Scripts\python.exe tools\build_obs_plugin.py
    ```
 
-   OBS 目录自动查找（`configs\local.recording.json` 的 `obs_dir`、Program Files、各个 Steam 库），找不到时用 `--obs-dir "<OBS 安装目录>"` 指定。OBS 更新后要重新构建，并重跑下面的校准测试。
+   OBS 目录自动查找（`configs\local.recording.json` 的 `obs_dir`、Program Files、各个 Steam 库），找不到时用 `--obs-dir "<OBS 安装目录>"` 指定。指定了就只用那一份，目录不对时报错退出，不会装到别的 OBS 里。OBS 更新后要重新构建，并重跑下面的校准测试。
 3. 本机设置写进 `configs\local.recording.json`（不入库，只写要改的键；默认值见 `configs\recording.json`）：
 
    ```json

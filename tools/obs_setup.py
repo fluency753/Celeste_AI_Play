@@ -81,20 +81,23 @@ def label() -> str:
     return "私有 OBS" if private_root() else "OBS"
 
 
-def personal_obs_dir(explicit: str | None = None) -> Path:
+def personal_obs_dir() -> Path:
     """你自己的 OBS 的安装目录（不是私有 OBS）。"""
     from orchestrator.gamepaths import obs_candidates
-    for path in obs_candidates(explicit, load_config().get("obs_dir")):
+    for path in obs_candidates(configured=load_config().get("obs_dir")):
         if not _inside(path, PRIVATE_ROOT):
             return path
     raise SystemExit("找不到 OBS：用 --obs-dir 指定安装目录，或写进 configs/local.recording.json 的 obs_dir")
 
 
 def find_obs_dir(explicit: str | None) -> Path:
-    """主控用的 OBS 的安装目录：有私有 OBS 时就是它（--obs-dir 明确指定时除外）。"""
-    if not explicit and (root := private_root()):
-        return root
-    return personal_obs_dir(explicit)
+    """主控用的 OBS 的安装目录：有私有 OBS 时就是它。用 --obs-dir 指定了就只用那一份，用不了时报错，不改用别的。"""
+    if explicit is not None:
+        path = Path(explicit)
+        if not (path / "bin" / "64bit" / "obs64.exe").is_file():
+            raise SystemExit(f"--obs-dir 指定的 {path} 里没有 bin\\64bit\\obs64.exe，不是 OBS 的安装目录；没有改用别的 OBS")
+        return path
+    return private_root() or personal_obs_dir()
 
 
 # ---------------------------------------------------------------- 配置文件与场景集合

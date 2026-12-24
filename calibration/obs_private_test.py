@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from tools import obs_setup
+from tools import build_obs_plugin, obs_setup
 
 
 def touch(path: Path, data: bytes = b'x') -> Path:
@@ -108,6 +108,24 @@ class PrivateObsTests(unittest.TestCase):
         self.assertTrue((self.personal / 'obs-plugins/64bit/celeste-lockstep.dll').is_file())
         marker = json.loads((self.private / 'celeste-ai-obs.json').read_text(encoding='utf-8'))
         self.assertEqual((marker['format'], marker['version']), (1, '32.2.2'))
+
+    def test_an_explicit_obs_directory_is_never_swapped_for_another_one(self):
+        self.create()
+        self.assertEqual(obs_setup.find_obs_dir(str(self.private)), self.private)   # 指定的就是私有 OBS
+        for wrong in (self.root / 'no-such-obs', self.personal / 'bin', ''):
+            with self.assertRaises(SystemExit) as caught:
+                obs_setup.find_obs_dir(str(wrong))
+            self.assertIn('--obs-dir', str(caught.exception))
+        # 编插件：目录不对时在下载头文件之前就退出，哪一份 OBS 都不动
+        with patch('sys.argv', ['build_obs_plugin.py', '--obs-dir', str(self.root / 'no-such-obs')]), \
+                patch('tools.build_obs_plugin.obs_running', return_value=False), \
+                patch('tools.build_obs_plugin.obs_version', return_value='33.0.3'), \
+                patch('tools.build_obs_plugin.zig'), \
+                patch('tools.build_obs_plugin.fetch_headers', return_value=self.root) as fetch, \
+                patch('tools.component_package.install_obs') as install:
+            self.assertRaises(SystemExit, build_obs_plugin.main)
+        fetch.assert_not_called()
+        install.assert_not_called()
 
     def test_move_personal_plugin_keeps_a_backup_and_update_keeps_private_state(self):
         touch(self.root / 'repo/build/obs-plugin/celeste-lockstep.dll', b'built')
