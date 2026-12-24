@@ -1,9 +1,11 @@
 """实机冒烟工具的核对部分：用造出来的运行目录核对各项判断；真正的启动只在 Windows 实机上做。"""
 import contextlib
 import io
+import itertools
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -111,6 +113,26 @@ class SmokeCheckTests(unittest.TestCase):
         code, text = self.check()
         self.assertEqual(code, 0, text)
         self.assertIn('[未覆盖] 到达停止条件', text)
+
+    def test_waiting_ends_when_the_controller_exits_without_a_summary(self):
+        # 主控开局就因异常退出时不会有总结；以前要一直等到预算和宽限用完（45 分钟）
+        (self.run / 'summary.json').unlink()
+        args = SimpleNamespace(max_minutes=25, grace_minutes=20, bridge_port=47774)
+        states = iter([{'running': True, 'failed': False},
+                       {'running': False, 'failed': True, 'log_tail': 'RuntimeError: 未能进入存档'}])
+        clock = itertools.count(0, 60)
+        with (patch('overlay.console_api.orchestrator_status', side_effect=lambda port: next(states)),
+              patch.object(smoke_run, 'time', SimpleNamespace(monotonic=lambda: next(clock), sleep=lambda _s: None)),
+              contextlib.redirect_stdout(io.StringIO()),
+              self.assertRaisesRegex(SystemExit, '没有写总结就退出了.*\n.*未能进入存档')):
+            smoke_run.wait(self.run, args)
+
+    def test_waiting_returns_once_the_summary_is_written(self):
+        args = SimpleNamespace(max_minutes=25, grace_minutes=20, bridge_port=47774)
+        states = iter([{'running': True, 'failed': False}, {'running': False, 'failed': False}])
+        with (patch('overlay.console_api.orchestrator_status', side_effect=lambda port: next(states)),
+              patch.object(smoke_run.time, 'sleep'), contextlib.redirect_stdout(io.StringIO())):
+            smoke_run.wait(self.run, args)
 
     def test_missing_summary_and_segment_syntax(self):
         (self.run / 'summary.json').unlink()

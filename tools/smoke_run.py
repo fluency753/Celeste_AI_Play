@@ -144,9 +144,12 @@ def wait(run: Path, args) -> None:
     deadline = time.monotonic() + args.max_minutes * 60 + args.grace_minutes * 60
     shown = 0.0
     while True:
-        finished = (run / 'summary.json').exists() and not console_api.orchestrator_status(args.bridge_port)['running']
-        if finished:
-            return
+        status = console_api.orchestrator_status(args.bridge_port)
+        if not status['running']:
+            if (run / 'summary.json').exists():
+                return
+            if status['failed']:            # 主控已经退出，不会再有总结：不用等到预算用完
+                raise SystemExit(f"主控没有写总结就退出了；运行目录 {run}：\n{status.get('log_tail')}")
         if time.monotonic() > deadline:
             raise SystemExit(f'超过 {args.max_minutes + args.grace_minutes:g} 分钟还没有结束；运行目录 {run}。'
                              '主控可能还在运行，在控制台里查看或停止')
