@@ -120,6 +120,10 @@ def skip_by_pause_menu(client, on_step: StepHook | None = None, max_wait_frames:
     return True, obs, used, "skipped"
 
 
+class NoExitOption(RuntimeError):
+    """暂停菜单里没有允许用的退出选项。"""
+
+
 def leave_level_by_pause_menu(client, max_wait_frames: int = 60, *, allowed_exit_ids=None) -> dict:
     """在关卡里用暂停菜单"返回地图"（没有就选"保存并退出"），回到选章页。返回最新观测。"""
     def step(inputs: list[str]) -> dict:
@@ -155,7 +159,7 @@ def leave_level_by_pause_menu(client, max_wait_frames: int = 60, *, allowed_exit
     ids = [it.get("id") for it in menu["items"]]
     wanted = next((key for key in exit_ids if key in ids),None)
     if wanted is None:
-        raise RuntimeError('当前菜单没有可用的保存退出选项')
+        raise NoExitOption('当前菜单没有可用的保存退出选项')
     target = next(it["index"] for it in menu["items"] if it.get("id") == wanted)
     for _ in range(len(menu["items"]) + 2):
         if menu["selection"] == target:

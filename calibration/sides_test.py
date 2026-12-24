@@ -14,7 +14,7 @@ from orchestrator.config import CHAPTER_SIDS, chapter_name_by_id, chapter_number
 from orchestrator.launch_options import build, command_line, normalize
 from orchestrator.segments import (Piece, load_table, parse_chapters, parse_segments, piece_label, pieces_of,
                                    plan_has_sides, validate_segments)
-from tools.enter_save import PANEL_PROGRESS_FRAMES, PANEL_SIDES, enter_save, travel_to
+from tools.enter_save import PANEL_PROGRESS_FRAMES, PANEL_SIDES, area_id, enter_save, travel_to
 
 import detour_test
 
@@ -341,6 +341,81 @@ class MacroTests(unittest.TestCase):
         self.assertEqual((obs['level']['side'], game.entered), ('A', (4, 'Normal', 0)))
         with self.assertRaisesRegex(ValueError, '只从章节开头'):
             enter_save(game, 's', chapter=4, side='B', checkpoint=1)
+
+
+class ModMapGame(PanelGame):
+    """装了 Mod 图的选章页：左右只在当前图集里移动，上下换图集（官图 0～10 排在最前面，从官图再往上绕回最后一个）。
+    换图集要放一段动画，期间按键被忽略。lobby=True 时关卡是合集里的图，暂停菜单只有“返回大厅”，没有“返回地图”。"""
+    SETS, SWITCH = ((0, 10), (11, 12), (13, 13), (14, 19), (20, 25), (142, 142)), 45
+
+    def __init__(self, area, sid=None, lobby=False):
+        super().__init__()
+        self.area, self.sid, self.lobby, self.switching = area, sid, lobby, 0
+        if sid is not None:
+            self.scene = 'level'
+
+    def obs(self):
+        if self.scene == 'level' and self.area > 10:
+            area, self.area = self.area, 4
+            obs = super().obs()
+            self.area = area
+            obs['level']['sid'] = self.sid
+            if self.paused and self.lobby:
+                obs['pauseMenu']['items'][1:] = [{'index': 1, 'id': 'menu_pause_savequit', 'selectable': True, 'disabled': False},
+                                                 {'index': 2, 'id': None, 'label': '返回大厅', 'selectable': True, 'disabled': False}]
+            return obs
+        obs = super().obs()
+        if self.switching:
+            obs['menu'] = {'current': 'OuiHelper_ChapterSelect_LevelSet', 'next': 'OuiChapterSelect'}
+        return obs
+
+    def press(self, key):
+        if self.scene != 'select' or key not in 'UDLR':
+            return super().press(key)
+        if self.switching:
+            self.ignored += 1
+            return
+        self.keys.append((self.scene, key))
+        at = next(i for i, (first, last) in enumerate(self.SETS) if first <= self.area <= last)
+        if key in 'UD':
+            self.switching = self.SWITCH
+            self.area = self.SETS[at - 1][1] if key == 'U' else self.SETS[(at + 1) % len(self.SETS)][0]
+        else:
+            first, last = self.SETS[at]
+            self.area = min(last, max(first, self.area + (1 if key == 'R' else -1)))
+
+    def tick(self):
+        super().tick()
+        self.switching = max(0, self.switching - 1)
+        if self.scene == 'panel' and self.area > 10:
+            self.scene, self.busy = 'select', 0         # 大厅返回地图后停在它那个图集的选章页
+
+
+class ModMapSaveTests(unittest.TestCase):
+    """存档上次玩的是 Mod 图，这次要玩官图。"""
+    def enter(self, game):
+        return enter_save(game, 's', chapter=4, save_slot=3)
+
+    def test_an_official_chapter_is_reached_from_a_mod_map_set(self):
+        game = ModMapGame(20)
+        self.assertEqual(self.enter(game)['level']['sid'], RIDGE)
+        self.assertEqual([k for where, k in game.keys if where == 'select'], ['U'] * 4 + ['L'] * 6 + ['C'])
+        self.assertEqual((game.entered, game.ignored), ((4, 'Normal', 0), 0))
+
+    def test_a_mod_map_with_a_number_in_its_name_is_not_taken_for_an_official_chapter(self):
+        self.assertIsNone(area_id('StrawberryJam2021/4-Expert/Agent'))
+        game = ModMapGame(20, 'StrawberryJam2021/4-Expert/Agent')
+        self.assertEqual(self.enter(game)['level']['sid'], RIDGE)
+
+    def test_a_collab_map_without_return_to_map_is_explained_instead_of_reloading_it(self):
+        game = ModMapGame(20, 'StrawberryJam2021/1-Beginner/NotYourBadeline', lobby=True)
+        with self.assertRaisesRegex(RuntimeError, '停在 Mod 图 StrawberryJam2021/1-Beginner/NotYourBadeline 里.*先返回大厅'):
+            self.enter(game)
+        self.assertEqual([k for _, k in game.keys], ['P'])         # 只打开过暂停菜单，没有保存退出
+
+    def test_travel_leaves_a_mod_map_set_too(self):
+        game = ModMapGame(20)
+        self.assertEqual(travel_to(game, 's', 4, (0, 1), save_slot=3)['level']['sid'], RIDGE)
 
 
 class SessionTests(unittest.TestCase):
