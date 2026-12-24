@@ -64,6 +64,26 @@ class RecordingSessionTests(unittest.TestCase):
             recorder.start()
         return recorder
 
+    def test_start_right_after_obs_waits_for_the_plugins_first_status(self):
+        # 插件连上约半秒后才报第一条状态，桥接收到它才算连上：OBS 刚启动就开录，头几次问到的还是“没连上、没有状态”
+        ready, asked = self.hello['clock'], []
+        def call(command, **args):
+            if command == 'hello':
+                asked.append(command)
+                self.hello['clock'] = ready if len(asked) > 4 else {'connected': False, 'lockstep': False, 'plugin': None}
+            return self.call(command, **args)
+        recorder = Recorder(call, RecordOptions(self.directory, 'ffmpeg', '', audio_source='game_nrt'), log=lambda _: None)
+        with patch('orchestrator.recording.gamewindow.ensure_visible'), patch('orchestrator.recording.time.sleep'):
+            recorder.start()
+        self.assertTrue(recorder.started)
+
+    def test_start_without_obs_says_so_instead_of_blaming_the_plugin_version(self):
+        self.hello['clock'] = {'connected': False, 'lockstep': False, 'plugin': None}
+        recorder = Recorder(self.call, RecordOptions(self.directory, 'ffmpeg', '', audio_source='game_nrt'), log=lambda _: None)
+        with patch.object(Recorder, 'PLUGIN_WAIT_S', 0, create=True), self.assertRaisesRegex(RecordingError, '没有连上桥接的时钟端口'):
+            recorder.start()
+        self.assertNotIn('record', [command for command, _ in self.commands])
+
     def test_player_start_lost_reply_retains_ownership_for_adoption(self):
         def lost_reply(command, **args):
             reply = self.call(command, **args)
