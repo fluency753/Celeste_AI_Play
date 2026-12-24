@@ -233,7 +233,7 @@ def make_handler(pinned: Path | None):
                 query = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
                 try:
                     handler = {"/api/console/status": lambda: console_api.status(line_port(query.get("line"))),
-                               "/api/console/options": console_api.options,
+                               "/api/console/options": lambda: console_api.options(line_port(query.get("line"))),
                                "/api/console/runs": console_api.runs, "/api/console/about": console_api.about,
                                "/api/console/prefs": console_api.load_prefs,
                                "/api/console/providers": console_api.providers_list,

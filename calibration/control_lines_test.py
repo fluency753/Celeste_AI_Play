@@ -308,6 +308,18 @@ class ConsoleLineTests(unittest.TestCase):
         self.assertEqual([(r['number'], r['bridge_port'], r['game_dir'], r['running']) for r in rows],
                          [(1, 47774, None, False), (2, 47784, str(copy), False)])
 
+    def test_the_start_form_lists_the_saves_of_the_selected_line(self):
+        for game, slot, name in (('own', 0, 'mine'), ('copy', 3, 'spare')):
+            (self.root / game / 'Saves').mkdir(parents=True)
+            (self.root / game / 'Saves' / f'{slot}.celeste').write_text(f'<SaveData><Name>{name}</Name></SaveData>', encoding='utf-8')
+        with (patch('orchestrator.saves.celeste_dir', return_value=self.root / 'own'),
+              patch('orchestrator.lines.second_line_dir', return_value=self.root / 'copy')):
+            self.assertEqual(self.api.options()['saves'], [{'slot': 0, 'name': 'mine'}])
+            self.assertEqual(self.api.options(47784)['saves'], [{'slot': 3, 'name': 'spare'}])
+        with patch('orchestrator.lines.second_line_dir', return_value=None):
+            shown = self.api.options(47784)
+        self.assertEqual((shown['saves'], '还没有指定第二条线' in shown['saves_error']), ([], True))
+
     def test_line_assignment_refuses_while_that_line_runs(self):
         with patch.object(self.api, 'orchestrator_status', return_value={'running': True}):
             with self.assertRaisesRegex(ValueError, '第二条线'):

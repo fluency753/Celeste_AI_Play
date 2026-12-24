@@ -251,7 +251,19 @@ def campaign_catalog(bridge_port: int, mcp_port: int) -> dict:
     return read_idle_catalog(bridge_port, timeout=3)
 
 
-def options() -> dict:
+def _second_line_game(bridge_port: int):
+    """第二条控制线的游戏（指定给它的 AI 副本目录）；第一条线返回 None，照常自动找。"""
+    from orchestrator.lines import second_line_dir
+    if line_of(bridge_port).number == 1:
+        return None
+    directory = second_line_dir()
+    if directory is None:
+        raise ValueError("还没有指定第二条线的 AI 副本")
+    return directory
+
+
+def options(bridge_port: int = 47774) -> dict:
+    """新运行表单要用的选项。存档列表是这条控制线自己的游戏里的，其余与线无关。"""
     from orchestrator.execution import environment_form_options
     from orchestrator.gamepaths import celeste_dir_info
     from orchestrator.launch_options import DEFAULTS, MAPS
@@ -261,7 +273,7 @@ def options() -> dict:
     saves, saves_error = [], None
     try:
         from orchestrator.saves import inventory
-        saves = inventory()
+        saves = inventory(_second_line_game(bridge_port))
     except Exception as exc:  # noqa: BLE001（没有部署配置时也要能打开控制台）
         saves_error = str(exc)
     deploy = _read_json(REPO_ROOT / "configs" / "local.deploy.json")
@@ -916,7 +928,7 @@ def _button_template(name):
 
 # ---------------------------------------------------------------- 关于页
 
-CONSOLE_VERSION = "1.68.12"     # 控制台的版本（启动器 CelesteAIConsole.exe 的文件版本相同）
+CONSOLE_VERSION = "1.68.13"     # 控制台的版本（启动器 CelesteAIConsole.exe 的文件版本相同）
 GITHUB = "https://github.com/fluency753/Celeste_AI_Play"
 AUTHORS = [{"name": "Fluency", "url": "https://space.bilibili.com/490510003"},
            {"name": "Mechanic Pig", "url": "https://space.bilibili.com/384651096"}]
@@ -1504,13 +1516,8 @@ def instance_launch(bridge_port: int = 47774) -> dict:
     """启动这条控制线的 AI 副本（第一条线是现在选中的游戏位置，第二条线是指定给它的副本；Steam 没开时先静默启动），
     窗口出现后在后台改好标题。"""
     from orchestrator import game_instance
-    from orchestrator.lines import second_line_dir
-    if line_of(bridge_port).number == 1:
-        return game_instance.launch(background=True)
-    directory = second_line_dir()
-    if directory is None:
-        raise ValueError("还没有指定第二条线的 AI 副本")
-    return game_instance.launch(directory, background=True)
+    directory = _second_line_game(bridge_port)
+    return game_instance.launch(background=True) if directory is None else game_instance.launch(directory, background=True)
 
 
 def line_assign(data: dict) -> dict:

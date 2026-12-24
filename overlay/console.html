@@ -1166,7 +1166,7 @@ const ui = { options: null, segOff: {}, status: null, control: null, controlRun:
              chapters: [0], sides: [], mode: "explore", map: "celeste", hudTouched: false, previewTimer: 0, previewOk: false, lastFeed: "",
              tune: {}, kb: {}, kbFile: null, kbView: "edit", page: "run", aboutLoaded: false,
              profiles: null, profileBaseline: null, profileDirty: false, settingsLoading: true, settingsError: null,
-             modelsLoading: false, leaving: false, line: 47774 };
+             modelsLoading: false, leaving: false, line: 47774, lineSaves: {}, launchShown: new Set(), launchDismissed: new Set() };
 
 // ---------------------------------------------------------------- 控制线（orchestrator/lines.py）
 // 第一条线（桥接 47774）的请求不带参数，与只有一个游戏时完全一样；选中第二条线时，状态、当前运行与控制都带上 line。
@@ -1192,10 +1192,16 @@ function renderLineBar() {
 }
 async function selectLine(port) {
   if (port === ui.line) return;
+  ui.lineSaves[ui.line] = $("save").value;      // 两个游戏的存档各是各的：切回来时还是这条线原来选的那个
   ui.line = port; ui.control = null; ui.controlRun = null; ui.hud = null; ui.lastFeed = "";
+  if (ui.taskMaps) {                            // 目录是从原来那个游戏里读的，两个游戏装的图可能不同
+    ui.taskMaps = null; $("mapTaskMap").replaceChildren();
+    $("mapCatalogNote").textContent = "换了控制线，请重新读取这个游戏的地图。";
+  }
   renderLineBar();
   await refreshStatus();
   await refreshRun();
+  await refreshSaves(ui.lineSaves[port]);
 }
 
 async function getJSON(path) {
@@ -1392,8 +1398,8 @@ async function loadOptions() {
   schedulePreview();
 }
 
-function fillSaves() {
-  const o = ui.options, sel = $("save"), previous = sel.value;
+function fillSaves(selected) {
+  const o = ui.options, sel = $("save"), previous = selected || sel.value;
   const opts = (o.saves || []).map(s => new Option(`${s.name}（槽位 ${s.slot}）`, `slot:${s.slot}`));
   opts.push(new Option("新建存档…", "new"));
   sel.replaceChildren(...opts);
@@ -1404,13 +1410,14 @@ function fillSaves() {
   onSaveChange();
 }
 
-async function refreshSaves() {
-  const button = $("refreshSaves");
+async function refreshSaves(selected) {
+  const button = $("refreshSaves"), line = ui.line;
   button.disabled = true;
   try {
-    const o = await getJSON("/api/console/options");
+    const o = await getJSON("/api/console/options" + lineQuery());
+    if (line !== ui.line) return;
     ui.options.saves = o.saves; ui.options.saves_error = o.saves_error; ui.options.game = o.game;
-    fillSaves(); fillGameDir(); schedulePreview();
+    fillSaves(selected); fillGameDir(); schedulePreview();
   } catch (e) { toast("读取存档列表失败：" + e.message, true); }
   finally { button.disabled = false; }
 }
@@ -1910,15 +1917,17 @@ function mapTaskGoal(row, kind, room) {
 }
 
 async function loadMapTaskCatalog() {
-  const button = $("loadMapCatalog");
+  const button = $("loadMapCatalog"), line = ui.line;
   const select = $("mapTaskMap");
   const note = $("mapCatalogNote");
+  const second = line !== FIRST_LINE ? linesList().find(l => l.bridge_port === line) : null;
   button.disabled = true;
   try {
-    const catalog = await postJSON("/api/console/campaign-catalog", {
-      bridge_port: Number($("bridgePort").value || 47774),
-      mcp_port: Number($("mcpPort").value || 47780),
-    });
+    // 第一条线的端口可以在高级设置里改；第二条线用它自己的一组
+    const catalog = await postJSON("/api/console/campaign-catalog", second
+      ? { bridge_port: second.bridge_port, mcp_port: second.mcp_port }
+      : { bridge_port: Number($("bridgePort").value || 47774), mcp_port: Number($("mcpPort").value || 47780) });
+    if (line !== ui.line) return;
     ui.taskMaps = catalog.maps;
     select.replaceChildren(...mapTaskOptions(ui.taskMaps));
     note.textContent = "已读取 " + ui.taskMaps.length + " 个地图入口";
@@ -2576,8 +2585,29 @@ async function deleteProfile() {
 
 // ---------------------------------------------------------------- 状态灯、冻结提示与运行记录
 
+// 这条控制线上启动失败或异常退出的说明；没有，或者点过“知道了”时返回 null。每条线只显示自己的
+function launchProblem(orch) {
+  const open = key => !ui.launchDismissed.has(key);
+  if (orch.ownership_error && open(orch.ownership_run)) return { key: orch.ownership_run, text: orch.ownership_error, log: "" };
+  if (orch.failed && orch.launched_wall && open(orch.launched_wall)
+      && (ui.launchShown.has(orch.launched_wall) || Date.now() / 1000 - orch.launched_wall < 3600))
+    return { key: orch.launched_wall, log: orch.log_tail || "",
+             text: `主控没能完成这次运行就退出了（退出码 ${orch.host_exit_code ?? "—"}），没有写出运行总结。最后几行输出：` };
+  if (orch.crash && open(orch.crash.run))
+    return { key: orch.crash.run, log: orch.crash.log_tail || "",
+             text: (orch.crash.cause
+                 ? `${orch.crash.cause}，主控随后因异常结束：${orch.crash.error}。需要重新启动游戏后续跑；运行总结已写出`
+                 : `主控在运行中因异常退出：${orch.crash.error}。运行总结已写出`)
+               + (orch.crash.error_file ? `，完整异常链见 ${orch.crash.error_file}` : "") + "。运行记录 controller.log 的最后几行：" };
+  return null;
+}
+
 async function refreshStatus() {
-  try { ui.status = await getJSON("/api/console/status" + lineQuery()); } catch (e) { return; }
+  const line = ui.line;
+  let status;
+  try { status = await getJSON("/api/console/status" + lineQuery()); } catch (e) { return; }
+  if (line !== ui.line) return;          // 等回复的时候换了控制线：这是另一条线的状态
+  ui.status = status;
   renderLineBar();
   renderSecondLine();
   const s = ui.status, g = s.game || {}, orch = s.orchestrator || {};
@@ -2602,25 +2632,11 @@ async function refreshStatus() {
     : releaseTarget.process_id
       ? `游戏进程 ${releaseTarget.process_id} 停在当前帧。可以手动交还控制。`
       : "游戏被接管、停在当前帧（章节计时不走），没有主控在运行。不续跑时交还控制，游戏恢复正常运行。";
-  if (orch.ownership_error && ui.dismissedLaunch !== orch.ownership_run) {
-    $('launchText').textContent = orch.ownership_error;
-    $('launchLog').textContent = '';
-    ui.launchKey = orch.ownership_run;
-    $('launchBanner').hidden = false;
-  } else if (orch.failed && orch.launched_wall && ui.dismissedLaunch !== orch.launched_wall
-      && Date.now() / 1000 - orch.launched_wall < 3600) {
-    $("launchBanner").hidden = false;
-    $("launchText").textContent = `主控没能完成这次运行就退出了（退出码 ${orch.host_exit_code ?? "—"}），没有写出运行总结。最后几行输出：`;
-    $("launchLog").textContent = orch.log_tail || "";
-    ui.launchKey = orch.launched_wall;
-  } else if (orch.crash && ui.dismissedLaunch !== orch.crash.run) {
-    $("launchBanner").hidden = false;
-    $("launchText").textContent = (orch.crash.cause
-        ? `${orch.crash.cause}，主控随后因异常结束：${orch.crash.error}。需要重新启动游戏后续跑；运行总结已写出`
-        : `主控在运行中因异常退出：${orch.crash.error}。运行总结已写出`)
-      + (orch.crash.error_file ? `，完整异常链见 ${orch.crash.error_file}` : "") + "。运行记录 controller.log 的最后几行：";
-    $("launchLog").textContent = orch.crash.log_tail || "";
-    ui.launchKey = orch.crash.run;
+  const problem = launchProblem(orch);
+  $("launchBanner").hidden = !problem;
+  if (problem) {
+    $("launchText").textContent = problem.text; $("launchLog").textContent = problem.log;
+    ui.launchKey = problem.key; ui.launchShown.add(problem.key);
   }
   updateStartButton();
   updateKbSave();
@@ -2702,19 +2718,23 @@ function serverNow() { return Date.now() / 1000 + ((ui.clockSync && ui.clockSync
 async function refreshRun() {
   if (ui.runBusy) return;               // 上一次还没返回就跳过，免得并发请求乱序覆盖
   ui.runBusy = true;
+  const line = ui.line, moved = () => line !== ui.line;   // 等回复的时候换了控制线：丢掉，结束后按新的线重新读
   try {
     try {
       const t0 = Date.now() / 1000;
-      ui.hud = await getJSON("/hud/state" + lineQuery());
+      const hud = await getJSON("/hud/state" + lineQuery());
+      if (moved()) return;
+      ui.hud = hud;
       syncClock(ui.hud && ui.hud.now, t0, Date.now() / 1000);
-    } catch (e) { ui.hud = null; }
+    } catch (e) { if (moved()) return; ui.hud = null; }
     try {
       const query = new URLSearchParams(lineQuery());
       if (ui.liveMapAppend) query.set("map_append_id", ui.liveMapAppend.id);
       const c = await getJSON("/api/control" + (query.size ? "?" + query : ""));
+      if (moved()) return;
       ui.control = c.control || {};
       ui.controlRun = c.run;
-    } catch (e) { ui.control = null; }
+    } catch (e) { if (moved()) return; ui.control = null; }
     const m = ui.hud && ui.hud.metrics;
     const live = running() && m;
     $("runIdle").hidden = !!live; $("runLive").hidden = !live;
@@ -2723,7 +2743,10 @@ async function refreshRun() {
     renderControls();
     const current = currentChapterId();
     document.querySelectorAll("#route button").forEach((b, i) => b.classList.toggle("current", running() && current === i));
-  } finally { ui.runBusy = false; }
+  } finally {
+    ui.runBusy = false;
+    if (moved()) refreshRun();
+  }
 }
 
 // 思考、工具时间：metrics.json 只在事件时写入，两次写入之间按本页时钟（换算成主机时间）实时走表
@@ -2982,8 +3005,10 @@ async function sendControl(kind, text = "", queued) {
 
 async function refreshFeed() {
   if (!running() && ui.lastFeed) return;
+  const line = ui.line;
   let data;
   try { data = await getJSON("/hud/history?limit=60" + lineQuery("&")); } catch (e) { return; }
+  if (line !== ui.line) return;
   const items = data.items || [];
   const signature = JSON.stringify(items.map(i => [i.id, i.text, i.kind]));
   if (signature === ui.lastFeed) return;
@@ -4233,7 +4258,7 @@ document.querySelectorAll("[data-pin]").forEach(box => box.addEventListener("cha
 for (const id of ["quotaWait", "quotaHours", "maxUsage"]) $(id).addEventListener("change", saveUsageSoon);
 $("save").addEventListener("change", onSaveChange);
 $("newSave").addEventListener("input", () => { updateSummary(); schedulePreview(); });
-$("refreshSaves").addEventListener("click", refreshSaves);
+$("refreshSaves").addEventListener("click", () => refreshSaves());
 $("saveGameDir").addEventListener("click", saveGameDir);
 $("createInstance").addEventListener("click", createInstance);
 $("launchInstance").addEventListener("click", launchInstance);
@@ -4414,7 +4439,7 @@ $("compose").addEventListener("submit", sendMessage);
 $("message").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("compose").requestSubmit(); } });
 $("releaseGame").addEventListener("click", releaseGame);
 $("resumeLatest").addEventListener("click", () => resumeRun());
-$("launchDismiss").addEventListener("click", () => { $("launchBanner").hidden = true; ui.dismissedLaunch = ui.launchKey; });
+$("launchDismiss").addEventListener("click", () => { $("launchBanner").hidden = true; ui.launchDismissed.add(ui.launchKey); });
 window.addEventListener("beforeunload", (e) => {
   if (ui.leaving) return;      // 切换、新建或删除配置后重新载入：已经问过了
   if (unsavedEdits() || provDirty()) { e.preventDefault(); e.returnValue = ""; }
