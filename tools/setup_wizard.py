@@ -511,14 +511,21 @@ def setup_custom_provider() -> str:
 
 
 def find_obs_dir(a: Answers) -> Path | None:
+    """你自己的 OBS 的安装目录。"""
     from orchestrator.gamepaths import obs_candidates
     found = obs_candidates(a.get("obs_dir"), load_json(LOCAL_RECORDING).get("obs_dir"))
     return found[0] if found else None
 
 
 def step_recording(a: Answers) -> None:
-    obs = find_obs_dir(a)
-    (ok if obs else bad)(f"OBS Studio（{obs}）" if obs else "OBS Studio（录制用；不录制可以不装）")
+    own = find_obs_dir(a)
+    try:
+        from tools.obs_setup import private_root  # noqa: WPS433
+        private = private_root()   # 建过私有 OBS 时主控只用它，锁步插件也只装进它，不动你自己的 OBS
+    except ImportError:            # 依赖还没装（只检查时会这样）；这时也走不到下面的安装
+        private = None
+    obs = private or own
+    (ok if obs else bad)(f"{'私有 OBS' if private else 'OBS Studio'}（{obs}）" if obs else "OBS Studio（录制用；不录制可以不装）")
     try:
         from orchestrator.recording import find_ffmpeg  # noqa: WPS433
         ffmpeg = find_ffmpeg()
@@ -526,7 +533,7 @@ def step_recording(a: Answers) -> None:
         ffmpeg = None
     (ok if ffmpeg else bad)(f"ffmpeg（{ffmpeg}）" if ffmpeg else "ffmpeg（录制用）")
     plugin = obs / "obs-plugins" / "64bit" / "celeste-lockstep.dll" if obs else None
-    (ok if plugin and plugin.exists() else bad)("OBS 锁步插件 celeste-lockstep")
+    (ok if plugin and plugin.exists() else bad)("OBS 锁步插件 celeste-lockstep" + ("（私有 OBS 里）" if private else ""))
     if CHECK_ONLY:
         return
     a["record"] = ask_yes("要用 OBS 录屏吗（不录屏时运行加 --no-record，不需要装 OBS）？", default=a.get("record", True))
@@ -534,10 +541,11 @@ def step_recording(a: Answers) -> None:
         return
     if not obs:
         if winget_install("OBSProject.OBSStudio", "OBS Studio"):
-            obs = find_obs_dir(a)
-        if not obs:
+            own = find_obs_dir(a)
+        if not own:
             path = ask("OBS 的安装目录（含 bin\\64bit\\obs64.exe；留空跳过）", "")
-            obs = Path(path) if path and (Path(path) / "bin" / "64bit" / "obs64.exe").exists() else None
+            own = Path(path) if path and (Path(path) / "bin" / "64bit" / "obs64.exe").exists() else None
+        obs = own
     if not ffmpeg and winget_install("Gyan.FFmpeg", "ffmpeg"):
         try:
             ffmpeg = find_ffmpeg()
@@ -546,14 +554,15 @@ def step_recording(a: Answers) -> None:
     if not obs or not ffmpeg:
         bad("OBS 或 ffmpeg 没装好，录制先跳过")
         return
-    a["obs_dir"] = str(obs)
+    own_dir = {"obs_dir": str(own)} if own else {}   # 配置里记的是你自己的 OBS：私有 OBS 升级时从它复制
+    a.update(own_dir)
     nvenc = bool(shutil.which("nvidia-smi"))
     video_args = ("-c:v h264_nvenc -preset p5 -tune hq -rc constqp -qp 16 -g 120" if nvenc
                   else "-c:v libx264 -preset veryfast -crf 16 -g 120")
-    merge_json(LOCAL_RECORDING, {"obs_dir": str(obs), "ffmpeg": ffmpeg,
+    merge_json(LOCAL_RECORDING, {**own_dir, "ffmpeg": ffmpeg,
                                  "video_args": load_json(LOCAL_RECORDING).get("video_args") or video_args})
     ok(f"configs/local.recording.json 已写好（编码：{'NVIDIA NVENC' if nvenc else 'libx264'}）")
-    if ask_yes("安装 OBS 锁步插件？（优先使用对应版本预编译包；请先自行关闭 OBS）",
+    if ask_yes(f"{'把 OBS 锁步插件装进私有 OBS' if private else '安装 OBS 锁步插件'}？（优先使用对应版本预编译包；请先自行关闭 OBS）",
                default=not (plugin and plugin.exists())):
         from tools.build_obs_plugin import obs_running, obs_version
         from tools import component_package
@@ -566,7 +575,7 @@ def step_recording(a: Answers) -> None:
             prebuilt = bool(bundle) and obs_version(obs).strip() in component_package.validate(bundle, REPO)["obs_versions"]
             if prebuilt:
                 backup = component_package.install_obs(bundle / "obs/celeste-lockstep.dll", obs)
-                ok(f"预编译锁步插件已安装；旧 DLL 备份：{backup}")
+                ok(f"预编译锁步插件已装进 {obs}；旧 DLL 备份：{backup}")
         except (component_package.PackageError, RuntimeError, OSError) as exc:
             component_failure("OBS 锁步插件", exc, "recording")
             return

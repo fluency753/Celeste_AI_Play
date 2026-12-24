@@ -477,7 +477,7 @@ M5 验收（2026-10-23，桥接 0.7.0，当时的网页 HUD）：`python calibra
 **一次性准备**
 
 1. 安装 OBS（28 或更新，实测 32.2.2；Steam 版即可）与 ffmpeg（`winget install Gyan.FFmpeg`）。
-2. 推荐用 `setup.ps1 -Only recording` 优先安装对应 OBS 版本的预编译插件。请先自行关闭 OBS，向导不会代关。无匹配预编译插件时可选择源码构建（不需要 Visual Studio，脚本会用 pip 装 zig 交叉编译）：
+2. 推荐用 `setup.ps1 -Only recording` 优先安装对应 OBS 版本的预编译插件；建过私有 OBS（见下）时装进私有那份，不动你自己的 OBS。请先自行关闭 OBS，向导不会代关。无匹配预编译插件时可选择源码构建（不需要 Visual Studio，脚本会用 pip 装 zig 交叉编译）：
 
    ```powershell
    .\.venv\Scripts\python.exe tools\build_obs_plugin.py
@@ -508,7 +508,7 @@ M5 验收（2026-10-23，桥接 0.7.0，当时的网页 HUD）：`python calibra
 .\.venv\Scripts\python.exe tools\obs_setup.py personal-capture --apply    # 再改（先备份）
 ```
 
-- `private` 从你的 OBS 安装复制一份到 `local\obs`（约 400 MB）：只复制 OBS 官方签名的组件与插件，不带调试符号、第三方插件（例如直播平台的插件）和你的配置；配置在 `local\obs\config`（便携模式），用 `--portable --multi` 启动，与你自己的 OBS 同时运行。之后主控、`launch`、`stop`、`status` 都只管这一份（按进程路径区分），你自己的 OBS 开着也不受影响；`build_obs_plugin.py` 也装到私有 OBS。你的 OBS 升级后再运行一次 `private` 刷新程序文件（配置与插件保留），然后重新构建插件。
+- `private` 从你的 OBS 安装复制一份到 `local\obs`（约 400 MB）：只复制 OBS 官方签名的组件与插件，不带调试符号、第三方插件（例如直播平台的插件）和你的配置；配置在 `local\obs\config`（便携模式），用 `--portable --multi` 启动，与你自己的 OBS 同时运行。之后主控、`launch`、`stop`、`status` 都只管这一份（按进程路径区分），你自己的 OBS 开着也不受影响；`build_obs_plugin.py` 和部署向导也把插件装到私有 OBS。你的 OBS 升级后再运行一次 `private` 刷新程序文件（配置与插件保留），然后重新构建插件。
 - `--move-personal-plugin` 把你自己的 OBS 里的锁步插件移到 `local\obs-personal-backup`：两个 OBS 都加载它时会抢着连桥接的时钟端口，互相顶掉。
 - `personal-capture --apply` 配合 [AI 专用游戏副本](#35-ai-专用游戏副本可选)：把你自己的场景集合里采集 `Celeste.exe` 窗口的游戏画面／声音来源改成只认标题 `Celeste` 的窗口（匹配方式“标题必须匹配”），个人直播不会采到标题为 `Celeste AI Play` 的副本；原文件先备份到 `local\obs-personal-backup`。副本的窗口在桥接 1.11.0 加载时（第一帧之前）就改好标题。你自己的 OBS 开着时不改。
 - 你的直播如果用桌面音频，副本的游戏声音也会进去（录像的声音默认是桥接另外混出来的，不受影响）；个人直播改用只采你自己游戏的应用音频捕获可以避开。
