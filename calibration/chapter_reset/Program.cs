@@ -1248,6 +1248,61 @@ using (var snapshot = new Hook(typeof(StateExtractor).GetMethod("WriteSnapshot",
     Check(menuUpdates == 4 && Bridge.Frame == menuFrame + 3, "Answered image kept the menu frozen");
     Console.WriteLine("PASS: running-menu image observations answer the advanced frame; an unanswered image holds one idle frame, never more");
 
+    // OBS launched while the game is held has no picture until the game presents again. Frames that would be recorded
+    // wait for it, held ticks keep presenting, and a capture that never comes does not hold the game for good.
+    {
+        var replies = new List<string>();
+        int suppressed = 0;
+        using var clockSend = new Hook(typeof(ClockServer).GetMethod("Send", flags)!, (Action<string>)(line => replies.Add(line)));
+        using var suppressDraw = new Hook(typeof(Microsoft.Xna.Framework.Game).GetMethod("SuppressDraw", flags)!,
+            (Action<Microsoft.Xna.Framework.Game>)(_ => suppressed++));
+        FieldInfo Private(string name) => typeof(Bridge).GetField(name, flags)!;
+        Private("job").SetValue(null, null);
+        Private("lockstepEngaged").SetValue(null, true);
+        object? limit = Private("CaptureWaitMs")?.GetValue(null);
+        bool Advanced(string status, int sincePresentMs = 12) {
+            ClockServer.PluginStatus = status;
+            ((System.Diagnostics.Stopwatch)Private("SincePresent").GetValue(null)!).Restart();
+            Thread.Sleep(sincePresentMs);
+            replies.Clear(); suppressed = 0;
+            long before = Bridge.Frame;
+            typeof(Bridge).GetMethod("LockstepTick", flags)!.Invoke(null, new object[] { (Action)(() => { }) });
+            Private("pendingAck").SetValue(null, null);
+            return Bridge.Frame != before;
+        }
+        const string Missing = "{\"state\":\"recording\",\"capture\":false}", Ready = "{\"state\":\"recording\",\"capture\":true}";
+        try {
+            Scene((LevelLoader)RuntimeHelpers.GetUninitializedObject(typeof(LevelLoader)));     // a loader wants a frame on every tick
+            Check(!Advanced(Missing) && replies.SequenceEqual(new[] { "N 1" }) && suppressed == 0,
+                "A recorded frame advanced before OBS had the game picture, or the held tick did not present");
+            Check(!Advanced(Missing, 0) && suppressed == 1, "Waiting presents ignored the capture hook's copy interval");
+            Check(Advanced(Ready), "The game stayed held after OBS got the picture");
+            foreach (string unknown in new[] { "{\"state\":\"recording\",\"capture\":null}", "{\"state\":\"recording\"}", "not json" })
+                Check(Advanced(unknown), "A plugin that reports no capture state held the game: " + unknown);
+            Private("<RecordOnlyChapters>k__BackingField").SetValue(null, true);
+            Check(Advanced(Missing), "Frames outside the recorded chapter waited for the picture");
+            Private("<RecordOnlyChapters>k__BackingField").SetValue(null, false);
+
+            Scene(Level());                                                                     // frozen: no frame is wanted
+            Check(!Advanced(Ready) && suppressed == 1, "A held tick redrew although OBS has the picture");
+            Check(!Advanced(Missing) && suppressed == 0, "A held tick did not present for the missing picture");
+
+            Scene((LevelLoader)RuntimeHelpers.GetUninitializedObject(typeof(LevelLoader)));
+            Private("CaptureWaitMs").SetValue(null, 0d);
+            Check(Advanced(Missing) && (bool)Private("captureWaitExpired").GetValue(null)!, "A capture that never comes held the game past the limit");
+            Private("CaptureWaitMs").SetValue(null, limit);
+            Check(Advanced(Missing), "The wait started over on the next frame");
+            Check(Advanced(Ready) && !(bool)Private("captureWaitExpired").GetValue(null)! && !Advanced(Missing),
+                "Losing the picture again did not start a new wait");
+        } finally {
+            Private("CaptureWaitMs")?.SetValue(null, limit);
+            Private("<RecordOnlyChapters>k__BackingField").SetValue(null, false);
+            Private("lockstepEngaged").SetValue(null, false);
+            ClockServer.PluginStatus = null;
+        }
+    }
+    Console.WriteLine("PASS: recorded frames wait for the OBS game picture while held ticks keep presenting; old plugins, unrecorded frames and the time limit do not wait");
+
     // A refused record start (duplicate start, chapter recording without game
     // audio) must leave the recording that is still running exactly as it was.
     using (var clockConnected = new Hook(typeof(ClockServer).GetProperty("Connected")!.GetGetMethod()!, (Func<bool>)(() => true))) {

@@ -335,6 +335,23 @@ class RollTests(unittest.TestCase):
         events = (self.run / 'public_events.jsonl').read_text(encoding='utf-8')
         self.assertIn('恢复同一录制会话', events)
 
+    def test_capture_without_a_picture_is_reported_once_and_keeps_recording(self):
+        from orchestrator.run import recording_guard
+        recorder = self.recorder()
+        guard = recording_guard(recorder, self.run)
+        events = self.run / 'public_events.jsonl'
+        guard()                                   # 桥接没有报告等不到画面（含不带这个字段的旧桥接）
+        self.assertFalse(events.exists())
+        self.bridge.hello['clock']['capture_wait_expired'] = True
+        with patch('orchestrator.control.RunControl') as control:
+            guard()
+            guard()
+            control.return_value.enqueue.assert_not_called()      # 帧和声音照录，不暂停、不另起一段
+        self.assertEqual(events.read_text(encoding='utf-8').count('没有接到游戏画面'), 1)
+        self.assertEqual([args['action'] for command, args in self.bridge.commands if command == 'record'], ['start'])
+        self.bridge.advance(2)
+        self.assertEqual(recorder.stop()['frames'], 2)
+
     def test_reconnected_idle_obs_blocks_without_stopping_unknown_capture(self):
         from orchestrator.run import recording_guard
         recorder = self.recorder()

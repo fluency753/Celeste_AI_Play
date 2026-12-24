@@ -2154,6 +2154,20 @@ def choose_session(previous: dict | None, fresh: bool, prepared: dict | None = N
 
 def recording_guard(recorder: Recorder, run_dir: Path):
     """Before input, recover failed capture into the same logical recording or pause."""
+    warned = []
+
+    def warn_no_picture():
+        """OBS 一直接不到游戏画面不算录像失败（帧和声音照录），但成片是黑的：提醒一次。"""
+        text = ('OBS 一直没有接到游戏画面：帧和声音照常录，画面是黑的。请看 OBS 场景里“游戏采集”选的是不是这个游戏窗口、'
+                '窗口有没有最小化；接上以后的画面会正常录进去。')
+        warned.append(text)
+        print('[record] ' + text, flush=True)
+        try:
+            from .telemetry import publish
+            publish(run_dir, 'system:recording-no-picture', text, role='system', kind='系统')
+        except Exception as exc:  # noqa: BLE001
+            print(f'[record] 发布没有画面的提醒失败：{exc}', flush=True)
+
     def check(boundary_only=False):
         reason = '录制安全检查未通过'
         try:
@@ -2166,6 +2180,8 @@ def recording_guard(recorder: Recorder, run_dir: Path):
             try:
                 reason = recorder.segment_failed()
                 if not reason:
+                    if getattr(recorder, 'no_picture', False) is True and not warned:
+                        warn_no_picture()
                     return
                 recorder.roll(reason)
             except RecordingError:

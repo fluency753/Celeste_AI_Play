@@ -21,7 +21,7 @@ namespace CelesteAI.Bridge;
 /// 任务完成后回报并恢复对应场景的空闲策略。加载场景自动走完。
 /// </summary>
 internal static class Bridge {
-    public const string Version = "1.30.2";
+    public const string Version = "1.30.3";
     private sealed record ChapterCapture(object? Capture);
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Session, ChapterCapture> chapterCaptures = new();
     private static object captureEpoch = new();
@@ -300,6 +300,45 @@ internal static class Bridge {
     // 规划回放时只放音乐：音效、界面音效与音乐里的短促音效（stings）暂停
     private static readonly string[] SfxBuses = { "bus:/gameplay_sfx", "bus:/ui_sfx", "bus:/music/stings" };
 
+    // OBS 的采集钩子要等游戏呈现一次画面才接得上，每次尝试只等一两个节拍、隔四秒再试。停住时不重画就一直接不上，
+    // 之后推进的帧在录像里全是黑的（OBS 刚启动、游戏又一直停着时）。插件报告还没接上（状态里的 capture 为 false）时：
+    // 停住也照常重画，要录的帧先等它接上；等满 CaptureWaitMs 仍接不上就照常推进，不把试玩卡死。
+    private static double CaptureWaitMs = 15000;
+    private static readonly Stopwatch CaptureWait = new();
+    private static string? captureStatus;
+    private static bool captureMissing;
+    private static bool captureWaitExpired;
+
+    /// <summary>录制中 OBS 有没有接到游戏画面。插件每次报告都是新字符串，只在换了时解析一次。</summary>
+    private static bool CaptureMissing() {
+        string? status = ClockServer.PluginStatus;
+        if (!ReferenceEquals(status, captureStatus)) {
+            captureStatus = status;
+            captureMissing = false;
+            try {
+                using JsonDocument plugin = JsonDocument.Parse(status ?? "{}");
+                captureMissing = plugin.RootElement.ValueKind == JsonValueKind.Object &&
+                    plugin.RootElement.TryGetProperty("capture", out JsonElement capture) && capture.ValueKind == JsonValueKind.False;
+            } catch (JsonException) { /* 旧插件或坏行：当作没报告 */ }
+        }
+        return lockstepEngaged && captureMissing;
+    }
+
+    /// <summary>这个节拍要不要先等 OBS 接上游戏画面。接上以后重新计时。</summary>
+    private static bool HoldForCapture() {
+        if (!CaptureMissing()) {
+            CaptureWait.Reset();
+            captureWaitExpired = false;
+            return false;
+        }
+        if (captureWaitExpired || RecordOnlyChapters && !RecordingChapterActive) return false;
+        CaptureWait.Start();
+        if (CaptureWait.Elapsed.TotalMilliseconds < CaptureWaitMs) return true;
+        captureWaitExpired = true;
+        Log.Warn($"OBS game capture still has no picture after {CaptureWaitMs / 1000:0} s; frames advance without it");
+        return false;
+    }
+
     /// <summary>录制校准用：在画面左下角画出帧号条码（只在校准时打开）。</summary>
     public static bool DrawFrameMarker;
 
@@ -320,7 +359,7 @@ internal static class Bridge {
         }
         // A loading scene advances only through the idle decision, so a live
         // image request also holds a playback that is waiting for a loader.
-        bool wantsFrame = job != null || ShouldIdleAdvance() || (Playback.Running && !IsLoading());
+        bool wantsFrame = !HoldForCapture() && (job != null || ShouldIdleAdvance() || (Playback.Running && !IsLoading()));
         // 没有要推进的帧时也要及时回复令牌；等待令牌的同时限制空转的循环频率
         if (!ClockServer.TryTakeToken(wantsFrame ? 6 : 3, out long token)) {
             HaltWithoutDrawing(runOriginal);
@@ -424,10 +463,12 @@ internal static class Bridge {
         }
     }
 
-    /// <summary>锁步时停住的节拍不重画：画面保持上一帧，也不占用 OBS 采集钩子的拷贝间隔。有截图请求时照常画。</summary>
+    /// <summary>锁步时停住的节拍不重画：画面保持上一帧，也不占用 OBS 采集钩子的拷贝间隔。有截图请求、
+    /// 或 OBS 还没接上游戏画面时照常画。</summary>
     private static void HaltWithoutDrawing(Action runOriginal) {
         Halt(runOriginal);
         if (PendingRenders.Count > 0) return;
+        if (CaptureMissing() && SincePresent.Elapsed.TotalMilliseconds >= MinPresentGapMs) return;
         // 游戏内 HUD 有新内容时（思考语句、计时）隔一会儿重画一次：离上一次呈现至少 50 毫秒，
         // 不会顶掉 OBS 还没采到的上一个游玩帧；这次呈现没有时钟令牌，插件不录它
         if (ModHud.RedrawDue && SincePresent.Elapsed.TotalMilliseconds >= 50) {
@@ -868,6 +909,7 @@ internal static class Bridge {
                     w.WriteNumber("port", RuntimeModule.Settings.ClockPort);
                     w.WriteBoolean("connected", ClockServer.Connected);
                     w.WriteBoolean("lockstep", lockstepEngaged);
+                    w.WriteBoolean("capture_wait_expired", captureWaitExpired);
                     w.WritePropertyName("plugin");
                     if (ClockServer.PluginStatus is { } status && IsJson(status)) w.WriteRawValue(status, skipInputValidation: true);
                     else w.WriteNullValue();
@@ -913,6 +955,8 @@ internal static class Bridge {
                     recordingHasFrame = false; recordingSid = recordingSide = null; recordingSidLookupFailed = false;
                     recordingAudioFailure = null;
                     captureEpoch = new();
+                    CaptureWait.Reset();
+                    captureWaitExpired = false;
                     captureStarted = true;
                     recordingCaptureDirectory = GetString(a, "dir", "");
                 }

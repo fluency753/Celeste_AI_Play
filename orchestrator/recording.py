@@ -229,6 +229,7 @@ class Recorder:
         self._postprocess_pending = False
         self._closed_capture_state = None
         self._publish_run_links = True
+        self.no_picture = False     # 桥接等不到 OBS 接上游戏画面，已经照常推进（见 segment_failed）
 
     def bind_run(self, directory: Path):
         directory = directory.resolve()
@@ -583,6 +584,7 @@ class Recorder:
         self.audio_diagnostics = hello.get('record_audio_diagnostics', self.audio_diagnostics)
         clock = hello.get('clock') or {}
         plugin = clock.get('plugin') or {}
+        self.no_picture = clock.get('capture_wait_expired') is True
         if clock.get('connected') is False:
             raise RecordingHalt('OBS 插件与桥接的时钟连接已断开（OBS 可能已关闭或崩溃）：游戏保持冻结，这次动作未执行。'
                                 'OBS 重新连上且原采集仍在时可直接继续试玩；OBS 已重启或采集已停止时，'

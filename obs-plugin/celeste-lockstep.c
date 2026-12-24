@@ -8,6 +8,7 @@
  *    思考期间、桥接空闲时的视频帧都不写，所以成片的帧数等于游玩帧数。
  *    规划回放的帧（游戏不推进、只重画画面，章节计时 -1）期间音乐一直在放：这时画一帧跟不上节拍，就把漏掉的节拍
  *    用下一帧补上（章节计时记 -2），声音一段不丢，音乐保持原速。
+ *    游戏采集还没接上画面时报告给桥接（状态里的 capture），桥接等接上再推进，免得录像开头是黑的。
  * 3. 对账：每个保留帧记一行（成片里的序号、游戏帧号、章节计时、OBS 时间戳）到 frames.csv。
  *
  * 与桥接的协议（每行一条，见 game-bridge/Source/ClockServer.cs）：
@@ -140,8 +141,27 @@ static void json_escape(char *out, size_t cap, const char *in)
 	out[n] = 0;
 }
 
+/* 正在用的游戏采集有没有画面：1 有，0 还没接上，-1 场景里没有正在用的游戏采集。
+ * 采集钩子接上游戏以前（刚启动，或接上以后又断开），OBS 报告的宽高是 0。 */
+static bool probe_capture(void *param, obs_source_t *source)
+{
+	int *state = param;
+	if (strcmp(obs_source_get_id(source), "game_capture") != 0 || !obs_source_active(source))
+		return true;
+	*state = obs_source_get_width(source) > 0 && obs_source_get_height(source) > 0;
+	return *state == 0; /* 有一个有画面就够了 */
+}
+
+static int capture_state(void)
+{
+	int state = -1;
+	obs_enum_sources(probe_capture, &state);
+	return state;
+}
+
 static void send_status(void)
 {
+	int capture = capture_state();
 	char dir[MAX_PATH * 2], err[1100];
 	AcquireSRWLockShared(&rec.lock);
 	enum rec_state state = rec.state;
@@ -150,9 +170,9 @@ static void send_status(void)
 	json_escape(err, sizeof(err), rec.error);
 	ReleaseSRWLockShared(&rec.lock);
 	send_line("S {\"state\":\"%s\",\"recording\":%s,\"frames\":%lld,\"tokens\":%lld,\"kept\":%lld,\"late\":%lld,"
-		  "\"dir\":\"%s\",\"error\":\"%s\",\"audio_nrt\":true,\"audio_tracks\":2}",
+		  "\"dir\":\"%s\",\"error\":\"%s\",\"audio_nrt\":true,\"audio_tracks\":2,\"capture\":%s}",
 		  rec_state_names[state], state == REC_RECORDING ? "true" : "false", frames, g.tokens, g.kept, g.late_ticks,
-		  dir, err);
+		  dir, err, capture < 0 ? "null" : capture ? "true" : "false");
 }
 
 static void keep_push(uint64_t ts, long long frame, long long ticks, long long token)
@@ -1176,7 +1196,8 @@ static DWORD WINAPI net_thread(LPVOID param)
 	WSAStartup(MAKEWORD(2, 2), &wsa);
 	char buf[65536];
 	size_t len = 0;
-	ULONGLONG last_status = 0;
+	ULONGLONG last_status = 0, last_probe = 0;
+	int last_capture = -1;
 	while (!g.stopping) {
 		SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
 		struct sockaddr_in addr = {0};
@@ -1226,7 +1247,14 @@ static DWORD WINAPI net_thread(LPVOID param)
 			len = strlen(start);
 			memmove(buf, start, len + 1);
 			ULONGLONG now = GetTickCount64();
-			if (now - last_status > 1000) {
+			bool due = now - last_status > 1000;
+			if (now - last_probe >= 50) { /* 接上画面或断开时立即报告：桥接正等着推进 */
+				int capture = capture_state();
+				last_probe = now;
+				due = due || capture != last_capture;
+				last_capture = capture;
+			}
+			if (due) {
 				last_status = now;
 				send_status();
 			}
