@@ -83,20 +83,23 @@ internal static class CampaignMods {
     internal static bool KnownCollabRules(EverestModule? module) =>
         module?.Metadata.Version.ToString() == "1.13.6";
 
-    internal static (Overworld World, OuiChapterPanel Panel)? InGameChapterPanel(Monocle.Scene? scene) {
-        if (scene is not Level) return null;
+    // Collab Utils 2 hosts the lobby's chapter panel and journal inside a wrapped
+    // Overworld in the current Level. No ModInterop export exposes it.
+    private static SceneWrappingEntity? LobbyOverworld() {
         var mod = Loaded("CollabUtils2");
-        if (!KnownCollabRules(mod)) return null;
-        // Collab Utils 2 hosts the chapter panel inside a wrapped Overworld in
-        // the current Level. No ModInterop export exposes its visible selection.
-        var helper = mod!.GetType().Assembly.GetType("Celeste.Mod.CollabUtils2.UI.InGameOverworldHelper");
-        const BindingFlags PrivateStatic = BindingFlags.NonPublic | BindingFlags.Static;
-        if (helper?.GetField("overworldWrapper", PrivateStatic)?.GetValue(null) is not SceneWrappingEntity wrapper ||
-                !wrapper.Initialized || wrapper.Scene != scene || wrapper.WrappedScene is not Overworld world ||
-                world.Current is not OuiChapterPanel panel)
-            return null;
-        return (world, panel);
+        return KnownCollabRules(mod)
+            ? mod!.GetType().Assembly.GetType("Celeste.Mod.CollabUtils2.UI.InGameOverworldHelper")
+                ?.GetField("overworldWrapper", BindingFlags.NonPublic | BindingFlags.Static)?.GetValue(null) as SceneWrappingEntity
+            : null;
     }
+
+    /// <summary>The lobby's chapter panel or journal holds the player. Opening sets StDummy one frame before the menu joins the Level.</summary>
+    internal static bool LobbyMenuOpen(Level level) =>
+        LobbyOverworld() is { } menu && (menu.Scene == level || level.Entities.toAdd.Contains(menu));
+
+    internal static (Overworld World, OuiChapterPanel Panel)? InGameChapterPanel(Monocle.Scene? scene) =>
+        scene is Level && LobbyOverworld() is { Initialized: true, WrappedScene: Overworld { Current: OuiChapterPanel panel } world } menu &&
+            menu.Scene == scene ? (world, panel) : null;
 
     internal sealed record AltEntrance(string ParentSid, string Label);
 

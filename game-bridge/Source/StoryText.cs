@@ -294,9 +294,11 @@ internal static class StoryText {
             var player = SceneEntity<Player>(level);
             // Only a tutorial that a cutscene is waiting on is an input node. Ambient birds (1A climbing)
             // stay open during respawn and room transitions, when the player is briefly not controllable.
+            // A lobby's chapter panel or journal also holds the player in StDummy, but it waits on its own menu.
             if (tutorial is { Visible: true, Open: true, Scale: >= 0.999f } && tutorial.controls.Count > 0
                 && player != null && !PlayerControl.IsControllable(level, player)
                 && (level.InCutscene || player.StateMachine.State == Player.StDummy)
+                && !CampaignMods.LobbyMenuOpen(level)
                 && StoryPlayback.TutorialReady(level, tutorial))
                 return "tutorial";
             return StoryPlayback.InputNode(level);

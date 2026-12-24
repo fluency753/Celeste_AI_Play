@@ -167,6 +167,31 @@ player.StateMachine.State=Player.StIntroRespawn;
 Check("",StoryText.InputNode(level) ?? ""); // an ambient bird (1A climbing) during respawn is not an input node
 player.StateMachine.State=Player.StDummy;
 Check("tutorial",StoryText.InputNode(level)!); // a dummy waiting on the tutorial still is
+// A lobby's chapter panel or journal holds the player in the same state next to an ambient bird: its menu owns the input.
+var collab = new CollabFixture { Metadata = new Celeste.Mod.EverestModuleMetadata { Name = "CollabUtils2", Version = new(1, 13, 6) } };
+Celeste.Mod.Everest._Modules.Add(collab);
+var lobbyMenu = (Celeste.Mod.Entities.SceneWrappingEntity<Overworld>)System.Runtime.CompilerServices.RuntimeHelpers
+    .GetUninitializedObject(typeof(Celeste.Mod.Entities.SceneWrappingEntity<Overworld>));
+var lobbyMap = (Overworld)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(Overworld));
+foreach (var owner in new[] { typeof(Celeste.Mod.Entities.SceneWrappingEntity), lobbyMenu.GetType() }) // the native constructor fills both
+    owner.GetField("WrappedScene")!.SetValue(lobbyMenu, lobbyMap);
+Celeste.Mod.CollabUtils2.UI.InGameOverworldHelper.overworldWrapper = lobbyMenu;
+entities.toAdd.Add(lobbyMenu);
+Check("",StoryText.InputNode(level) ?? ""); // the frame it opens: the player is already held, the menu joins the Level next frame
+entities.toAdd.Remove(lobbyMenu);
+lobbyMenu.Initialized = true;
+entityScene.SetValue(lobbyMenu, level);
+foreach (var page in new[] { typeof(OuiChapterPanel), typeof(OuiJournal) }) {
+    lobbyMap.Current = (Oui)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(page);
+    Check("", StoryText.InputNode(level) ?? "");
+    Check("", StoryText.DecisionNode(level) ?? "");
+    if (CampaignMods.InGameChapterPanel(level) is not null != (page == typeof(OuiChapterPanel)))
+        throw new Exception($"In-game {page.Name} was reported as the wrong lobby page");
+}
+Celeste.Mod.CollabUtils2.UI.InGameOverworldHelper.overworldWrapper = null;
+Check("tutorial",StoryText.InputNode(level)!); // closed again: whatever still holds the player waits on the tutorial
+Celeste.Mod.Everest._Modules.Remove(collab);
+Console.WriteLine("PASS: an open lobby chapter panel or journal keeps an ambient tutorial from being reported as pending input");
 level.InCutscene=true;
 player.StateMachine.State=Player.StNormal;
 Check("",StoryText.InputNode(level) ?? ""); // a hint never blocks otherwise normal movement
@@ -1027,4 +1052,16 @@ sealed class ModHintCutscene : CutsceneEntity {
 
     public override void OnBegin(Level level) { }
     public override void OnEnd(Level level) { }
+}
+
+sealed class CollabFixture : Celeste.Mod.EverestModule {
+    public override void Load() { }
+    public override void Unload() { }
+}
+
+namespace Celeste.Mod.CollabUtils2.UI {
+    // The bridge looks this type and field up in the assembly of the module named CollabUtils2.
+    internal static class InGameOverworldHelper {
+        internal static global::Celeste.Mod.Entities.SceneWrappingEntity<Overworld>? overworldWrapper;
+    }
 }
