@@ -342,6 +342,8 @@ if (collabIndex >= 0) {
     // The installed Collab Utils 2 builds its own menus here, so the bridge's callback table is compared with the
     // real compiler-generated names instead of a copy of them.
     using var zip = ZipFile.OpenRead(args[collabIndex + 1]);
+    using var manifest = new StreamReader(zip.GetEntry("everest.yaml")!.Open());
+    var release = Version.Parse(System.Text.RegularExpressions.Regex.Match(manifest.ReadToEnd(), @"Version:\s*([\d.]+)").Groups[1].Value);
     using var source = zip.GetEntry("bin/CollabUtils2.dll")!.Open();
     using var dll = new MemoryStream();
     source.CopyTo(dll);
@@ -350,7 +352,7 @@ if (collabIndex >= 0) {
     object Part(string name) => Activator.CreateInstance(assembly.GetType("Celeste.Mod.CollabUtils2." + name, throwOnError: true)!)!;
     var moduleType = assembly.GetType("Celeste.Mod.CollabUtils2.CollabModule", throwOnError: true)!;
     var module = (EverestModule)RuntimeHelpers.GetUninitializedObject(moduleType);
-    module.Metadata = new EverestModuleMetadata { Name = "CollabUtils2", Version = new(1, 13, 6) };
+    module.Metadata = new EverestModuleMetadata { Name = "CollabUtils2", Version = release };
     var session = Part("CollabSession");
     typeof(EverestModule).GetProperty("_Session", flags)!.SetValue(module, session);
     typeof(EverestModule).GetProperty("_Settings", flags)!.SetValue(module, Part("CollabSettings"));
@@ -400,12 +402,20 @@ if (collabIndex >= 0) {
 
         Admit("test/elsewhere");
         Check(Rule(Confirmation(canSave: true)[1], task) == "map_task.lobby_return", "A lobby outside the map task scope was admitted");
+
+        // The in-lobby chapter panel and journal are reached through this private field.
+        var host = assembly.GetType("Celeste.Mod.CollabUtils2.UI.InGameOverworldHelper", throwOnError: true)!.GetField("overworldWrapper", flags)!;
+        var shown = RuntimeHelpers.GetUninitializedObject(typeof(Celeste.Mod.Entities.SceneWrappingEntity<Overworld>));
+        host.SetValue(null, shown);
+        Check(ReferenceEquals(typeof(CampaignMods).GetMethod("LobbyOverworld", flags)!.Invoke(null, null), shown),
+            "The bridge cannot find this release's in-lobby chapter panel");
+        host.SetValue(null, null);
     } finally {
         MapTaskBoundary.Clear();
         modules.Remove(module);
         AreaData.Areas.RemoveAt(AreaData.Areas.Count - 1);
     }
-    Console.WriteLine("PASS: installed Collab Utils 2 return-to-lobby menus map save, leave and cancel to their own permissions and keep the map scope");
+    Console.WriteLine($"PASS: installed Collab Utils 2 {release}: return-to-lobby menus map save, leave and cancel to their own permissions and keep the map scope; its in-lobby chapter panel is found");
 }
 int sjHintIndex = Array.IndexOf(args, "--sj-hint");
 if (sjHintIndex >= 0) {

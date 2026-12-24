@@ -168,7 +168,8 @@ Check("",StoryText.InputNode(level) ?? ""); // an ambient bird (1A climbing) dur
 player.StateMachine.State=Player.StDummy;
 Check("tutorial",StoryText.InputNode(level)!); // a dummy waiting on the tutorial still is
 // A lobby's chapter panel or journal holds the player in the same state next to an ambient bird: its menu owns the input.
-var collab = new CollabFixture { Metadata = new Celeste.Mod.EverestModuleMetadata { Name = "CollabUtils2", Version = new(1, 13, 6) } };
+foreach (var release in new[] { "1.13.6", "1.13.7" }) {
+var collab = new CollabFixture { Metadata = new Celeste.Mod.EverestModuleMetadata { Name = "CollabUtils2", Version = Version.Parse(release) } };
 Celeste.Mod.Everest._Modules.Add(collab);
 var lobbyMenu = (Celeste.Mod.Entities.SceneWrappingEntity<Overworld>)System.Runtime.CompilerServices.RuntimeHelpers
     .GetUninitializedObject(typeof(Celeste.Mod.Entities.SceneWrappingEntity<Overworld>));
@@ -190,7 +191,10 @@ foreach (var page in new[] { typeof(OuiChapterPanel), typeof(OuiJournal) }) {
 }
 Celeste.Mod.CollabUtils2.UI.InGameOverworldHelper.overworldWrapper = null;
 Check("tutorial",StoryText.InputNode(level)!); // closed again: whatever still holds the player waits on the tutorial
+collab.Metadata.Version = new(1, 13, 8);
+if (CampaignMods.KnownCollabRules(collab)) throw new Exception("An unchecked Collab Utils 2 release was accepted");
 Celeste.Mod.Everest._Modules.Remove(collab);
+}
 Console.WriteLine("PASS: an open lobby chapter panel or journal keeps an ambient tutorial from being reported as pending input");
 level.InCutscene=true;
 player.StateMachine.State=Player.StNormal;

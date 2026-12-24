@@ -77,11 +77,13 @@ internal static class CampaignMods {
         return false;
     }
 
-    // Collab Utils 2 1.13.6 writes completed stats for a Heart Side's lobby
+    // These Collab Utils 2 releases write completed stats for a Heart Side's lobby
     // when RegisterCompletion handles the Heart Side. Other versions may expose
     // grouping without this effect; an explicit proof remains available.
+    // 1.13.7 only added per-side credits pages to the chapter panel. Before adding a
+    // release, compare its assembly and run calibration/chapter_reset --collab on it.
     internal static bool KnownCollabRules(EverestModule? module) =>
-        module?.Metadata.Version.ToString() == "1.13.6";
+        module?.Metadata.Version.ToString() is "1.13.6" or "1.13.7";
 
     // Collab Utils 2 hosts the lobby's chapter panel and journal inside a wrapped
     // Overworld in the current Level. No ModInterop export exposes it.

@@ -46,7 +46,7 @@ Bridge 1.16.1 起，新主控在 step 中声明支持原生章节交接。已完
 dotnet run --project calibration/chapter_reset "-p:CelestePrefix=<游戏目录>" -- "<游戏目录>"
 ```
 
-草莓酱提示回归可在上面的游戏目录参数后加 `--sj-hint <解包的 StrawberryJam2021.dll>`，使用已核验的 1.0.13 程序集。「返回大厅」回归加 `--collab <CollabUtils2.zip>`，由 Mod 自己建出暂停菜单按钮和确认菜单，核对保存、不保存、取消各归哪项权限。
+草莓酱提示回归可在上面的游戏目录参数后加 `--sj-hint <解包的 StrawberryJam2021.dll>`，使用已核验的 1.0.13 程序集。「返回大厅」回归加 `--collab <CollabUtils2.zip>`，由 Mod 自己建出暂停菜单按钮和确认菜单，核对保存、不保存、取消各归哪项权限，以及大厅选章面板找不找得到。Mod 换了版本，对新版的 zip 再跑一遍。
 
 检查在独立进程安装生产菜单 ILHook 与入场 Hook，执行真实 TextMenu/Panel 更新、虚拟按钮、StepJob 和推进场景观察路径；仅外部场景加载效果替换为计数器、音频输出静音，不读取或修改存档。覆盖跨加载/同 Session 替换 Level、二级确认、菜单起始不授予未来关卡权限、全部八种权限组合、原生/TAS 复合输入、方向边界、按住确认、检查点跨图及错误存档；Python 覆盖配置/控制/恢复和 UI 混合权限。模型自主解题另需独立试玩。
 
