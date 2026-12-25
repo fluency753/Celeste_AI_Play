@@ -63,14 +63,17 @@ def find_hud_window(title=None):
 
     @callback_type
     def visit(hwnd, _):
+        # GetWindowTextW sends WM_GETTEXT to same-process windows. A dialog
+        # owned by a thread waiting for this lookup cannot service that message.
+        name = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(hwnd, name, len(name))
+        if not name.value.startswith('WindowsForms10.Window.'):
+            return True
         caption = ctypes.create_unicode_buffer(len(title) + 2)
         user32.GetWindowTextW(hwnd, caption, len(caption))
         if caption.value == title:
-            name = ctypes.create_unicode_buffer(256)
-            user32.GetClassNameW(hwnd, name, len(name))
-            if name.value.startswith('WindowsForms10.Window.'):
-                found.append(hwnd)
-                return False
+            found.append(hwnd)
+            return False
         return True
 
     if not user32.EnumWindows(visit, 0) and not found:

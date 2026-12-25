@@ -457,6 +457,8 @@ class HudStartupTests(unittest.TestCase):
         user.GetClassNameW.side_effect = class_name
         with patch('overlay.hud_startup.ctypes.WinDLL', return_value=user):
             self.assertEqual(find_hud_window(title), 42)
+        # A same-process dialog may belong to a thread waiting on this lookup.
+        self.assertEqual([entry.args[0] for entry in user.GetWindowTextW.call_args_list], [42])
 
     def test_explicit_unavailable_service_fails_with_a_bounded_wait(self):
         with patch.dict('sys.modules', {'webview': MagicMock()}), \
