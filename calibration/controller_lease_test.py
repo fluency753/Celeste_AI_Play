@@ -79,6 +79,25 @@ class ControllerLeaseTests(unittest.TestCase):
         calls = [ast.unparse(node.func) for node in ast.walk(block) if isinstance(node, ast.Call)]
         self.assertLess(calls.index('claim_controller_lease'), calls.index('main'))
 
+    def test_an_unreadable_resume_directory_is_explained_before_the_lease(self):
+        # 拿锁之前就要从原运行读端口：目录写错或文件坏了时，要说清是哪个目录、怎么了，不能只报 Errno
+        with tempfile.TemporaryDirectory() as folder:
+            for name, content, expected in (('missing', None, '里找不到 run_state.json（只能续跑带 run_state.json 的运行）'),
+                                            ('broken', '{"agent": "x"', '的 run_state.json 读不出来'),
+                                            ('foreign', '[]', '的 run_state.json 内容不对')):
+                directory = Path(folder) / name
+                directory.mkdir()
+                if content is not None:
+                    (directory / 'run_state.json').write_text(content, encoding='utf-8')
+                for argument in (['--resume', str(directory)], [f'--resume={directory}']):
+                    with self.subTest(name=name, argument=argument[0][:9]), \
+                            patch.object(sys, 'argv', ['orchestrator.run', '--agent', 'x', *argument]), \
+                            patch('orchestrator.game_process.hold_cli_controller_lease') as lease, \
+                            self.assertRaises(SystemExit) as refused:
+                        run.claim_controller_lease()
+                    self.assertIn(f'--resume：{directory} {expected}', str(refused.exception))
+                    lease.assert_not_called()
+
 
 class AgentLabelTests(unittest.TestCase):
     """标签和模式相同的两个主控用的是同一个容器；端口不同时后来的那个会把容器重建，关掉前一个正在用的智能体。"""

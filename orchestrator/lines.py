@@ -133,6 +133,20 @@ def resume_directory(path, *, root=None):
     return directory
 
 
+def _resume_state(directory):
+    """要续跑的运行记下的设置。拿锁之前就要读它，读不出来时说清是哪个目录、缺什么。"""
+    from .session_store import load_json
+    try:
+        state = load_json(directory / 'run_state.json')
+    except FileNotFoundError:
+        raise ValueError(f'--resume：{directory} 里找不到 run_state.json（只能续跑带 run_state.json 的运行）') from None
+    except (OSError, ValueError) as exc:
+        raise ValueError(f'--resume：{directory} 的 run_state.json 读不出来：{exc}') from exc
+    if not isinstance(state, dict):
+        raise ValueError(f'--resume：{directory} 的 run_state.json 内容不对，不是一次运行的记录')
+    return state
+
+
 def controller_ports(argv, *, root=None, state=None):
     """锁与实际连接按同一组参数决定端口。后台宿主的相对运行路径以子进程的工作目录为准。"""
     if state is None:
@@ -143,8 +157,7 @@ def controller_ports(argv, *, root=None, state=None):
             elif arg.startswith('--resume='):
                 resume = arg.partition('=')[2]
         if resume:
-            from .session_store import load_json
-            state = load_json(resume_directory(resume, root=root) / 'run_state.json')
+            state = _resume_state(resume_directory(resume, root=root))
         else:
             state = {}
     return (argv_port(argv, '--bridge-port', state.get('bridge_port', DEFAULT_BRIDGE_PORT)),
