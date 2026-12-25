@@ -262,6 +262,48 @@ class LaunchTests(unittest.TestCase):
                 game_instance.ensure_steam(wait_s=10, log=lambda _: None)
         start.assert_called_once_with(['steam.exe', '-silent'])
 
+    def steam_after_start(self, record, clients):
+        """静默启动 Steam 以后等了几秒。clients 是 [(从第几秒起, steam.exe 的进程号或 None), ...]；
+        record(秒) 给出注册表里的 (ActiveUser, pid)。只替掉注册表、tasklist、启动进程和时钟。"""
+        from unittest.mock import MagicMock
+        clock, launched, registry = [0.0], [], MagicMock()
+        registry.QueryValueEx.side_effect = lambda key, name: (
+            {'SteamExe': 'steam.exe', 'ActiveUser': record(clock[0])[0], 'pid': record(clock[0])[1]}[name], 0)
+
+        def tasklist(*args, **kwargs):
+            pid = [pid for start, pid in clients if start <= clock[0]][-1] if launched else None
+            return MagicMock(stdout=f'"steam.exe","{pid}","Console"\n' if pid else '信息: 没有运行的任务匹配指定标准。\n')
+
+        with patch.dict(sys.modules, winreg=registry), patch.object(game_instance.sys, 'platform', 'win32'), \
+                patch.object(game_instance.subprocess, 'run', side_effect=tasklist), \
+                patch.object(game_instance, '_detached', side_effect=launched.append), \
+                patch.object(game_instance.time, 'monotonic', side_effect=lambda: clock[0]), \
+                patch.object(game_instance.time, 'sleep', side_effect=lambda s: clock.__setitem__(0, clock[0] + s)):
+            game_instance.ensure_steam(log=lambda _: None)
+        self.assertEqual(launched, [['steam.exe', '-silent']])
+        return clock[0]
+
+    def test_a_login_record_steam_never_refreshes_does_not_block_the_launch(self):
+        # 实测（12-25，断电重启后）：新的 steam.exe 一秒内登录成功，注册表里却一直是上一次的进程号和用户
+        waited = self.steam_after_start(lambda now: (1234, 34812), [(0, 29940)])
+        self.assertTrue(game_instance.STEAM_UNLISTED_S <= waited <= game_instance.STEAM_UNLISTED_S + 4, waited)
+        # 实测（11-07）：重新打开后两个值一直是 0
+        waited = self.steam_after_start(lambda now: (0, 0), [(0, 29940)])
+        self.assertTrue(game_instance.STEAM_UNLISTED_S <= waited <= game_instance.STEAM_UNLISTED_S + 4, waited)
+
+    def test_a_replaced_steam_process_restarts_the_unlisted_wait(self):
+        # 客户端先更新自己：旧进程退出，换一个新进程再登录
+        settle = game_instance.STEAM_UNLISTED_S
+        waited = self.steam_after_start(lambda now: (1234, 34812), [(0, 100), (settle - 4, None), (settle, 200)])
+        self.assertTrue(2 * settle <= waited <= 2 * settle + 4, waited)
+
+    def test_a_listed_steam_still_waits_for_the_login(self):
+        # 登记的就是这个进程、只是还没登录（例如停在登录窗口）：照旧等到登录，等不到就报错
+        waited = self.steam_after_start(lambda now: (1234 if now >= 100 else 0, 29940), [(0, 29940)])
+        self.assertTrue(100 <= waited <= 104, waited)
+        with self.assertRaisesRegex(RuntimeError, '没有登录完成'):
+            self.steam_after_start(lambda now: (0, 29940), [(0, 29940)])
+
     def launch(self, poll, *, on_spawn=None, running=(), background=False):
         class Process:
             pid = 99

@@ -35,6 +35,7 @@ MARKER = 'celeste-ai-instance.json'
 PROCESS_LOCK = '.celeste-ai-instance.lock'
 DEFAULT_TITLE = 'Celeste AI Play'
 DEFAULT_APPID = '480'
+STEAM_UNLISTED_S = 30      # 刚启动的 steam.exe 运行这么久还没在注册表登记，就不再等登记
 INSTANCES_ROOT = REPO_ROOT / 'local' / 'instances'
 AI_MODS = ('CelesteAIRuntime', 'CelesteAIBridge')
 SETTING_TEMPLATES = ('settings.celeste', 'modsettings-Everest.celeste')
@@ -529,15 +530,31 @@ def _steam_user() -> int:
         return 0
 
 
-def steam_running(pid: int | None = None) -> bool:
-    """steam.exe 在运行（tasklist 也看得到以管理员身份运行的）。"""
+def _steam_pids() -> set[int]:
+    """正在运行的 steam.exe 的进程号（tasklist 也看得到以管理员身份运行的）。"""
     if sys.platform != 'win32':
-        return False
+        return set()
     import csv
     out = subprocess.run(['tasklist', '/FI', 'IMAGENAME eq steam.exe', '/FO', 'CSV', '/NH'], capture_output=True,
                          text=True, errors='replace', creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)).stdout
-    return any(len(row) > 1 and row[0].lower() == 'steam.exe' and (pid is None or row[1] == str(pid))
-               for row in csv.reader(out.splitlines()))
+    return {int(row[1]) for row in csv.reader(out.splitlines())
+            if len(row) > 1 and row[0].lower() == 'steam.exe' and row[1].isdigit()}
+
+
+def steam_running(pid: int | None = None) -> bool:
+    """steam.exe 在运行；给了 pid 时要求就是这个进程。"""
+    pids = _steam_pids()
+    return bool(pids) if pid is None else pid in pids
+
+
+def _unlisted_steam() -> set[int]:
+    """正在运行、但注册表 ActiveProcess 登记的不是它的 steam.exe。"""
+    try:
+        listed = _steam_registry()[2]
+    except OSError:
+        listed = 0
+    pids = _steam_pids()
+    return set() if listed in pids else pids
 
 
 def steam_ready() -> bool:
@@ -548,7 +565,10 @@ def steam_ready() -> bool:
 
 
 def ensure_steam(wait_s: float = 180, log=print) -> None:
-    """Steam 版《蔚蓝》启动时必须连上正在运行的 Steam：没开就静默启动并等它登录（新启动的 Steam 会记下登录的用户）。"""
+    """Steam 版《蔚蓝》启动时必须连上正在运行的 Steam：没开就静默启动并等它登录。
+    新启动的 Steam 通常会在注册表登记自己的进程号和登录的用户，登记上就算好。但实测断电重启后，Steam 一秒内就登录成功，
+    登记的却一直是上一次的进程号：同一个 steam.exe 运行满 STEAM_UNLISTED_S 秒仍没登记，就不再等。
+    登记的就是它、只是还没有用户（例如停在登录窗口）时，照旧等到 wait_s。"""
     if steam_ready():
         return
     try:
@@ -558,8 +578,14 @@ def ensure_steam(wait_s: float = 180, log=print) -> None:
     log('[instance] Steam 没在运行，正在静默启动并等待登录…')
     _detached([exe, '-silent'])
     deadline = time.monotonic() + wait_s
-    while time.monotonic() < deadline:
+    unlisted, since = set(), 0.0
+    while (now := time.monotonic()) < deadline:
         if _steam_user():
+            return
+        if (current_pids := _unlisted_steam()) != unlisted:     # 客户端更新后会换进程：重新计
+            unlisted, since = current_pids, now
+        elif unlisted and now - since >= STEAM_UNLISTED_S:
+            log(f'[instance] Steam 已运行 {STEAM_UNLISTED_S} 秒，注册表里还是旧的登录记录；不再等，直接启动副本')
             return
         time.sleep(2)
     raise RuntimeError(f'Steam 在 {wait_s:g} 秒内没有登录完成；登录后再启动 AI 副本')
