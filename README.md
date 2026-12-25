@@ -98,12 +98,12 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1 -Check     # 只检查各�
 
 | 组成 | 位置 | 作用 |
 | --- | --- | --- |
-| 桥接 Mod CelesteAIBridge（1.29.0） | `game-bridge/`，运行在游戏进程内（Everest Mod） | 逐帧暂停与放行、注入按键、提取状态与碰撞箱、截图、画游戏内 HUD 与规划回放、录像专用的游戏声音、新建存档 |
+| 桥接 Mod CelesteAIBridge（1.30.4） | `game-bridge/`，运行在游戏进程内（Everest Mod） | 逐帧暂停与放行、注入按键、提取状态与碰撞箱、截图、画游戏内 HUD 与规划回放、录像专用的游戏声音、新建存档 |
 | 常驻核心 CelesteAIRuntime（1.2.0） | `game-runtime/`，Everest Mod | 持有冻结、连接（带连接口令）、录制时钟与录音资源；桥接逻辑可以在不重启游戏的情况下受控重载（见 [docs/BRIDGE_RELOAD.md](docs/BRIDGE_RELOAD.md)） |
 | 主控 | `orchestrator/`，本机 Python | 唯一同时连接游戏、智能体、HUD 与 OBS 的组件：游戏工具服务、决策循环、执行与自动重试、规划回放、录制、换章、额度与断网等待、中断续跑 |
 | 智能体容器 | `agent-container/`，Docker 镜像 `celeste-agent:0.1` | 容器里的执行器只能连所用模型平台与主控端口；智能体自写的程序在零网络沙箱里运行，看不到令牌与密钥 |
 | 知识库 | `kb/`，只读挂进容器 | 物理常量、机制规则、技巧与数据格式；只讲游戏规则，不讲关卡怎么过 |
-| HUD 与控制台 | `overlay/` | 游戏内 HUD 的绘制、网页 HUD、桌面控制台（`CelesteAIConsole.exe`，1.62.0） |
+| HUD 与控制台 | `overlay/` | 游戏内 HUD 的绘制、网页 HUD、桌面控制台（`CelesteAIConsole.exe`，1.69.0） |
 | OBS 锁步插件 | `obs-plugin/` | 只把游玩帧（和规划回放帧）交给 ffmpeg 编码 |
 | 部署与诊断 | `setup.ps1`、`tools/` | 部署向导、桥接与插件构建、OBS 配置、状态查看、测试客户端 |
 
@@ -155,7 +155,7 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1 -Check     # 只检查各�
 
 - **只支持《蔚蓝》官方章节**（A/B/C 面）。MOD 地图在未来版本中支持（控制台"存档与章节"页已经预留了选项）。
 - 已经可用：桥接 Mod 与常驻核心、主控、断网的智能体容器、知识库、两种执行器、探索模式与速通模式（实验性）、直播模式、游戏内 HUD 与网页 HUD、控制台（多套配置、预置配置、一键更新与换版本）、OBS 锁步录制（完整版与纯享版、每章一个视频）、AI 专用游戏副本与私有 OBS（可以和个人游戏、个人 OBS 同时使用）、额度与断网等待、服务模型被换掉时自动换回、中断续跑、一键部署。
-- 尚未完成：MOD 地图、探索模式限额短路线预测的实际试玩验收、AI 专用副本的删除与端口按实例分配等，见 [TODO.md](TODO.md)。
+- 尚未完成：MOD 地图、探索模式限额短路线预测的实际试玩验收、AI 专用副本的删除等，见 [TODO.md](TODO.md)。
 - 部署流程与默认值会随开发调整，以最新版本的代码和文档为准。
 
 <a id="不在仓库里的本机文件"></a>
@@ -188,6 +188,7 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1 -Check     # 只检查各�
 | [docs/LIVE_ADAPTATION.md](docs/LIVE_ADAPTATION.md) | Codex 执行器（GPT）、直播、可交互网页 HUD、独立游戏声音、存档选择与剧情控制 |
 | [docs/CODEX_CONTAINER.md](docs/CODEX_CONTAINER.md) | Codex 执行器在容器里的运行方式与账号登录 |
 | [docs/BRIDGE_RELOAD.md](docs/BRIDGE_RELOAD.md) | 桥接受控重载：不重启游戏更新桥接逻辑 |
+| [docs/两条控制线.md](docs/两条控制线.md) | 两个游戏（个人安装与 AI 副本）同时各跑一次试玩：端口、控制台、命令行与限制 |
 | [docs/CHAPTER_RECORDING.md](docs/CHAPTER_RECORDING.md)、[docs/RECORDING_RECOVERY.md](docs/RECORDING_RECOVERY.md) | 分章录制与菜单冻结；录像中途失败后的恢复 |
 | [docs/开发/](docs/开发/README.md) | 开发记录：开发计划的设计与验收、故障说明、发布流程、Codex 开发入口等（参与开发时看） |
 | [版本摘要.md](版本摘要.md) | 每个正式版、公测版的变化摘要 |

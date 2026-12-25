@@ -749,7 +749,8 @@ def _reason(status: int, body: bytes, key: str) -> str:
 
 def connectivity(request, timeout: float = 20.0) -> dict:
     """在主机上用已保存的接口地址与密钥发一个最小的 Anthropic Messages 请求（max_tokens 很小）。
-    只报告成功 / 失败、HTTP 状态与简短原因，不回显密钥。和容器里的 Claude Code 一样用 Authorization: Bearer 认证。"""
+    只报告成功 / 失败、HTTP 状态与简短原因，不回显密钥。认证方式和容器里的 Claude Code 一样：默认 Authorization: Bearer，
+    key_var 为 ANTHROPIC_API_KEY 的提供方（Anthropic 官方接口按 API 密钥计费）用 x-api-key。"""
     import http.client
     import urllib.error
     import urllib.request
@@ -779,9 +780,14 @@ def connectivity(request, timeout: float = 20.0) -> dict:
         raise ValueError("读不出密钥文件") from exc
     body = json.dumps({"model": model, "max_tokens": 8,
                        "messages": [{"role": "user", "content": "ping"}]}).encode("utf-8")
+    try:
+        key_var = _config.provider_key_var({**info, "name": ident})
+    except SystemExit as exc:
+        raise ValueError(str(exc)) from exc
+    auth = {"x-api-key": key} if key_var == "ANTHROPIC_API_KEY" else {"authorization": f"Bearer {key}"}
     req = urllib.request.Request(url, data=body, method="POST", headers={
         "content-type": "application/json", "anthropic-version": "2023-06-01",
-        "authorization": f"Bearer {key}", "user-agent": "celeste-ai-play-console"})
+        **auth, "user-agent": "celeste-ai-play-console"})
     # 本机网关不走代理；外网接口按系统代理设置
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({})) if url.startswith("http://127.0.0.1:") \
         else urllib.request.build_opener()

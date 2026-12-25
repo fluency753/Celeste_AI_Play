@@ -16,16 +16,21 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import re
+import socket
 import sys
 import threading
 import time
+from contextlib import ExitStack
+from functools import lru_cache
 from urllib.parse import urlparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .history import read_history
+from .hud_startup import HUD_PORT_IN_USE_EXIT
 from .layout import Layout
 from .typography import load_font
 from orchestrator.control import RunControl, private_hud
@@ -42,9 +47,10 @@ _wake_lock = threading.Lock()
 def waking(directory):
     try:
         host = json.loads((directory / "chat_host.json").read_text(encoding="utf-8"))
+        from orchestrator.conversations import login_refresh_allowance
         from orchestrator.session_store import load_json
         status = load_json(Path(host["directory"]) / "status.json")   # shared read: never blocks the host's replace
-        return status.get("state") == "running" and time.time() - host["wall"] < 60
+        return status.get("state") == "running" and time.time() - host["wall"] < 60 + login_refresh_allowance(directory)
     except (OSError, ValueError, KeyError, TypeError):
         return False
 
@@ -66,30 +72,84 @@ def load_config() -> dict:
     return config
 
 
-def anchor_run(pinned: Path | None) -> Path | None:
+def line_port(value) -> int:
+    """控制台接口里的 line（桥接端口）：没给时是第一条线。"""
+    return requested_line(value) or 47774
+
+
+def requested_line(value) -> int | None:
+    """?line=<桥接端口>（或控制请求体里的 line）：第二条控制线时返回它的桥接端口；第一条线或没给时返回 None，
+    照原来跟随 runs/latest.txt（见 orchestrator/lines.py）。"""
+    if value in (None, ''):
+        return None
+    from orchestrator.lines import DEFAULT_BRIDGE_PORT, by_bridge
+    try:
+        port = int(value)
+    except (TypeError, ValueError):
+        raise ValueError('控制线无效') from None
+    if by_bridge(port) is None:
+        raise ValueError('控制线无效')
+    return None if port == DEFAULT_BRIDGE_PORT else port
+
+
+def anchor_run(pinned: Path | None, line: int | None = None) -> Path | None:
     if pinned is not None:
         return pinned
-    try:
-        value=(REPO_ROOT / 'runs/latest.txt').read_text(encoding='utf-8').strip()
-        if value and Path(value).is_dir():return Path(value)
-    except OSError:
-        pass
-    from orchestrator.session_store import idle_anchor
-    return idle_anchor(REPO_ROOT)
+    if line is not None:
+        from orchestrator.lines import latest_run as line_latest
+        return line_latest(line)
+    from orchestrator.session_store import idle_anchor, latest_run
+    directory = latest_run(REPO_ROOT)
+    if directory:
+        from orchestrator.lines import by_bridge, run_bridge_port
+        if by_bridge(run_bridge_port(directory)) is None:
+            from .console_api import line_view
+            directory, _, _ = line_view()
+    return directory or idle_anchor(REPO_ROOT)
 
 
-def current_run(pinned: Path | None) -> Path | None:
+def current_run(pinned: Path | None, line: int | None = None) -> Path | None:
+    if pinned is None and line is not None:      # 第二条控制线没有聊天会话，就是它最新的那次运行
+        return anchor_run(pinned, line)
     from orchestrator.conversations import selected_run
     return selected_run(anchor_run(pinned))
+
+
+@lru_cache(maxsize=8)
+def _campaign_names(catalog: Path, modified_ns: int) -> dict[tuple[str, int], str]:
+    data = json.loads(catalog.read_text(encoding="utf-8"))
+    names = {}
+    rows = data.get("maps") if isinstance(data, dict) else None
+    for row in rows if isinstance(rows, list) else ():
+        if not isinstance(row, dict):
+            continue
+        sid, mode = row.get("sid"), row.get("mode")
+        name = row.get("name_zh") or row.get("name")
+        if isinstance(sid, str) and type(mode) is int and isinstance(name, str) and name.strip():
+            names[sid, mode] = name
+    return names
 
 
 def read_metrics(run_dir: Path | None) -> dict | None:
     if run_dir is None:
         return None
     try:
-        return json.loads((run_dir / "metrics.json").read_text(encoding="utf-8"))
+        metrics = json.loads((run_dir / "metrics.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None   # 文件正在被替换的瞬间读不到：页面保留上一帧
+    if not isinstance(metrics, dict):
+        return None
+    sid = metrics.get("chapter")
+    side = metrics.get("chapter_side", "A")
+    if isinstance(sid, str) and sid and isinstance(side, str) and side in ("A", "B", "C"):
+        catalog = run_dir / "campaign_catalog.json"
+        try:
+            names = _campaign_names(catalog, catalog.stat().st_mtime_ns)
+        except (OSError, ValueError):
+            return metrics
+        if name := names.get((sid, ord(side) - ord("A"))):
+            metrics["chapter_display_name"] = name
+    return metrics
 
 
 def restart_service(port: int) -> None:
@@ -153,8 +213,12 @@ def make_handler(pinned: Path | None):
                     self.send_header("Access-Control-Allow-Origin", origin)
                     self.send_header("Vary", "Origin")
             self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.end_headers()
+                self.wfile.write(body)
+            except ConnectionError:
+                # The polling page was closed or navigated away during the response.
+                self.close_connection = True
 
         def _local_request(self) -> bool:
             """请求头的 Host 必须是本机名字。网页把自己的域名解析到 127.0.0.1 再来访问时，
@@ -172,6 +236,8 @@ def make_handler(pinned: Path | None):
             path = self.path.split("?", 1)[0]
             if path in ("/", "/hud", "/hud/"):
                 self._send(200, PAGE.read_bytes(), "text/html; charset=utf-8")
+            elif path in ("/map_task_controls.js", "/console/map_task_controls.js", "/hud/map_task_controls.js"):
+                self._send(200, PAGE.with_name("map_task_controls.js").read_bytes(), "text/javascript; charset=utf-8", cors=False)
             elif path in ("/console", "/console/"):
                 self._send(200, CONSOLE_PAGE.read_bytes(), "text/html; charset=utf-8")
             elif path.startswith("/api/console/"):
@@ -179,7 +245,8 @@ def make_handler(pinned: Path | None):
                 from . import console_api
                 query = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
                 try:
-                    handler = {"/api/console/status": console_api.status, "/api/console/options": console_api.options,
+                    handler = {"/api/console/status": lambda: console_api.status(line_port(query.get("line"))),
+                               "/api/console/options": lambda: console_api.options(line_port(query.get("line"))),
                                "/api/console/runs": console_api.runs, "/api/console/about": console_api.about,
                                "/api/console/prefs": console_api.load_prefs,
                                "/api/console/providers": console_api.providers_list,
@@ -217,25 +284,47 @@ def make_handler(pinned: Path | None):
                     self._send(200, json.dumps(payload, ensure_ascii=False).encode('utf-8'), 'application/json')
                 except (RuntimeError, OSError, ValueError, TimeoutError) as exc:
                     self._send(503, json.dumps({'models': [], 'error': '无法读取模型列表：' + str(exc)}, ensure_ascii=False).encode('utf-8'), 'application/json')
+            elif path == "/api/control/map-catalog":
+                try:
+                    directory = current_run(pinned, self._query_line())
+                    if directory is None:
+                        raise ValueError('当前没有地图任务')
+                    from orchestrator.session_store import load_json
+                    catalog = load_json(directory / 'campaign_catalog.json')
+                    self._json(200, {'run': str(directory), 'maps': catalog['maps']}, cors=False)
+                except (OSError, ValueError, KeyError) as exc:
+                    self._json(400, {'error': '无法读取本次地图目录：' + str(exc)}, cors=False)
             elif path == "/api/control":
-                directory = current_run(pinned)
+                try:
+                    line = self._query_line()
+                except ValueError as exc:
+                    self._json(400, {"error": str(exc)})
+                    return
+                from urllib.parse import parse_qs
+                query = parse_qs(urlparse(self.path).query)
+                append_id = query.get('map_append_id', [None])[0]
+                action_id = query.get('map_action_id', [None])[0]
+                directory = current_run(pinned, line)
+                anchor = anchor_run(pinned, line)
                 metrics = read_metrics(directory) or {}
                 payload = {"run": str(directory), "model": metrics.get("model"), "room": metrics.get("room"),
-                           "control": RunControl(directory).snapshot() if directory else {"connected": False}}
+                           "control": (RunControl(directory).snapshot(map_append_id=append_id, map_action_id=action_id)
+                                       if directory else {"connected": False})}
                 if directory:
                     state = payload['control']
                     state['private_hud_control'] = private_hud(directory) and not (state.get('stopped') or state.get('chat_only'))
-                if pinned is None and not payload['control'].get('connected'):
+                if pinned is None and line is None and not payload['control'].get('connected'):
                     from .console_api import latest_run, player_ownership_refusal
                     if reason := player_ownership_refusal(latest_run()).get('reason'):
                         payload['control']['ownership_error'] = reason
                 from orchestrator.chat import can_wake
                 from orchestrator.conversations import catalog, read_json, session_key
                 selected = read_json(directory / "run_state.json") if directory else {}
-                payload["can_wake"] = can_wake(directory, state=selected)
+                payload["line"] = line
+                payload["can_wake"] = can_wake(directory, state=selected) if line is None else False
                 payload["waking"] = waking(directory) if directory and not payload["control"]["connected"] else False
-                payload["sessions"] = [{"id":record["key"], "label":record["label"], "model":record["model"]}
-                                       for record in catalog(anchor_run(pinned))]
+                payload["sessions"] = ([{"id":record["key"], "label":record["label"], "model":record["model"]}
+                                        for record in catalog(anchor)] if line is None or pinned is not None else [])
                 from orchestrator.launch_options import recording_options
                 payload['recording_options'] = recording_options(selected, legacy=bool(selected) and selected.get('session_kind') != 'ready')
                 payload["selected_session"] = session_key(selected) if selected.get("session_id") else None
@@ -245,24 +334,32 @@ def make_handler(pinned: Path | None):
                 payload['save'] = selected.get('save')
                 payload['save_slot'] = selected.get('save_slot')
                 from orchestrator.session_actions import operation_status
-                payload["operation"] = operation_status(anchor_run(pinned))
+                payload["operation"] = operation_status(anchor)
                 payload["ready_to_play"] = selected.get('session_kind') == 'ready'
-                payload['session_management'] = pinned is None
+                payload['session_management'] = pinned is None and line is None
                 idle = selected.get('session_kind') in {'idle', 'standby'}
                 payload['can_create_session']=payload['can_wake'] or idle
                 from orchestrator.play_scope import sim_available
                 payload['sim_available']=sim_available(REPO_ROOT)
                 self._send(200, json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json")
             elif path == "/hud/state":
-                run_dir = current_run(pinned)
+                try:
+                    run_dir = current_run(pinned, self._query_line())
+                except ValueError as exc:
+                    self._json(400, {"error": str(exc)})
+                    return
                 metrics = read_metrics(run_dir)
                 config = load_config()
                 payload = {"now": time.time(), "config": config, "metrics": metrics,
-                           "run": str(run_dir) if run_dir else None}
+                           "run": str(run_dir) if run_dir else None, "session_management": pinned is None}
                 self._send(200, json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                            "application/json; charset=utf-8")
             elif path == "/hud/history":
-                run_dir = current_run(pinned)
+                try:
+                    run_dir = current_run(pinned, self._query_line())
+                except ValueError as exc:
+                    self._json(400, {"error": str(exc)})
+                    return
                 from urllib.parse import parse_qs
                 query = parse_qs(urlparse(self.path).query)
                 limit = int(query["limit"][0]) if query.get("limit", [""])[0].isdigit() else 12
@@ -271,13 +368,21 @@ def make_handler(pinned: Path | None):
                 self._send(200, json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
             elif path == '/hud/tools':
                 from .tool_history import read_tools
-                run_dir = current_run(pinned)
+                try:
+                    run_dir = current_run(pinned, self._query_line())
+                except ValueError as exc:
+                    self._json(400, {"error": str(exc)})
+                    return
                 payload = {'run': str(run_dir) if run_dir else None, **read_tools(run_dir)}
                 # 工具调用记录含智能体的命令与路径：只给本机页面
                 self._send(200, json.dumps(payload, ensure_ascii=False).encode('utf-8'), 'application/json; charset=utf-8',
                            cors="local")
             else:
                 self._send(404, b"not found", "text/plain")
+
+        def _query_line(self) -> int | None:
+            from urllib.parse import parse_qs
+            return requested_line(parse_qs(urlparse(self.path).query).get('line', [None])[0])
 
         def _json(self, code: int, payload, cors: bool = True) -> None:
             self._send(code, json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8",
@@ -321,20 +426,24 @@ def make_handler(pinned: Path | None):
                         return
                     with _wake_lock:
                         if self.path == "/api/console/start":
-                            result = console_api.start(data.get("options"))
+                            result = console_api.start(data.get("options"), bridge_port=line_port(data.get("line")),
+                                                       save_game_dir=data.get("save_game_dir"))
                         elif self.path == "/api/console/preview":
-                            result = console_api.preview(data.get("options"))
+                            result = console_api.preview(data.get("options"), bridge_port=line_port(data.get("line")),
+                                                         save_game_dir=data.get("save_game_dir"))
                         elif self.path == "/api/console/campaign-catalog":
                             result = console_api.campaign_catalog(data.get("bridge_port", 47774), data.get("mcp_port", 47780))
                         elif self.path == "/api/console/resume":
                             result = console_api.resume(str(data.get("run", "")), bool(data.get("fresh_session")),
                                                        bool(data.get("new_recording")))
                         elif self.path == "/api/console/release":
-                            result = console_api.release()
+                            result = console_api.release(line_port(data.get("line")), expected_target=data.get("target"))
                         elif self.path == "/api/console/instance/create":
                             result = console_api.instance_create(data)
                         elif self.path == "/api/console/instance/launch":
-                            result = console_api.instance_launch()
+                            result = console_api.instance_launch(line_port(data.get("line")))
+                        elif self.path == "/api/console/lines/assign":
+                            result = console_api.line_assign(data)
                         elif self.path == "/api/console/prefs":
                             result = console_api.save_prefs(data)
                         elif self.path == "/api/console/last":
@@ -391,7 +500,8 @@ def make_handler(pinned: Path | None):
                 if self.path != "/api/control":
                     raise ValueError("未知控制接口")
                 data = self._body()
-                directory = current_run(pinned)
+                line = requested_line(data.get("line")) if pinned is None else None
+                directory = current_run(pinned, line)
                 if directory is None or data.get("run") != str(directory):
                     raise ValueError("当前运行已变化，请刷新后重试")
                 control = RunControl(directory)
@@ -401,7 +511,9 @@ def make_handler(pinned: Path | None):
                     if not (state.get('stopped') or state.get('chat_only')):
                         raise ValueError('本次试玩的控制只接受主控打开的专用 HUD 窗口。')
                 from orchestrator.session_actions import operation_status, BUSY
-                if operation_status(anchor_run(pinned)).get('status') in BUSY:
+                if line is not None and data.get('kind') in {'new_session', 'disconnect', 'play_session', 'switch', 'wake'}:
+                    raise ValueError('第二条控制线不提供会话管理与结束后的聊天')
+                if operation_status(anchor_run(pinned, line)).get('status') in BUSY:
                     raise ValueError('会话正在准备或接入，请等待完成')
                 if data.get('kind') in {'new_session', 'disconnect', 'play_session'}:
                     if pinned is not None:
@@ -432,25 +544,22 @@ def make_handler(pinned: Path | None):
                     from orchestrator.background import launch
                     with _wake_lock:
                         if not can_wake(directory):
-                            raise ValueError("本次试玩尚未完成，不能唤起结束后的聊天")
+                            raise ValueError("当前运行尚未进入可唤起聊天的状态")
                         if not control.snapshot()["connected"] and not waking(directory):
                             host, status = launch(["--run", str(directory)], service="chat")
                             (directory / "chat_host.json").write_text(json.dumps({
                                 "directory": str(host), "wall": time.time()}), encoding="utf-8")
                     self._send(200, b'{"waking":true}', "application/json")
                     return
-                if not control.snapshot()["connected"]:
+                connection = control.snapshot()
+                if not connection["connected"]:
                     raise ValueError("主控未连接，消息尚未发送")
+                connected_mode = data.get('chat_only', bool(connection.get('chat_only')))
+                if type(connected_mode) is not bool:
+                    raise ValueError('主控连接模式须为布尔值')
                 if data.get('kind') == 'effort':
                     if not control.snapshot().get('effort_control'):
                         raise ValueError('当前主控还不支持手动推理强度，请更新主控后重试')
-                    # 原生 GPT 的档位按 Codex 模型目录预先核对；其他执行器由主控按所选模型声明的档位核对
-                    from orchestrator.session_store import load_json
-                    state_path = directory / 'run_state.json'
-                    engine = (load_json(state_path) if state_path.exists() else {}).get('engine', 'codex')
-                    if data.get('text') != 'auto' and engine == 'codex':
-                        from orchestrator.model_catalog import resolve_selection
-                        _, data['text'] = resolve_selection((read_metrics(directory) or {}).get('model'), data.get('text'))
                 if data.get('kind') in {'chapter_reset', 'action_permissions'} and not control.snapshot().get('chapter_reset_control'):
                     raise ValueError('当前主控不支持实时章节重置策略')
                 if data.get('kind') == 'action_permissions' and control.snapshot().get('action_policy_supported') is not True:
@@ -477,7 +586,8 @@ def make_handler(pinned: Path | None):
                     raise ValueError("当前没有进行中的地图任务")
                 if data.get("kind") == "chapters" and not control.snapshot().get("chapters_control"):
                     raise ValueError("这次运行不能在运行中改章节（已经结束，或主控版本较旧）")
-                ident = control.enqueue(data.get("kind"), data.get("text", ""))
+                ident = control.enqueue(data.get("kind"), data.get("text", ""),
+                                        connected_mode=connected_mode)
                 self._send(200, json.dumps({"id": ident}).encode(), "application/json")
             except (ValueError, TypeError, RuntimeError, OSError) as exc:
                 self._send(400, json.dumps({"error": str(exc)}, ensure_ascii=False).encode("utf-8"), "application/json")
@@ -485,11 +595,32 @@ def make_handler(pinned: Path | None):
     return Handler
 
 
+# Fetch §2.9 (https://fetch.spec.whatwg.org/#port-blocking), 非特权端口。
+# Windows 的动态端口范围可从 1024 开始，系统分配成功不代表 WebView2 能访问。
+_BLOCKED_HUD_PORTS = {1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000,
+                      6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080}
+
+
 class HudServer(ThreadingHTTPServer):
     """Windows 上 SO_REUSEADDR 允许第二个进程绑定同一个端口（两个 HUD 服务同时监听，请求随机落到旧版本上），
     所以在 Windows 上不设它：端口被占用时绑定失败，调用方据此沿用已有的服务。"""
     allow_reuse_address = sys.platform != "win32"
     daemon_threads = True
+
+    def server_bind(self):
+        requested = self.server_address
+        if requested[1] != 0:
+            return super().server_bind()
+        # 只为动态端口筛选。保留不合适的绑定，避免系统再分配同一端口。
+        # 最终选中的套接字直接用于监听，中间没有释放再抢占的窗口。
+        with ExitStack() as rejected:
+            while True:
+                super().server_bind()
+                if self.server_port >= 1024 and self.server_port not in _BLOCKED_HUD_PORTS:
+                    return
+                rejected.enter_context(self.socket)
+                self.socket = socket.socket(self.address_family, self.socket_type)
+                self.server_address = requested
 
 
 def start_in_thread(port: int = DEFAULT_PORT, pinned: Path | None = None) -> ThreadingHTTPServer | None:
@@ -503,6 +634,20 @@ def start_in_thread(port: int = DEFAULT_PORT, pinned: Path | None = None) -> Thr
     return server
 
 
+def _port_in_use(error: OSError, port: int) -> bool:
+    winerror = getattr(error, "winerror", None)
+    if error.errno == errno.EADDRINUSE or winerror == 10048:
+        return True
+    if winerror != 10013:
+        return False
+    # On Windows an exclusive listener can make a second bind return access denied.
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.25):
+            return True
+    except OSError:
+        return False
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
@@ -511,8 +656,12 @@ def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     pinned = Path(args.run).resolve() if args.run else None
-    server = HudServer(("127.0.0.1", args.port), make_handler(pinned))
-    print(f"HUD：http://127.0.0.1:{args.port}/hud（Ctrl+C 结束）", flush=True)
+    try:
+        server = HudServer(("127.0.0.1", args.port), make_handler(pinned))
+    except OSError as exc:
+        print(f"HUD 无法监听 127.0.0.1:{args.port}：{exc}", file=sys.stderr, flush=True)
+        return HUD_PORT_IN_USE_EXIT if _port_in_use(exc, args.port) else 1
+    print(f"HUD：http://127.0.0.1:{server.server_port}/hud（Ctrl+C 结束）", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

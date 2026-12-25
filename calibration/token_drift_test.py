@@ -246,6 +246,34 @@ class ConsumerTests(unittest.IsolatedAsyncioTestCase):
         self.r._start_token_worker()
         self.r._record_output_usage(1, 1)  # Close the saved ledger's resume gap.
 
+    async def test_late_native_turn_cannot_buy_frames_or_erase_previous_credit(self):
+        from orchestrator.codex_goal_continuation import CodexGoalContinuation
+        await self.use_codex()
+        goal = self.r.native_goal = CodexGoalContinuation(self.r)
+        goal.running = goal.armed = goal.admitted = True
+        self.r.turn_fast = self.r.fast_mode = False
+
+        def usage(turn, total):
+            self.r._event('thread/tokenUsage/updated', {'threadId': 'fixture', 'turnId': turn,
+                'tokenUsage': {'total': {'outputTokens': total}, 'last': {'outputTokens': 500}}})
+
+        async with self.r.action_lock:
+            usage('turn-1', 501)
+            self.assertEqual(self.r.token_drift.pending, 1)
+            self.r.pending_messages = [{'id': 1, 'text': '交回主控'}]
+            self.r._event('turn/completed', {'threadId': 'fixture', 'turn': {'id': 'turn-1', 'status': 'completed'}})
+            self.r._event('turn/started', {'threadId': 'fixture', 'turn': {'id': 'late'}})
+            self.assertFalse(goal.admitted)
+            usage('late', 1001)
+            self.assertEqual(self.r.token_drift.pending, 1)
+            self.r._event('turn/completed', {'threadId': 'fixture', 'turn': {'id': 'late', 'status': 'interrupted'}})
+            usage('late', 1501)
+            self.assertEqual(self.r.token_drift.pending, 1)
+        await self.settle()
+        self.assertEqual([step['inputs'] for step in self.s.client.steps], [['1,R,G']])
+        self.assertEqual(self.m.state.output_tokens, 1501)
+        self.assertEqual(self.r.token_drift.state['dropped_frames'], 0)
+
     async def test_codex_background_death_notifies_active_turn_without_holding_game_locks(self):
         bridge = self.wire_bridge()
         await self.use_codex()

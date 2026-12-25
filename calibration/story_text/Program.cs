@@ -110,6 +110,42 @@ level.Paused=false; mini.ease=0;
 if (StoryText.HasVisibleStoryHud(level)) throw new Exception("Closed mini dialogue leaked into HUD detection");
 Console.WriteLine("PASS: mini dialogue delivers all pages after the native reveal completes, retains HUD during fades, and never requests input");
 
+// A Mod can draw an image-only page on the native HUD without a Textbox.
+Tags.HUD ??= new Monocle.BitTag("hud");
+var modHint = new ModHintCutscene.Page { Tag = Tags.HUD, Visible = true };
+var ambientHud = new AmbientModHud { Tag = Tags.HUD, Visible = true };
+var modCutscene = new ModHintCutscene(modHint, ambientHud) { Level = level };
+var entityScene = typeof(Monocle.Entity).GetProperty("Scene")!;
+entityScene.SetValue(ambientHud, level);
+entities.entities.Add(ambientHud);
+modCutscene.Start();
+entities.entities.Add(modCutscene);
+if (StoryText.HasVisibleStoryHud(level)) throw new Exception("Ambient Mod HUD requested a story image during a Mod cutscene");
+entityScene.SetValue(modHint, level);
+entities.entities.Add(modHint);
+if (StoryText.VisibleStoryHud(level) != StoryHudKind.Story)
+    throw new Exception("Visible image-only Mod page did not request a full HUD screenshot");
+mini.ease = 1;
+if (StoryText.VisibleStoryHud(level) != StoryHudKind.Story)
+    throw new Exception("Overlapping mini dialogue suppressed the image-only Mod page");
+mini.ease = 0;
+Check("", StoryText.InputNode(level) ?? "");
+Check("unknown", StoryText.PlaybackState(level).State);
+modHint.Visible = false;
+if (StoryText.HasVisibleStoryHud(level)) throw new Exception("Invisible Mod page requested a HUD image");
+modHint.Visible = true;
+level.Paused = true;
+if (StoryText.HasVisibleStoryHud(level)) throw new Exception("Mod page requested a HUD image during pause");
+level.Paused = false;
+entities.toRemove.Add(modHint);
+if (StoryText.HasVisibleStoryHud(level)) throw new Exception("Retired Mod page requested a HUD image");
+entities.toRemove.Remove(modHint);
+level.InCutscene = false;
+entities.entities.Remove(modHint);
+entities.entities.Remove(ambientHud);
+entities.entities.Remove(modCutscene);
+Console.WriteLine("PASS: image-only Mod pages request a full HUD screenshot without changing story playback");
+
 // A cutscene flag is not a loss of player input: the prologue starts this way.
 level.Completed=false;
 var player=(Player)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(Player));
@@ -131,6 +167,35 @@ player.StateMachine.State=Player.StIntroRespawn;
 Check("",StoryText.InputNode(level) ?? ""); // an ambient bird (1A climbing) during respawn is not an input node
 player.StateMachine.State=Player.StDummy;
 Check("tutorial",StoryText.InputNode(level)!); // a dummy waiting on the tutorial still is
+// A lobby's chapter panel or journal holds the player in the same state next to an ambient bird: its menu owns the input.
+foreach (var release in new[] { "1.13.6", "1.13.7" }) {
+var collab = new CollabFixture { Metadata = new Celeste.Mod.EverestModuleMetadata { Name = "CollabUtils2", Version = Version.Parse(release) } };
+Celeste.Mod.Everest._Modules.Add(collab);
+var lobbyMenu = (Celeste.Mod.Entities.SceneWrappingEntity<Overworld>)System.Runtime.CompilerServices.RuntimeHelpers
+    .GetUninitializedObject(typeof(Celeste.Mod.Entities.SceneWrappingEntity<Overworld>));
+var lobbyMap = (Overworld)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(Overworld));
+foreach (var owner in new[] { typeof(Celeste.Mod.Entities.SceneWrappingEntity), lobbyMenu.GetType() }) // the native constructor fills both
+    owner.GetField("WrappedScene")!.SetValue(lobbyMenu, lobbyMap);
+Celeste.Mod.CollabUtils2.UI.InGameOverworldHelper.overworldWrapper = lobbyMenu;
+entities.toAdd.Add(lobbyMenu);
+Check("",StoryText.InputNode(level) ?? ""); // the frame it opens: the player is already held, the menu joins the Level next frame
+entities.toAdd.Remove(lobbyMenu);
+lobbyMenu.Initialized = true;
+entityScene.SetValue(lobbyMenu, level);
+foreach (var page in new[] { typeof(OuiChapterPanel), typeof(OuiJournal) }) {
+    lobbyMap.Current = (Oui)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(page);
+    Check("", StoryText.InputNode(level) ?? "");
+    Check("", StoryText.DecisionNode(level) ?? "");
+    if (CampaignMods.InGameChapterPanel(level) is not null != (page == typeof(OuiChapterPanel)))
+        throw new Exception($"In-game {page.Name} was reported as the wrong lobby page");
+}
+Celeste.Mod.CollabUtils2.UI.InGameOverworldHelper.overworldWrapper = null;
+Check("tutorial",StoryText.InputNode(level)!); // closed again: whatever still holds the player waits on the tutorial
+collab.Metadata.Version = new(1, 13, 8);
+if (CampaignMods.KnownCollabRules(collab)) throw new Exception("An unchecked Collab Utils 2 release was accepted");
+Celeste.Mod.Everest._Modules.Remove(collab);
+}
+Console.WriteLine("PASS: an open lobby chapter panel or journal keeps an ambient tutorial from being reported as pending input");
 level.InCutscene=true;
 player.StateMachine.State=Player.StNormal;
 Check("",StoryText.InputNode(level) ?? ""); // a hint never blocks otherwise normal movement
@@ -974,4 +1039,33 @@ if (args.Length > 0) {
         Console.WriteLine("PASS: full bridge StepJob preserves explicit act at an existing decision and never forces unrequested stops");
         Console.WriteLine("PASS: full bridge StepJob stops exactly when memo entrance switches to Wait");
     } finally { instance.SetValue(null,oldEngine); }
+}
+
+sealed class AmbientModHud : Monocle.Entity { }
+
+sealed class ModHintCutscene : CutsceneEntity {
+    internal sealed class Page : Monocle.Entity { }
+
+    private readonly Page page;
+    private readonly AmbientModHud ambientHud;
+
+    public ModHintCutscene(Page page, AmbientModHud ambientHud) {
+        this.page = page;
+        this.ambientHud = ambientHud;
+    }
+
+    public override void OnBegin(Level level) { }
+    public override void OnEnd(Level level) { }
+}
+
+sealed class CollabFixture : Celeste.Mod.EverestModule {
+    public override void Load() { }
+    public override void Unload() { }
+}
+
+namespace Celeste.Mod.CollabUtils2.UI {
+    // The bridge looks this type and field up in the assembly of the module named CollabUtils2.
+    internal static class InGameOverworldHelper {
+        internal static global::Celeste.Mod.Entities.SceneWrappingEntity<Overworld>? overworldWrapper;
+    }
 }

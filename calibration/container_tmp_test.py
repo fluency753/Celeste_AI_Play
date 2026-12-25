@@ -87,6 +87,12 @@ class CarryTmpTests(unittest.TestCase):
         self.assertEqual(fake.restored, fake.archive)
         self.assertEqual(list((self.root / "local" / "container_tmp").iterdir()), [])  # 核对无误后删掉本机打包
 
+    def test_a_container_used_by_another_controller_is_not_rebuilt(self):
+        fake = FakeDocker({"tmp/a.py": b"1"})
+        with patch("orchestrator.lines.mutex_exists", return_value=True), self.assertRaisesRegex(RuntimeError, "正在被另一个主控使用"):
+            self.ensure(fake)
+        self.assertEqual(self.order(fake), [])
+
     def test_save_failure_leaves_the_container_alone(self):
         fake = FakeDocker({"tmp/a.py": b"1"}, save_fails=True)
         with self.assertRaises(RuntimeError):
@@ -213,6 +219,20 @@ class CarryTmpTests(unittest.TestCase):
             self.assertEqual(created, [name])
         finally:
             self.cfg = cfg
+
+    def test_turning_on_the_gpu_rebuilds_but_old_containers_without_the_label_are_reused(self):
+        # 本机设置给这个智能体开了显卡，旧容器（没有 gpus 标签）要按重建流程带上 --gpus；没开的旧容器照旧复用
+        old = {k: v for k, v in self.matching_labels().items() if k != 'celeste-ai-play.gpus'}
+        reuse = FakeDocker({}, image='sha:new', labels=old, mounts=self.git_mounts())
+        _, created = self.ensure(reuse)
+        self.assertEqual(created, [])
+        (self.root / 'configs').mkdir(exist_ok=True)
+        (self.root / 'configs' / 'local.container.json').write_text(
+            json.dumps({'gpu_agents': [self.cfg.agent]}), encoding='utf-8')
+        rebuild = FakeDocker({'tmp/search': b'1'}, image='sha:new', labels=old, mounts=self.git_mounts())
+        name, created = self.ensure(rebuild)
+        self.assertEqual(created, [name])
+        self.assertEqual(self.order(rebuild), ['save', 'rm', 'create', 'restore'])
 
     def test_old_simulator_capability_label_requires_safe_rebuild(self):
         labels = self.matching_labels()

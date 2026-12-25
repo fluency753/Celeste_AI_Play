@@ -200,6 +200,31 @@ class MenuNavigationTests(unittest.TestCase):
             leave_level_by_pause_menu(ipc)
         self.assertEqual(len(ipc.steps), 61)
 
+    def test_exit_macro_does_not_dismiss_a_map_hint(self):
+        obs = level(pauseHint=True, storyInput='dialogue', controllable=False)
+        obs['level']['paused'] = True
+        ipc = GameIpc(obs)
+        with self.assertRaisesRegex(MenuPromptRequired, '地图提示') as stopped:
+            leave_level_by_pause_menu(ipc)
+        self.assertEqual(stopped.exception.obs, obs)
+        self.assertEqual(ipc.steps, [])
+
+    def test_play_entry_hands_off_a_map_hint_and_checkpoint_navigation_preserves_it(self):
+        class CheckpointIpc(GameIpc):
+            def call(self, command, **kwargs):
+                reply = super().call(command, **kwargs)
+                if command == 'hello':
+                    reply['checkpoints'] = True
+                return reply
+
+        obs = level(pauseHint=True, storyInput='dialogue', controllable=False)
+        obs['level']['paused'] = True
+        ipc = CheckpointIpc(obs)
+        self.assertEqual(enter_save(ipc, 'test', chapter=3, cutscene_mode='auto'), obs)
+        with self.assertRaisesRegex(MenuPromptRequired, '地图提示'):
+            enter_save(ipc, 'test', chapter=3, checkpoint=1, cutscene_mode='agent')
+        self.assertEqual([command for command, _ in ipc.calls], ['activate', 'activate', 'hello'])
+
 
 class MenuCliTests(unittest.TestCase):
     """Invoke the shipped CLI over a private TCP peer, never the in-use game port."""

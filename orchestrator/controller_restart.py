@@ -167,8 +167,8 @@ def _wait(check, deadline):
         time.sleep(.2)
 
 
-def _launch_absent(destination):
-    """仅当宿主目录长时间没有状态文件、且主控互斥锁空闲时，才确认那次启动没有宿主进程。"""
+def _launch_absent(destination, bridge_port=47774):
+    """仅当宿主目录长时间没有状态文件、且这条控制线的主控互斥锁空闲时，才确认那次启动没有宿主进程。"""
     if (destination / 'status.json').exists():
         return False
     marker = destination / 'launch.json'
@@ -179,7 +179,7 @@ def _launch_absent(destination):
     if time.time() - created < LAUNCH_GRACE_S:
         return False
     try:
-        with controller_lease():
+        with controller_lease(bridge_port):
             return True          # no worker (nor any controller) holds the lease
     except RuntimeError:
         return False
@@ -325,7 +325,7 @@ def _restart(path, port, host, bridge_port, timeout, retry):
                     if closed:
                         operation['closed_frames'] = held['frames']
                 try:
-                    with controller_lease():
+                    with controller_lease(before['bridge_port']):
                         pass
                 except RuntimeError:
                     return None
@@ -340,7 +340,8 @@ def _restart(path, port, host, bridge_port, timeout, retry):
             destination = REPO_ROOT / 'local/background' / ('controller-update-' + operation['token'])
             operation.update(phase='launching', host=str(destination.resolve()), arguments=args)
             write_json(path, operation)
-        if operation['phase'] == 'waiting_ready' and _launch_absent(inside(operation['host'], 'local/background')):
+        line_port = operation['before']['bridge_port']
+        if operation['phase'] == 'waiting_ready' and _launch_absent(inside(operation['host'], 'local/background'), line_port):
             # A host directory with no worker evidence and a free lease never
             # started; relaunching cannot create a second controller.
             _next_host(operation, path, '宿主目录没有状态文件且主控互斥锁空闲')
@@ -348,7 +349,7 @@ def _restart(path, port, host, bridge_port, timeout, retry):
             destination = inside(operation['host'], 'local/background')
             # The host path is persisted before WMI dispatch. If launch's ACK
             # is lost, retry observes this same path rather than launching twice.
-            if destination.exists() and _launch_absent(destination):
+            if destination.exists() and _launch_absent(destination, line_port):
                 destination = _next_host(operation, path, '宿主目录没有状态文件且主控互斥锁空闲')
             if not destination.exists():
                 try:

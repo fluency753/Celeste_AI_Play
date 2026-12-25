@@ -181,6 +181,9 @@ def config_from_state(state, metrics=None):
     cfg.play_scope = state.get('play_scope', 'chapter')
     from .play_scope import completion_policy
     cfg.completion_policy = completion_policy(cfg.play_scope, state.get('completion_policy'))
+    if cfg.play_scope == 'map_task':
+        from .map_task import validate_task
+        cfg.map_task = validate_task(state.get('map_task'))
     cfg.visited_maps = state.get('visited_maps')
     cfg.save_slot = state.get('save_slot')
     cfg.cutscene_mode = state.get('cutscene_mode', 'auto')
@@ -200,7 +203,7 @@ def config_from_state(state, metrics=None):
     from .modes import MODE_OF_KNOWLEDGE, SPEEDRUN
     cfg.full_control = (state.get('mode') or MODE_OF_KNOWLEDGE.get(state.get('knowledge_profile', 'full'), SPEEDRUN)) == SPEEDRUN
     configure(cfg, permissions_from_state(state))
-    cfg.allow_detour = bool(state.get('allow_detour', False)) and cfg.play_scope != 'visited'
+    cfg.allow_detour = bool(state.get('allow_detour', False)) and cfg.play_scope not in ('visited', 'map_task')
     runtime(state['engine']).configure(cfg, state.get('provider'))
     from .model_profile import restore_profile
     restore_profile(cfg, state)

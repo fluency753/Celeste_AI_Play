@@ -2,7 +2,7 @@
 
 不调用模型：模拟几轮"思考（停住几秒）→ 执行一段动作"，期间用锁步录制，结束后检查：
   1. frames.csv：游戏帧号连续（没有漏帧、重复帧），行数等于各段动作推进的帧数之和；
-  2. 画面：每一帧左下角的帧号条码（--marker，默认打开）与 frames.csv 记录的游戏帧号一致——
+  2. 画面：每一帧左下角的帧号条码（默认打开）与 frames.csv 记录的游戏帧号一致——
      证明 OBS 采到的正是那一帧，而不是上一帧或下一帧；
   3. 声音：audio.wav 的长度正好是帧数 × 每帧样本数；每段动作开头（声音从暂停恢复的那一刻）
      在 WAV 里出现的位置给出声音相对画面的延迟，建议的 audio_offset_ms 写进 configs/local.recording.json；
@@ -16,6 +16,7 @@ OBS 已用 python tools/obs_setup.py launch 启动，插件已连上桥接。
 用法（仓库根目录）：
     python calibration/m6_recording_test.py                    # 默认 6 轮，每轮"思考" 2 秒
     python calibration/m6_recording_test.py --audio-offset-ms 40 --no-marker
+    python calibration/m6_recording_test.py --audio-source game_nrt  # 验证独立双轨与动作后立即停录
 """
 from __future__ import annotations
 
@@ -139,6 +140,8 @@ def main() -> int:
     ap.add_argument("--rounds", type=int, default=6)
     ap.add_argument("--think", type=float, default=2.0, help="每轮模拟思考的秒数")
     ap.add_argument("--no-marker", action="store_true", help="不画帧号条码（只检查帧数与声音）")
+    ap.add_argument("--audio-source", choices=("obs_mix", "game_nrt"), default="obs_mix",
+                    help="obs_mix 校准墙钟音频偏移，game_nrt 核对两条逐帧音轨")
     ap.add_argument("--audio-offset-ms", type=float)
     ap.add_argument("--video-args")
     ap.add_argument("--ffmpeg")
@@ -164,7 +167,7 @@ def main() -> int:
     # 校准需要静音恢复边，固定用冻结音乐模式；直播持续 BGM 模式复用这里量出的偏移。
     options = options_from(run_dir, args.ffmpeg, args.video_args, args.audio_offset_ms,
                            marker=not args.no_marker, continuous_music=False)
-    options.audio_source = "obs_mix"  # this calibration specifically measures the wall-clock OBS audio pipeline
+    options.audio_source = args.audio_source
     recorder = Recorder(session.bridge_call, options, log=lambda m: print(m, flush=True))
 
     plans = [
@@ -191,7 +194,8 @@ def main() -> int:
             acts.append((before, after))
             print(f"第 {i + 1} 轮：{' '.join(inputs)} → 推进 {after - before} 帧，现实用时 {time.monotonic() - t1:.2f} 秒"
                   f"（{(after - before) / max(1e-6, time.monotonic() - t1):.1f} 帧/秒）", flush=True)
-        time.sleep(1.0)
+        if options.audio_source == "obs_mix":
+            time.sleep(1.0)
     finally:
         result = recorder.stop()
         metrics.update(status="done")
@@ -238,6 +242,26 @@ def main() -> int:
     wav_path = rec_dir / "audio.wav"
     wav_samples = (wav_path.stat().st_size - 44) // 8 if wav_path.exists() else 0
     check(wav_samples == len(rows) * spf, "audio.wav 长度 = 帧数 × 800 个样本", f"{wav_samples} / {len(rows) * spf}")
+    if options.audio_source == "game_nrt":
+        play_wav = rec_dir / "audio_play.wav"
+        play_samples = (play_wav.stat().st_size - 44) // 8 if play_wav.exists() else 0
+        check(play_samples == expected * spf, "audio_play.wav 长度 = 游玩帧数 × 800 个样本",
+              f"{play_samples} / {expected * spf}")
+        summary = {"acts": acts, "expected": expected, "rows": len(rows), "gaps": gaps[:50], "recording": result}
+    else:
+        summary = check_obs_mix(wav_path, rows, acts, args, rec_dir)
+        summary.update(acts=acts, expected=expected, rows=len(rows), gaps=gaps[:50], recording=result)
+
+    info = probe(options.ffmpeg, rec_dir / "gameplay.mp4")
+    kinds = {s.get("codec_type"): s for s in info.get("streams") or []}
+    check({"video", "audio"} <= set(kinds), "gameplay.mp4 含画面与声音", f"{sorted(kinds)}")
+    (run_dir / "m6_check.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"\n结果：{'全部通过' if FAILED == 0 else f'{FAILED} 项不通过'}；目录 {rec_dir}", flush=True)
+    return 0 if FAILED == 0 else 1
+
+
+def check_obs_mix(wav_path, rows, acts, args, rec_dir):
+    spf = 48000 // 60
     index_of = {r["game_frame"]: r["index"] for r in rows}
     starts = [index_of[a + 1] for a, b in acts if (a + 1) in index_of]
     onsets = wav_onsets(wav_path, starts, spf, args.threshold) if wav_path.exists() else []
@@ -277,15 +301,7 @@ def main() -> int:
         print(f"  建议把 configs/local.recording.json 的 audio_offset_ms 设为 {statistics.median(latencies):.0f}"
               "（只在某段量不到时作为后备）", flush=True)
 
-    info = probe(options.ffmpeg, rec_dir / "gameplay.mp4")
-    kinds = {s.get("codec_type"): s for s in info.get("streams") or []}
-    check({"video", "audio"} <= set(kinds), "gameplay.mp4 含画面与声音", f"{sorted(kinds)}")
-    summary = {"acts": acts, "expected": expected, "rows": len(rows), "gaps": gaps[:50], "onsets_ms": onsets,
-               "tails_ms": tails,
-               "recording": result}
-    (run_dir / "m6_check.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"\n结果：{'全部通过' if FAILED == 0 else f'{FAILED} 项不通过'}；目录 {rec_dir}", flush=True)
-    return 0 if FAILED == 0 else 1
+    return {"onsets_ms": onsets, "tails_ms": tails}
 
 
 if __name__ == "__main__":

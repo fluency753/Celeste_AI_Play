@@ -229,6 +229,7 @@ class Recorder:
         self._postprocess_pending = False
         self._closed_capture_state = None
         self._publish_run_links = True
+        self.no_picture = False     # 桥接等不到 OBS 接上游戏画面，已经照常推进（见 segment_failed）
 
     def bind_run(self, directory: Path):
         directory = directory.resolve()
@@ -583,6 +584,7 @@ class Recorder:
         self.audio_diagnostics = hello.get('record_audio_diagnostics', self.audio_diagnostics)
         clock = hello.get('clock') or {}
         plugin = clock.get('plugin') or {}
+        self.no_picture = clock.get('capture_wait_expired') is True
         if clock.get('connected') is False:
             raise RecordingHalt('OBS 插件与桥接的时钟连接已断开（OBS 可能已关闭或崩溃）：游戏保持冻结，这次动作未执行。'
                                 'OBS 重新连上且原采集仍在时可直接继续试玩；OBS 已重启或采集已停止时，'
@@ -681,21 +683,33 @@ class Recorder:
             raise RecordingError('录制目录已有会话，请另选目录或接续原录像')
         return self._start_capture(directory, timeout, hello=hello, before_request=before_request)
 
+    PLUGIN_WAIT_S = 5.0
+
+    def _wait_for_plugin(self, hello) -> dict:
+        """插件连上约半秒后才报第一条状态，桥接收到它才算连上，也才知道它支持什么。主控刚启动 OBS 就开录时先等这一条，
+        免得当成没连上或插件太旧。等到时返回新的 hello；一直没有就返回最后一次的，由后面的检查说明原因。"""
+        deadline = time.monotonic() + self.PLUGIN_WAIT_S
+        while not ((clock := hello.get('clock') or {}).get('connected') and clock.get('plugin')) and time.monotonic() < deadline:
+            time.sleep(0.1)
+            hello = self.call('hello')
+        return hello
+
     def _start_capture(self, directory, timeout, *, hello=None, before_request=None):
         hello = hello if hello is not None else self.call('hello')
-        self.validate_resume(None, hello)
-        clock = hello.get('clock') or {}
         if self.opts.audio_source not in ("obs_mix", "game_nrt"):
             raise RecordingError(f"未知录音来源：{self.opts.audio_source}")
         if self.opts.audio_source == "game_nrt" and (not hello.get("record_audio_nrt")
                                                       or hello.get("record_audio_tracks") != AUDIO_TRACKS):
             raise RecordingError("独立录像音频需要更新桥接 Mod 和 OBS 锁步插件（完整版与纯享版两条音轨：桥接 0.12.7 起支持）")
-        if self.opts.audio_source == "game_nrt" and (not (clock.get("plugin") or {}).get("audio_nrt")
-                                                      or (clock.get("plugin") or {}).get("audio_tracks") != AUDIO_TRACKS):
-            raise RecordingError("OBS 锁步插件尚不支持独立录像音频的两条音轨，请更新插件并重启 OBS")
+        hello = self._wait_for_plugin(hello)
+        self.validate_resume(None, hello)
+        clock = hello.get('clock') or {}
         if not clock.get("connected"):
             raise RecordingError("OBS 插件没有连上桥接的时钟端口：先运行 python tools/obs_setup.py launch 启动 OBS"
                                  "（插件构建见使用说明 4.4 节）")
+        if self.opts.audio_source == "game_nrt" and (not (clock.get("plugin") or {}).get("audio_nrt")
+                                                      or (clock.get("plugin") or {}).get("audio_tracks") != AUDIO_TRACKS):
+            raise RecordingError("OBS 锁步插件尚不支持独立录像音频的两条音轨，请更新插件并重启 OBS")
         gamewindow.ensure_visible(self.log)  # 游戏窗口最小化时 OBS 采不到画面
         if before_request is not None:
             before_request()

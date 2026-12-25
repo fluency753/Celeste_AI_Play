@@ -3,7 +3,7 @@ import json
 import ctypes
 import os
 import ctypes.wintypes as wt
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 import sys
 import threading
@@ -17,6 +17,7 @@ import webview
 
 from overlay.webview_host import disable_unused_response_observer
 from overlay.hud_startup import find_hud_window
+from overlay.server import HudServer
 
 
 def hidden_dialog(title):
@@ -50,9 +51,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         SERVED['data' if self.path == '/data' else 'page'] += 1
-        body = b'{}' if self.path == '/data' else b'<html><body>Isolated HUD host test</body></html>'
+        if self.path == '/hud/state':
+            body = json.dumps({'config': {}, 'metrics': {}, 'run': str(Path(sys.argv[1]).parent)}).encode()
+        else:
+            body = b'{}' if self.path == '/data' else b'<html><body>Isolated HUD host test</body></html>'
         self.send_response(200)
-        self.send_header('Content-Type', 'application/json' if self.path == '/data' else 'text/html')
+        self.send_header('Content-Type', 'application/json' if self.path in ('/data', '/hud/state') else 'text/html')
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -86,7 +90,7 @@ def main():
         timer.daemon = True
         timer.start()
 
-    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    server = HudServer(('127.0.0.1', 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     url = f'http://127.0.0.1:{server.server_port}/'
     title = 'Isolated HUD host test ' + uuid.uuid4().hex

@@ -539,8 +539,8 @@ class _FakeAnthropic(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", 0))
         body = json.loads(self.rfile.read(length))
         type(self).seen.append({"path": self.path, "auth": self.headers.get("authorization"), "body": body,
-                                "version": self.headers.get("anthropic-version")})
-        if self.headers.get("authorization") == "Bearer " + SECRET:
+                                "version": self.headers.get("anthropic-version"), "x_api_key": self.headers.get("x-api-key")})
+        if self.headers.get("authorization") == "Bearer " + SECRET or self.headers.get("x-api-key") == SECRET:
             data, code = {"type": "message", "role": "assistant", "content": [{"type": "text", "text": "ok"}]}, 200
         else:
             token = (self.headers.get("authorization") or "")[7:]
@@ -586,6 +586,27 @@ class ConnectivityTests(ProviderSandbox):
         self.assertNotIn("0000000000000000", json.dumps(result))
         with self.assertRaisesRegex(ValueError, "模型列表"):
             ps.connectivity({"id": "mygw", "model": "not-listed"})
+
+    def test_api_key_var_uses_x_api_key_header(self):
+        """key_var 为 ANTHROPIC_API_KEY（Anthropic 官方接口按 API 密钥计费）时，连通测试和容器里一样用 x-api-key，
+        不发 Bearer；表单再保存时这个字段原样保留。"""
+        key = self.key_file("gw.key")
+        ps.save(self.new_form("mygw", base_url=f"http://localhost:{self.port}/anthropic",
+                              key={"mode": "file", "file": str(key)}, models=[{"id": "m-1", "efforts": ["low"]}]))
+        path = ps.local_path()
+        local = json.loads(path.read_text(encoding="utf-8"))
+        local["mygw"]["key_var"] = "ANTHROPIC_API_KEY"
+        path.write_text(json.dumps(local), encoding="utf-8")
+        result = ps.connectivity({"id": "mygw"})
+        self.assertTrue(result["ok"], result)
+        request = _FakeAnthropic.seen[-1]
+        self.assertEqual(request["x_api_key"], SECRET)
+        self.assertIsNone(request["auth"])
+        self.assertNotIn(SECRET, json.dumps(result))
+        local["mygw"]["key_var"] = "CLAUDE_CODE_OAUTH_TOKEN"
+        path.write_text(json.dumps(local), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "key_var"):
+            ps.connectivity({"id": "mygw"})
 
     def test_unreachable_and_missing_key(self):
         ps.save(self.new_form("mygw", base_url="http://localhost:9/anthropic"))

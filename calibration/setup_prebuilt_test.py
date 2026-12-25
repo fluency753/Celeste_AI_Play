@@ -1,6 +1,7 @@
 """Wizard uses real bundle selection/validation; only OS/network boundaries are mocked."""
 import contextlib
 import io
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -119,6 +120,7 @@ class SetupPrebuiltTests(unittest.TestCase):
         (obs / "obs-plugins/64bit").mkdir(parents=True, exist_ok=True)
         (obs / "obs-plugins/64bit/celeste-lockstep.dll").write_bytes(b"old")
         self.enterContext(patch.object(wizard, "find_obs_dir", return_value=obs))
+        self.enterContext(patch("tools.obs_setup.private_root", return_value=None))   # 跑测试的电脑上可能真有一份
         self.enterContext(patch("orchestrator.recording.find_ffmpeg", return_value="ffmpeg.exe"))
         self.enterContext(patch.object(wizard, "LOCAL_RECORDING", self.root / "configs/local.recording.json"))
         self.enterContext(patch("tools.build_obs_plugin.obs_version", return_value=version))
@@ -133,6 +135,44 @@ class SetupPrebuiltTests(unittest.TestCase):
         target = obs / "obs-plugins/64bit/celeste-lockstep.dll"
         self.assertEqual(target.read_bytes(), (self.root / "components/obs/celeste-lockstep.dll").read_bytes())
         self.assertTrue(list(target.parent.glob("*.backup-*")))
+
+    def test_recording_uses_the_private_obs_and_leaves_the_own_one_alone(self):
+        bundle(self.root, self.root / "components")
+        own, private = self.recording(), self.root / "local/obs"
+        (private / "obs-plugins/64bit").mkdir(parents=True)
+        plugin = "obs-plugins/64bit/celeste-lockstep.dll"
+        self.enterContext(patch("tools.obs_setup.private_root", return_value=private))
+        out = io.StringIO()
+        with patch.object(wizard, "CHECK_ONLY", True), contextlib.redirect_stdout(out):
+            wizard.step_recording(self.answers)
+        self.assertIn(f"[就绪] 私有 OBS（{private}）", out.getvalue())
+        self.assertIn("[缺少] OBS 锁步插件", out.getvalue())       # 你自己的 OBS 里那份不算
+        with patch.object(wizard, "run", side_effect=AssertionError("do not build or stop OBS")):
+            wizard.step_recording(self.answers)
+        self.assertEqual((private / plugin).read_bytes(), (self.root / "components/obs/celeste-lockstep.dll").read_bytes())
+        # 没有对应版本的预编译包时，源码编译也指定私有那份
+        with patch("tools.build_obs_plugin.obs_version", return_value="32.2.2"), \
+             patch.object(wizard, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+            wizard.step_recording(self.answers)
+        self.assertEqual(run.call_args.args[0][1:], ["tools/build_obs_plugin.py", "--obs-dir", str(private)])
+        self.assertEqual([p.name for p in (own / "obs-plugins/64bit").iterdir()], ["celeste-lockstep.dll"])
+        self.assertEqual((own / plugin).read_bytes(), b"old")
+        config = json.loads((self.root / "configs/local.recording.json").read_text(encoding="utf-8"))
+        self.assertEqual(config["obs_dir"], str(own))              # 记的还是你自己的 OBS，私有 OBS 升级时从它复制
+
+    def test_recording_works_with_only_a_private_obs(self):
+        bundle(self.root, self.root / "components")
+        self.recording()
+        private = self.root / "local/obs"
+        (private / "obs-plugins/64bit").mkdir(parents=True)
+        self.enterContext(patch.object(wizard, "find_obs_dir", return_value=None))
+        self.enterContext(patch("tools.obs_setup.private_root", return_value=private))
+        with patch.object(wizard, "winget_install", side_effect=AssertionError("a private OBS is enough")), \
+             patch.object(wizard, "run", side_effect=AssertionError("do not build")):
+            wizard.step_recording(self.answers)
+        self.assertTrue((private / "obs-plugins/64bit/celeste-lockstep.dll").is_file())
+        config = json.loads((self.root / "configs/local.recording.json").read_text(encoding="utf-8"))
+        self.assertNotIn("obs_dir", config)
 
     def test_recording_mismatch_falls_back_but_running_obs_is_never_stopped(self):
         bundle(self.root, self.root / "components")

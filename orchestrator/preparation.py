@@ -162,6 +162,12 @@ def main():
     ap.add_argument("--fast", choices=["on", "off"], default=None)
     ap.add_argument("--quick-check", action="store_true", help="仅测试知识库索引的读取与遥测，不代表全库读完")
     args = ap.parse_args()
+    args.agent = args.agent or args.engine + '-agent'
+    from .game_process import hold_agent_label
+    try:
+        hold_agent_label(args.agent, args.knowledge == 'explore')
+    except RuntimeError as exc:
+        raise SystemExit(str(exc)) from None
     return asyncio.run(prepare(args))
 
 

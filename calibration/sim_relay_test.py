@@ -266,6 +266,127 @@ class RelayWorkerPreviewTests(unittest.TestCase):
         self.assertTrue(self.worker.prediction({'inputs': [], 'player': True}))
         self.assertTrue(self.worker.prediction({'batch': [{'inputs': ['3,R'], 'player': True, 'rows': 'last'}, {'inputs': ['1']}]}))
 
+    def test_through_cutscene_requests_are_forwarded_to_the_simulator(self):
+        # 模拟器 serve 认 stop_on_cutscene（移植了的剧情开始不停、照游戏推演）：代跑通道要原样转发，不能回 unsupported
+        self.assertTrue(self.worker.prediction({'inputs': ['1'], 'stop_on_cutscene': False}))
+        self.assertTrue(self.worker.prediction({'batch': [{'inputs': ['3,R'], 'stop_on_cutscene': False, 'stop_on_death': False,
+                                                           'time': True}, {'inputs': ['1']}]}))
+        request = {'inputs': ['1'], 'stop_on_cutscene': False}
+        reply = {'ok': True, 'stop': 'done', 'detail': None, 'frames': [], 'events': []}
+        sent = []
+        process = SimpleNamespace(stdin=SimpleNamespace(write=sent.append, flush=lambda: None),
+                                  stdout=io.BytesIO(json.dumps(reply).encode() + b'\n'))
+        reader = io.BytesIO(json.dumps(request).encode() + b'\n')
+        writer = io.BytesIO()
+        with patch.object(self.worker.signal, 'alarm', create=True), patch('sys.stdout', io.StringIO()):
+            self.worker.simulate(process, reader, writer, threading.Lock(), [0, 0], None, 4096, show, 40)
+        self.assertEqual([json.loads(line) for line in sent], [request])
+        self.assertEqual(json.loads(writer.getvalue()), reply)
+
+    def test_start_override_and_entity_field_requests_are_forwarded(self):
+        # 模拟器 serve 认 set（推演前改写 Madeline 的字段）与 track_fields（逐帧另给实体的内部字段）：代跑通道原样转发，不能回 unsupported
+        self.assertTrue(self.worker.prediction({'inputs': ['3,R'], 'set': {'Speed': [300.0, 0.0]}}))
+        self.assertTrue(self.worker.prediction({'inputs': ['1'], 'track_fields': {'Seeker': ['Speed', 'State.State']}}))
+        self.assertTrue(self.worker.prediction({'batch': [{'inputs': ['3,R'], 'set': {'Position': [40.0, 100.0]}, 'rows': 'last'},
+                                                           {'inputs': ['1'], 'track_fields': {'TouchSwitch': ['Switch.Activated']}}]}))
+        request = {'inputs': ['1'], 'set': {'Speed': [300.0, 0.0]}, 'track_fields': {'Seeker': ['State.State']}}
+        reply = {'ok': True, 'stop': 'done', 'detail': None, 'frames': [], 'events': [], 'tracked': {},
+                 'trackedFields': {'Celeste.Seeker': ['State.State']}}
+        sent = []
+        process = SimpleNamespace(stdin=SimpleNamespace(write=sent.append, flush=lambda: None),
+                                  stdout=io.BytesIO(json.dumps(reply).encode() + b'\n'))
+        reader = io.BytesIO(json.dumps(request).encode() + b'\n')
+        writer = io.BytesIO()
+        with patch.object(self.worker.signal, 'alarm', create=True), patch('sys.stdout', io.StringIO()):
+            self.worker.simulate(process, reader, writer, threading.Lock(), [0, 0], None, 4096, show, 40)
+        self.assertEqual([json.loads(line) for line in sent], [request])
+        self.assertEqual(json.loads(writer.getvalue()), reply)
+
+    def test_rewritten_start_is_counted_but_not_replayed(self):
+        # 改写过起点（set）的推演不是从游戏当前状态出发：照常计数，但不画进规划回放；补推完整轨迹时也不挑它，且去掉 track_fields
+        start = {'digest': 'current', 'frame': 10, 'origin_xy': (0.0, 0.0)}
+        full = [self.result(20, 12), self.result(50, 12)]
+        batch = [{'inputs': ['12,R'], 'set': {'Speed': [300.0, 0.0]}}, {'inputs': ['12,R']}]
+        with patch.object(self.worker, 'time', SimpleNamespace(monotonic=lambda: 10)):
+            event = self.worker.simulation_event(json.dumps({'results': full}).encode(), {'batch': batch}, start, 'current',
+                                                 threading.Lock(), [0, 0], None, 1 << 20, show, 40)
+            single = self.worker.simulation_event(json.dumps(full[0]).encode(), batch[0], start, 'current',
+                                                  threading.Lock(), [0, 0], None, 1 << 20, show, 40)
+        self.assertEqual(event['simulated'], 2)
+        index = read_logs([base64.b64decode(event['replay'])])
+        self.assertEqual(index.end.tolist(), [[50, 0]])
+        self.assertEqual(single['simulated'], 1)
+        self.assertNotIn('replay', single)
+
+        def trimmed(end, length):
+            return {'ok': True, 'stop': 'done', 'events': [], 'count': length + 1,
+                    'frames': [[length, float(end), 0.0, 0, 0, 'Normal', 1, 1]]}
+        results = [trimmed(100, 10), trimmed(30, 12), trimmed(60, 8)]
+        batch = [{'inputs': ['10,R'], 'rows': 'last', 'set': {'Speed': [300.0, 0.0]}},
+                 {'inputs': ['12,R'], 'rows': 'last', 'track_fields': {'Seeker': ['State.State']}},
+                 {'inputs': ['8,R'], 'rows': 'last'}]
+        asked = []
+        def rerun(candidates):
+            asked.extend(candidates)
+            return [self.result(int(c['inputs'][0].split(',')[0]) * 5, int(c['inputs'][0].split(',')[0])) for c in candidates]
+        with patch.object(self.worker, 'time', SimpleNamespace(monotonic=lambda: 10)):
+            event = self.worker.simulation_event(json.dumps({'results': results}).encode(), {'batch': batch}, start, 'current',
+                                                 threading.Lock(), [0, 0], None, 1 << 20, show, 40, rerun=rerun)
+        self.assertEqual(event['simulated'], 3)
+        self.assertEqual(sorted(c['inputs'][0] for c in asked), ['12,R', '8,R'])
+        self.assertTrue(all(c.keys() == {'inputs'} for c in asked))
+
+    def test_clock_types_causes_and_rows_end_are_forwarded(self):
+        # 模拟器 12-21 新加的可选字段：rows_end、clock、set_clock、entity_types、death_cause，代跑通道原样转发，不能回 unsupported
+        self.assertTrue(self.worker.prediction({'inputs': ['3,R'], 'rows': 2, 'rows_end': 5}))
+        self.assertTrue(self.worker.prediction({'inputs': ['3,R'], 'clock': True, 'set_clock': {'TimeActive': 1.5}}))
+        self.assertTrue(self.worker.prediction({'batch': [{'inputs': ['3,R'], 'entity_types': True, 'death_cause': True},
+                                                           {'inputs': ['1'], 'set_clock': {'RawTimeActive': 2.0}, 'rows': 'last'}]}))
+        self.assertFalse(self.worker.prediction({'inputs': ['1'], 'clock_shift': 3}))
+        request = {'inputs': ['1'], 'clock': True, 'set_clock': {'TimeActive': 1.5}, 'entity_types': True, 'death_cause': True}
+        reply = {'ok': True, 'stop': 'done', 'detail': None, 'frames': [], 'events': [],
+                 'clock': {'TimeActive': 1.5, 'RawTimeActive': 3.0}, 'entityTypes': [[10, '1', {'Celeste.Player': 1}, {}]],
+                 'deathCauses': []}
+        sent = []
+        process = SimpleNamespace(stdin=SimpleNamespace(write=sent.append, flush=lambda: None),
+                                  stdout=io.BytesIO(json.dumps(reply).encode() + b'\n'))
+        reader = io.BytesIO(json.dumps(request).encode() + b'\n')
+        writer = io.BytesIO()
+        with patch.object(self.worker.signal, 'alarm', create=True), patch('sys.stdout', io.StringIO()):
+            self.worker.simulate(process, reader, writer, threading.Lock(), [0, 0], None, 4096, show, 40)
+        self.assertEqual([json.loads(line) for line in sent], [request])
+        self.assertEqual(json.loads(writer.getvalue()), reply)
+
+    def test_rewritten_clock_is_counted_but_not_replayed(self):
+        # 改写过关卡时钟（set_clock）的推演与 set 一样不画进规划回放；补推完整轨迹时去掉只改回复的 rows_end、clock、entity_types、death_cause
+        start = {'digest': 'current', 'frame': 10, 'origin_xy': (0.0, 0.0)}
+        full = [self.result(20, 12), self.result(50, 12)]
+        batch = [{'inputs': ['12,R'], 'set_clock': {'TimeActive': 1.0}}, {'inputs': ['12,R'], 'clock': True}]
+        with patch.object(self.worker, 'time', SimpleNamespace(monotonic=lambda: 10)):
+            event = self.worker.simulation_event(json.dumps({'results': full}).encode(), {'batch': batch}, start, 'current',
+                                                 threading.Lock(), [0, 0], None, 1 << 20, show, 40)
+        self.assertEqual(event['simulated'], 2)
+        index = read_logs([base64.b64decode(event['replay'])])
+        self.assertEqual(index.end.tolist(), [[50, 0]])
+
+        def trimmed(end, length):
+            return {'ok': True, 'stop': 'done', 'events': [], 'count': length + 1,
+                    'frames': [[length, float(end), 0.0, 0, 0, 'Normal', 1, 1]]}
+        results = [trimmed(100, 10), trimmed(30, 12), trimmed(60, 8)]
+        batch = [{'inputs': ['10,R'], 'rows': 'last', 'set_clock': {'TimeActive': 1.0}},
+                 {'inputs': ['12,R'], 'rows': 3, 'rows_end': 6, 'clock': True, 'entity_types': True},
+                 {'inputs': ['8,R'], 'rows': 'last', 'death_cause': True}]
+        asked = []
+        def rerun(candidates):
+            asked.extend(candidates)
+            return [self.result(int(c['inputs'][0].split(',')[0]) * 5, int(c['inputs'][0].split(',')[0])) for c in candidates]
+        with patch.object(self.worker, 'time', SimpleNamespace(monotonic=lambda: 10)):
+            event = self.worker.simulation_event(json.dumps({'results': results}).encode(), {'batch': batch}, start, 'current',
+                                                 threading.Lock(), [0, 0], None, 1 << 20, show, 40, rerun=rerun)
+        self.assertEqual(event['simulated'], 3)
+        self.assertEqual(sorted(c['inputs'][0] for c in asked), ['12,R', '8,R'])
+        self.assertTrue(all(c.keys() == {'inputs'} for c in asked))
+
     def test_tree_search_is_forwarded_with_bounded_time_and_counted(self):
         # 服务端树搜索：转发给模拟器（用时上限压到通道超时以内），只按回复的路线条数计数，不画回放
         self.assertIsNone(self.worker.tree_request({'tree': [], 'inputs': []}))
@@ -327,6 +448,40 @@ class RelayClientCliTests(unittest.TestCase):
         self.assertEqual(client.run_request(args), {'inputs': ['12,R'], 'stop_on_room': False})
         args.through_deaths = True
         self.assertEqual(client.run_request(args), {'inputs': ['12,R'], 'stop_on_room': False, 'stop_on_death': False})
+
+    def test_through_cutscenes_turns_off_stop_on_cutscene(self):
+        # 原命令行 run --through-cutscenes：移植了的剧情开始不停，照游戏推演
+        client = self.client()
+        args = SimpleNamespace(inputs=['1,P', '1,D,C', '34'], inputs_file=None, through_cutscenes=True)
+        self.assertEqual(client.run_request(args), {'inputs': ['1,P', '1,D,C', '34'], 'stop_on_cutscene': False})
+        with patch('sys.argv', ['celeste-sim', 'run', '--state', 's.json', '--inputs', '1', '--through-cutscenes']), \
+                patch.object(client, 'Relay', side_effect=RuntimeError('stop before connecting')):
+            with self.assertRaisesRegex(RuntimeError, 'stop before connecting'):
+                client.main()
+
+    def test_serve_passes_start_override_and_entity_fields_through(self):
+        # sim.py 的 set_player / sets 与 track_fields 经 serve 发出：客户端逐行原样交给代跑通道，不改写也不丢字段
+        client = self.client()
+        sent = []
+
+        class FakeRelay:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def request(self, data):
+                sent.append(data)
+                return b'{"ok":true}\n'
+        lines = [json.dumps({'inputs': ['12,R'], 'set': {'Speed': [300.0, 0.0]}}).encode() + b'\n',
+                 json.dumps({'batch': [{'inputs': ['1'], 'track_fields': {'Seeker': ['State.State']}}]}).encode() + b'\n']
+        stdout = SimpleNamespace(buffer=io.BytesIO())
+        with patch.object(client, 'Relay', FakeRelay), patch('sys.argv', ['celeste-sim', 'serve']), \
+                patch('sys.stdin', SimpleNamespace(buffer=io.BytesIO(b''.join(lines)))), patch('sys.stdout', stdout):
+            client.main()
+        self.assertEqual(sent, lines)
+        self.assertEqual(stdout.buffer.getvalue().splitlines(), [b'{"ok":true}'] * 2)
 
     def test_inputs_file_is_accepted_like_native_cli(self):
         client = self.client()

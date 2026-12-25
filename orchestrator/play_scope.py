@@ -17,9 +17,11 @@ def chapter_sequence(chapter: int, scope: str) -> list[int]:
 
 
 def completion_policy(scope, value=None):
-    if not isinstance(scope, str) or scope not in {'chapter', 'campaign', 'visited'}:
+    if not isinstance(scope, str) or scope not in {'chapter', 'campaign', 'visited', 'map_task'}:
         raise ValueError('未知试玩范围')
     result = value if value is not None else ('continue' if scope == 'visited' else 'stop')
     if not isinstance(result, str) or result not in {'stop', 'continue'}:
         raise ValueError('通关行为须为 stop 或 continue')
+    if scope == 'map_task' and result != 'stop':
+        raise ValueError('地图任务须在全部目标达成后结束试玩')
     return result

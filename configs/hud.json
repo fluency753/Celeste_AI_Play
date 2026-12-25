@@ -1,9 +1,15 @@
 {
   "names": {
-    "opus": "Opus 5.5",
+    "opus": "Opus 5.6",
     "opus5.5": "Opus 5.5",
-    "fable": "Fable 5.1",
+    "opus5.6": "Opus 5.6",
+    "claude-opus-5-5": "Opus 5.5",
+    "claude-opus-5-6": "Opus 5.6",
+    "fable": "Fable 5.2",
     "fable5.1": "Fable 5.1",
+    "fable5.2": "Fable 5.2",
+    "claude-fable-5-1": "Fable 5.1",
+    "claude-fable-5-2": "Fable 5.2",
     "haiku": "Haiku 5.5",
     "sonnet": "Sonnet 5.5",
     "deepseek-flash": "DeepSeek V4.1 Flash",
@@ -23,7 +29,7 @@
     "Celeste/LostLevels": "第九章"
   },
   "compact_threshold": 967000,
-  "page_version": 85,
+  "page_version": 91,
   "poll_ms": 100,
   "mod_top": 0.1,
   "colors": {

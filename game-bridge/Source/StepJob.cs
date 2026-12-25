@@ -165,7 +165,8 @@ internal sealed class StepJob {
     public bool CheckChapterLoaded() {
         if (StopReason == null && MapTaskBoundary.Cursor != mapTaskCursor)
             StopReason = "map_task_boundary";
-        if (StopReason == null && stopOn.Contains("menu_prompt") && ReloadBoundary.LoaderPrompt(Engine.Scene))
+        if (StopReason == null && stopOn.Contains("menu_prompt") &&
+                (ReloadBoundary.LoaderPrompt(Engine.Scene) || Engine.Scene is Level promptLevel && CampaignMods.TryGetPauseHint(promptLevel, out _)))
             StopReason = "menu_prompt";
         // Owner maintenance can wait through an automatic loader to any scene
         // without consuming its placeholder input (including results/menus).

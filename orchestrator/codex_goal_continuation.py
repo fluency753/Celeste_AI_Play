@@ -4,6 +4,7 @@ from collections import deque
 import sys
 import time
 
+from .codex_recovery import is_usage_limit, requires_login
 from .codex_rpc import CodexRPCError
 from .play_lifecycle import MAX_IDLE_TURNS
 
@@ -30,6 +31,7 @@ class CodexGoalContinuation:
         self.admitted = False
         self.activation_sent = False
         self.terminal_error = None
+        self.map_wait = None
         self.last_activity = 0.
         self.idle_turns = 0
         self.tool_count = 0
@@ -40,7 +42,7 @@ class CodexGoalContinuation:
 
     def hold(self, reason):
         r = self.runner
-        r._agent_pause(reason, kind=None)
+        r._agent_pause(reason, kind='error', category='native_goal')
         from .telemetry import publish
         try:
             publish(r.run_dir, f'system:native-goal:{r.turns}', reason, role='system', kind='系统')
@@ -77,15 +79,36 @@ class CodexGoalContinuation:
             self.status = status
 
     async def pause(self):
+        try:
+            await self._pause_goal()
+        except Exception as error:
+            self._close_unconfirmed_goal(error)
+            raise
+
+    async def _pause_goal(self):
         async with self.lock:
             self.armed = False
             if self.activation_sent and self.status == 'active' and not self.foreign:
-                await self._set('paused')
+                try:
+                    await self._set('paused')
+                except Exception:
+                    self.activation_sent = False
+                    raise
             self.activation_sent = False
+
+    def _close_unconfirmed_goal(self, error):
+        r = self.runner
+        r._run_exiting = True
+        r._hold_model_failure()
+        if not r.rpc.closing:
+            try:
+                r.rpc.begin_close()
+            except OSError as close_error:
+                error.add_note(f'关闭 App Server 输入失败：{close_error}')
 
     def permitted(self):
         r = self.runner
-        return not (r.paused or r.model_waiting) and r._play_can_start_turn() and not r.wall_budget_expired()
+        return not (r.paused or r.model_waiting or r._run_exiting) and r._play_can_start_turn() and not r.wall_budget_expired()
 
     def allows_turn_tools(self):
         return not self.foreign and (not self.running or self.admitted and self.permitted()
@@ -159,19 +182,25 @@ class CodexGoalContinuation:
         self.last_activity = time.monotonic()
         if status == 'completed' and admitted:
             r._model_recovered()
+            self.map_wait = r._map_wait_requests()
             used_tools = (r.metrics.state.tool_calls or 0) > self.tool_count
-            self.idle_turns = 0 if used_tools else self.idle_turns + 1
+            self.idle_turns = 0 if used_tools or self.map_wait is not None else self.idle_turns + 1
             if self.idle_turns >= MAX_IDLE_TURNS and self.permitted():
                 self.hold(f'Codex 原生续轮连续 {MAX_IDLE_TURNS} 轮没有调用工具，试玩已暂停。')
         elif status not in {'completed', 'interrupted'} or (
                 status == 'interrupted' and admitted and not r.user_interrupted and self.permitted()):
-            self.terminal_error = CodexRPCError(r.turn_result.get('error') or r.turn_result,
-                                               context='Codex 原生轮次未完成')
+            error = CodexRPCError(r.turn_result.get('error') or r.turn_result, context='Codex 原生轮次未完成')
+            if is_usage_limit(error) or requires_login(error):
+                r._run_exiting = True
+                self.terminal_error = error
+            elif self.terminal_error is None:
+                self.terminal_error = error
         r.user_interrupted = False
 
     def needs_controller_turn(self):
         r = self.runner
-        return self.immediate_handoff() or bool(r.pending_messages or r._fresh_notes())
+        return (self.running and (self.map_wait is not None or self.terminal_error is not None)
+                or self.immediate_handoff() or bool(r.pending_messages or r._fresh_notes()))
 
     def immediate_handoff(self):
         r = self.runner
@@ -217,7 +246,8 @@ class CodexGoalContinuation:
         # A slow or rejected Goal mutation must not postpone interrupting an
         # already acknowledged turn. The closed budget also denies any late tools.
         async def pause_and_confirm_idle():
-            await self.pause()
+            # expire owns transport shutdown until the interrupt receipt is drained.
+            await self._pause_goal()
             await self.wait_idle(interrupt=False)
 
         goal_pause = asyncio.create_task(pause_and_confirm_idle())
@@ -232,11 +262,7 @@ class CodexGoalContinuation:
         except Exception as error:
             # A rejected stop cannot establish that another native turn will
             # not start. Close the dedicated transport before other cleanup.
-            r._hold_model_failure()
-            try:
-                r.rpc.begin_close()
-            except OSError as close_error:
-                error.add_note(f'关闭 App Server 输入失败：{close_error}')
+            self._close_unconfirmed_goal(error)
             raise
         finally:
             goal_pause.cancel()
@@ -250,6 +276,7 @@ class CodexGoalContinuation:
         r = self.runner
         self.running = True
         self.terminal_error = None
+        self.map_wait = None
         self.idle_turns = 0
         self.last_activity = time.monotonic()
         lifecycle = asyncio.create_task(self.drive())
@@ -280,6 +307,14 @@ class CodexGoalContinuation:
                 primary.add_note(f'暂停原生 Goal 失败：{error}')
             finally:
                 self.running = False
+        # A catalog pause or control handoff may have drained a failed final turn.
+        if self.terminal_error and (is_usage_limit(self.terminal_error) or requires_login(self.terminal_error)
+                                    or (not budget_shutdown and self.permitted())):
+            raise self.terminal_error
+        if not budget_shutdown and self.map_wait is not None:
+            if (await r._wait_for_map_decision(lambda: not r.rpc.reader.done(), asked=self.map_wait)
+                    and r.rpc.reader.done()):
+                raise ConnectionError(r._rpc_disconnect_message('等待批准地图申请期间 Codex app-server 已断开'))
 
     async def drive(self):
         r = self.runner

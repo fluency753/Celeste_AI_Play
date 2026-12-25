@@ -40,7 +40,7 @@ class MetricsState:
     effort_pending: str | None = None  # 智能体用 set_effort 申请、本轮结束后才生效的强度
     effort_changes: int = 0           # 推理强度实际切换的次数
     effort_log: list | None = None    # 每次切换：[{"t": 现实用时, "from", "to", "chapter", "room", "reason"}, ...]
-    status: str = "starting"         # starting / studying / thinking / tool / executing / auto / retrying / compacting / quota_wait / net_wait / model_wait / done / stopped
+    status: str = "starting"         # starting / studying / thinking / tool / executing / auto / retrying / compacting / quota_wait / net_wait / model_wait / map_wait / done / stopped
     started_wall: float = 0.0
     elapsed_s: float = 0.0
     budget_s: float = 0.0
@@ -67,6 +67,7 @@ class MetricsState:
     context_limit: int | None = None   # 模型档案的上下文上限（providers.json / codex.json 模型行的 context_limit）
     model_label: str | None = None     # 模型档案的显示名（模型行的 label；Codex 另取模型目录的显示名）
     effort_levels: list | None = None  # 所选模型可选的推理强度（游戏内 HUD 的刻度按它画；没有时按 low～max 五档）
+    model_catalog_error: str = ''
     tool_calls: int | None = None
     compactions: int = 0
     compact_s: float = 0.0            # 压缩本身花的时间（已包含在思考时间里）
@@ -206,7 +207,11 @@ class Metrics:
 
     def elapsed(self) -> float:
         """现实用时（准备阶段与等待额度的时间不算）。"""
-        return self._offset + self._running(time.monotonic()) if self.playing else 0.0
+        return self._offset + self.stage_elapsed() if self.playing else 0.0
+
+    def stage_elapsed(self) -> float:
+        """当前阶段的用时，扣除暂停，准备期间也走表。"""
+        return self._running(time.monotonic())
 
     def track_wall_budget(self, remaining: Callable[[], float]) -> None:
         with self._lock:

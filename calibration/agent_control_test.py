@@ -15,6 +15,7 @@ from http.server import ThreadingHTTPServer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from mcp.types import CallToolResult
+from calibration.model_catalog_test import model as catalog_model
 from orchestrator.control import RunControl
 from orchestrator.codex_agent import CodexRunner
 from orchestrator.config import RunConfig
@@ -36,7 +37,13 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         self.runner.session_id = "thread"
         self.runner.turn_id = "turn"
         self.runner.turn_active = True
-        self.runner.rpc.request = AsyncMock(return_value={})
+        self.effort_levels = ['low', 'medium', 'high']
+        async def request(method, params, **options):
+            if method == 'model/list':
+                return {'data': [catalog_model(self.metrics.state.model, supportedReasoningEfforts=[
+                    {'reasoningEffort': effort} for effort in self.effort_levels])]}
+            return {}
+        self.runner.rpc.request = AsyncMock(side_effect=request)
         self.task = None
 
     async def asyncTearDown(self):
@@ -50,16 +57,15 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
             while not condition():
                 await asyncio.sleep(.02)
 
-    async def test_idle_effort_change_waits_for_next_turn_without_calling_model(self):
+    async def test_idle_effort_change_reads_catalog_without_starting_a_turn(self):
         self.runner.turn_active=False;self.runner.turn_id=None
-        with patch('orchestrator.model_catalog.resolve_selection',return_value=('model','high')):
-            self.runner.control.enqueue('effort','high')
-            self.task=asyncio.create_task(self.runner._controls())
-            await self.wait_for(lambda:self.runner.manual_effort=='high')
+        self.runner.control.enqueue('effort','high')
+        self.task=asyncio.create_task(self.runner._controls())
+        await self.wait_for(lambda:self.runner.manual_effort=='high')
         self.assertEqual(self.metrics.state.effort,'medium')
         self.assertEqual(self.metrics.state.effort_pending,'high')
         self.assertEqual(RunControl(self.root).effort_preference(),'high')
-        self.runner.rpc.request.assert_not_called()
+        self.assertEqual([call.args[0] for call in self.runner.rpc.request.await_args_list], ['model/list'])
         self.runner._record_turn_effort('high','high')
         self.assertEqual(self.metrics.state.effort,'high')
         self.assertIsNone(self.metrics.state.effort_pending)
@@ -184,21 +190,19 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_codex_catalog_effort_is_not_blocked_by_shared_controls(self):
         self.runner.turn_active=False;self.runner.turn_id=None
-        with patch('orchestrator.model_catalog.load_models',return_value={
-            'default_model':'model', 'models':[{'id':'model', 'efforts':['minimal','ultra']}]}):
-            self.runner.control.enqueue('effort','ultra')
-            self.task=asyncio.create_task(self.runner._controls())
-            await self.wait_for(lambda:self.runner.manual_effort=='ultra')
+        self.effort_levels = ['medium', 'minimal', 'ultra']
+        self.runner.control.enqueue('effort','ultra')
+        self.task=asyncio.create_task(self.runner._controls())
+        await self.wait_for(lambda:self.runner.manual_effort=='ultra')
         self.assertEqual(self.metrics.state.effort_pending,'ultra')
         self.assertEqual(RunControl(self.root).effort_preference(),'ultra')
-        self.runner.rpc.request.assert_not_called()
+        self.assertEqual([call.args[0] for call in self.runner.rpc.request.await_args_list], ['model/list'])
 
     async def test_active_effort_change_steers_without_interrupting_or_waiting_for_action(self):
-        with patch('orchestrator.model_catalog.resolve_selection',return_value=('model','low')):
-            async with self.runner.action_lock:
-                self.runner.control.enqueue('effort','low')
-                self.task=asyncio.create_task(self.runner._controls())
-                await self.wait_for(lambda:self.runner.rpc.request.await_count>0)
+        async with self.runner.action_lock:
+            self.runner.control.enqueue('effort','low')
+            self.task=asyncio.create_task(self.runner._controls())
+            await self.wait_for(lambda:any(call.args[0] == 'turn/steer' for call in self.runner.rpc.request.await_args_list))
         self.assertEqual(self.runner.rpc.request.await_args.args[0],'turn/steer')
         self.assertFalse(self.runner.paused)
         self.assertNotIn('turn/interrupt',[call.args[0] for call in self.runner.rpc.request.await_args_list])
@@ -210,14 +214,13 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         self.runner.turn_id = None
         self.metrics.update(model='gpt-6.2-astra', effort='xhigh')
         self.runner.control.enqueue('effort', 'ultra')
-        catalog = {'models': [{'id': 'gpt-6.2-astra', 'efforts': ['xhigh', 'max']}]}
-        with patch('orchestrator.model_catalog.load_models', return_value=catalog):
-            self.assertEqual(await self.runner._agent_effort_policy('ultra'), 'xhigh')
-            self.task = asyncio.create_task(self.runner._controls())
-            await self.wait_for(lambda: self.runner.control.effort_preference() == 'xhigh')
+        self.effort_levels = ['xhigh', 'max', 'ultra']
+        self.assertEqual(await self.runner._agent_effort_policy('ultra'), 'xhigh')
+        self.task = asyncio.create_task(self.runner._controls())
+        await self.wait_for(lambda: self.runner.control.effort_preference() == 'xhigh')
         self.assertEqual(self.runner.manual_effort, 'xhigh')
         self.assertIsNone(self.metrics.state.effort_pending)
-        self.runner.rpc.request.assert_not_called()
+        self.assertEqual([call.args[0] for call in self.runner.rpc.request.await_args_list], ['model/list', 'model/list'])
 
     async def test_manual_effort_blocks_agent_changes_until_auto_is_restored(self):
         self.runner.manual_effort='high';self.runner.control.set_effort('high')
@@ -371,7 +374,7 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         self.runner.control.heartbeat(stopped=True,fast_pending=True,fast=False)
         self.assertFalse(self.runner.control.snapshot()['fast_pending'])
 
-    def test_wake_requires_completed_native_run(self):
+    def test_wake_requires_finished_native_run(self):
         from orchestrator.chat import can_wake
         self.assertFalse(can_wake(self.root))
         (self.root / "run_state.json").write_text(json.dumps({"engine":"codex", "session_id":"thread"}), encoding='utf-8')
@@ -379,6 +382,81 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(can_wake(self.root))
         (self.root / "summary.json").write_text(json.dumps({"completed":True}), encoding='utf-8')
         self.assertTrue(can_wake(self.root))
+
+    def test_hud_can_wake_after_wall_budget_expires(self):
+        (self.root / 'run_state.json').write_text(json.dumps({'engine': 'codex', 'session_id': 'thread'}), encoding='utf-8')
+        (self.root / 'summary.json').write_text(json.dumps({
+            'status': 'stopped', 'completed': False, 'user_stopped': False, 'game_released': True,
+            'retained_for_resume': False, 'wall_budget_remaining_s': 0,
+        }), encoding='utf-8')
+        http = ThreadingHTTPServer(('127.0.0.1', 0), make_handler(self.root))
+        thread = threading.Thread(target=http.serve_forever, daemon=True)
+        thread.start()
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        url = f'http://127.0.0.1:{http.server_port}/api/control'
+        try:
+            with opener.open(url) as response:
+                state = json.load(response)
+            self.assertFalse(state['control']['connected'])
+            self.assertTrue(state['can_wake'])
+            post = urllib.request.Request(url, data=json.dumps({'run': str(self.root), 'kind': 'wake'}).encode(),
+                                          headers={'Content-Type': 'application/json'})
+            with patch('orchestrator.background.launch', return_value=(self.root / 'chat-host', {})) as launch:
+                with opener.open(post) as response:
+                    self.assertEqual(json.load(response), {'waking': True})
+            launch.assert_called_once_with(['--run', str(self.root)], service='chat')
+            control = RunControl(self.root)
+            self.assertEqual(control.pending(), [])
+            control.heartbeat(chat_only=True)
+            post = urllib.request.Request(url, data=json.dumps({
+                'run': str(self.root), 'kind': 'message', 'text': '试玩时发送', 'chat_only': False,
+            }).encode(), headers={'Content-Type': 'application/json'})
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                opener.open(post)
+            with error.exception as rejection:
+                self.assertEqual(rejection.code, 400)
+                self.assertIn('主控连接已变化', json.load(rejection)['error'])
+            post = urllib.request.Request(url, data=json.dumps({
+                'run': str(self.root), 'kind': 'message', 'text': '你好', 'chat_only': True,
+            }).encode(), headers={'Content-Type': 'application/json'})
+            with opener.open(post) as response:
+                message_id = json.load(response)['id']
+            self.assertEqual([(row['id'], row['text']) for row in control.pending()], [(message_id, '你好')])
+        finally:
+            http.shutdown()
+            http.server_close()
+            thread.join()
+
+    def test_late_hud_send_cannot_cross_from_play_into_chat(self):
+        sender = RunControl(self.root)
+        controller = RunControl(self.root)
+        controller.heartbeat(chat_only=False)
+        play_mode = sender.snapshot()['chat_only']
+        controller.heartbeat(stopped=True)
+        with self.assertRaisesRegex(ValueError, '主控连接已变化'):
+            sender.enqueue('message', '试玩期间发出的消息', connected_mode=play_mode)
+        controller.heartbeat(chat_only=True)
+        with self.assertRaisesRegex(ValueError, '主控连接已变化'):
+            sender.enqueue('message', '试玩期间发出的消息', connected_mode=play_mode)
+        self.assertEqual(sender.pending(), [])
+
+    def test_repeated_chat_attachment_preserves_messages_for_chat(self):
+        control = RunControl(self.root)
+        with patch('orchestrator.control.time.time', return_value=100):
+            old_message = control.enqueue('message', '未送达的试玩消息')
+        finished_wall = 110
+        with patch('orchestrator.control.time.time', return_value=120):
+            control.heartbeat(chat_only=True)
+            message = control.enqueue('message', '新的聊天消息', connected_mode=True)
+        with self.assertRaisesRegex(ValueError, '主控仍在线'):
+            with patch('orchestrator.control.time.time', return_value=121):
+                control.close_play_queue_for_chat(finished_wall)
+        self.assertEqual([row['id'] for row in control.pending()], [old_message, message])
+        control.heartbeat(stopped=True)
+        control.close_play_queue_for_chat(finished_wall)
+        self.assertEqual([row['id'] for row in control.pending()], [message])
+        control.close_play_queue_for_chat(finished_wall + 20)  # 维护可能重新写入结束摘要。
+        self.assertEqual([row['id'] for row in control.pending()], [message])
 
     def test_server_rejects_wrong_run_and_cross_site_posts(self):
         control = RunControl(self.root)

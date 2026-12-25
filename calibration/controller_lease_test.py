@@ -1,16 +1,21 @@
-"""CLI controllers hold the same controller mutex as background hosts; no real Windows objects."""
+"""CLI controllers hold the same controller mutex as background hosts, and every controller that runs an agent
+holds its agent label; simulated mutexes except for one two-process check on Windows."""
 import ast
+import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
 
-from orchestrator import background
+from orchestrator import background, chat, game_process, preparation, run
 from orchestrator.game_process import CONTROLLER_MUTEX, ERROR_ALREADY_EXISTS, hold_cli_controller_lease
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 class FakeKernel:
@@ -73,6 +78,88 @@ class ControllerLeaseTests(unittest.TestCase):
                      and '__name__' in ast.unparse(node.test))
         calls = [ast.unparse(node.func) for node in ast.walk(block) if isinstance(node, ast.Call)]
         self.assertLess(calls.index('claim_controller_lease'), calls.index('main'))
+
+
+class AgentLabelTests(unittest.TestCase):
+    """标签和模式相同的两个主控用的是同一个容器；端口不同时后来的那个会把容器重建，关掉前一个正在用的智能体。"""
+    def setUp(self):
+        self.enterContext(patch.object(game_process, '_agent_labels', {}, create=True))
+
+    def hold(self, agent, explore, taken=()):
+        class Kernel(FakeKernel):
+            def CreateMutexW(self, security, owner, name):
+                self.existing = int(name in taken)
+                return super().CreateMutexW(security, owner, name)
+        kernel = Kernel()
+        game_process.hold_agent_label(agent, explore, kernel=kernel, last_error=kernel.last_error, attempts=2, delay=0)
+        return kernel
+
+    def test_a_label_in_use_is_refused_while_other_labels_and_modes_are_free(self):
+        taken = {'Local\\celeste-agent-shared-explore'}
+        with self.assertRaisesRegex(RuntimeError, '智能体标签 shared 正在被另一个主控使用'):
+            self.hold('shared', True, taken)
+        with self.assertRaisesRegex(RuntimeError, 'Shared'):       # Windows 上只差大小写也是同一个工作区
+            self.hold('Shared', True, taken)
+        self.assertEqual(self.hold('shared', False, taken).created, ['Local\\celeste-agent-shared'])
+        self.assertEqual(self.hold('another', True, taken).created, ['Local\\celeste-agent-another-explore'])
+
+    def test_a_held_label_is_kept_and_does_not_block_its_own_controller(self):
+        kernel = self.hold('mine', True)
+        self.assertEqual(kernel.closed, [])                        # 一直拿到进程退出
+        with patch('orchestrator.lines.mutex_exists', return_value=True):
+            self.assertFalse(game_process.agent_label_busy('mine', True))
+            self.assertTrue(game_process.agent_label_busy('theirs', True))
+        self.assertEqual(self.hold('mine', True, {'Local\\celeste-agent-mine-explore'}).created, [])
+
+    def test_play_preparation_and_chat_stop_before_doing_anything_when_the_label_is_in_use(self):
+        busy = patch('orchestrator.game_process.hold_agent_label', side_effect=RuntimeError('标签正在被另一个主控使用'), create=True)
+        cfg = SimpleNamespace(agent='shared', knowledge_profile='explore')
+        with busy as hold, patch.object(run, 'parse_args', return_value=(cfg, SimpleNamespace(no_agent=False))), \
+             patch.object(run, '_main') as play, self.assertRaisesRegex(SystemExit, '正在被另一个主控使用'):
+            run.main(run.claim_agent_label)
+        hold.assert_called_once_with('shared', True)
+        play.assert_not_called()
+        with busy as hold, patch.object(run, 'parse_args', return_value=(cfg, SimpleNamespace(no_agent=True))), \
+             patch.object(run, '_main', return_value=0) as play:
+            self.assertEqual(run.main(run.claim_agent_label), 0)   # 不带智能体的运行不用容器
+        hold.assert_not_called()
+        play.assert_called_once()
+        with busy as hold, patch.object(sys, 'argv', ['preparation', '--agent', 'shared', '--knowledge', 'full']), \
+             patch.object(preparation, 'prepare') as prepare, self.assertRaisesRegex(SystemExit, '正在被另一个主控使用'):
+            preparation.main()
+        hold.assert_called_once_with('shared', False)
+        prepare.assert_not_called()
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / 'run_state.json').write_text(
+                json.dumps({'agent': 'shared', 'knowledge_profile': 'explore'}), encoding='utf-8')
+            with busy as hold, patch.object(sys, 'argv', ['chat', '--run', directory]), \
+                 patch.object(chat, 'chat') as talk, self.assertRaisesRegex(SystemExit, '正在被另一个主控使用'):
+                chat.main()
+        hold.assert_called_once_with('shared', True)
+        talk.assert_not_called()
+
+    def test_the_play_entry_point_claims_its_label(self):
+        tree = ast.parse(Path(run.__file__).read_text(encoding='utf-8'))
+        block = next(node for node in tree.body if isinstance(node, ast.If) and '__name__' in ast.unparse(node.test))
+        self.assertIn('main(claim_agent_label)', ast.unparse(block))
+
+    @unittest.skipUnless(os.name == 'nt', '命名互斥锁只在 Windows 上有')
+    def test_two_real_processes_cannot_hold_one_label(self):
+        label = f'label-test-{os.getpid()}'
+        holder = subprocess.Popen(
+            [sys.executable, '-X', 'utf8', '-c', 'import sys; from orchestrator.game_process import hold_agent_label as hold; '
+             'hold(sys.argv[1], True); print("held", flush=True); sys.stdin.read()', label],
+            cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(holder.stdout.readline().strip(), 'held')
+            self.assertTrue(game_process.agent_label_busy(label, True))
+            self.assertFalse(game_process.agent_label_busy(label, False))
+            with self.assertRaisesRegex(RuntimeError, label):
+                game_process.hold_agent_label(label, True, attempts=2, delay=.05)
+        finally:
+            holder.communicate(timeout=30)
+        game_process.hold_agent_label(label, True)                 # 那个进程退出后就能用了
+        self.assertFalse(game_process.agent_label_busy(label, True))
 
 
 class LaunchRejectionTests(unittest.TestCase):

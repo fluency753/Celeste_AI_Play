@@ -4,7 +4,7 @@ import sys
 
 from .codex_container import CodexLoginRequired
 from .codex_recovery import requires_login
-from .codex_rpc import CodexRPC, CodexRPCError
+from .codex_rpc import CodexRPC, CodexRPCError, LOGIN_REFRESH_TIMEOUT
 from .execution import execution_environment
 
 
@@ -17,9 +17,10 @@ async def verify_model(cfg, container, directory):
             completed.put_nowait(params['turn'])
 
     environment = execution_environment(cfg)
-    rpc = CodexRPC(directory, on_event=event, container=container, placement=environment)
+    rpc = CodexRPC(directory, on_event=event, container=container, placement=environment,
+                   refresh_login_on_start=True)
     try:
-        async with asyncio.timeout(75):
+        async with asyncio.timeout(75 + LOGIN_REFRESH_TIMEOUT):
             await rpc.start()
             params = {**environment.codex_thread(cfg, preflight=True), 'ephemeral': True, 'selectedCapabilityRoots': [],
                       'baseInstructions': 'This is a connection check. Reply only OK. Do not use tools.'}

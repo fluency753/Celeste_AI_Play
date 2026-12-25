@@ -139,7 +139,7 @@ internal static class StoryPlayback {
         return iterator;
     }
 
-    private static IEnumerable<IEnumerator> RoutineChain(Coroutine routine) {
+    internal static IEnumerable<IEnumerator> RoutineChain(Coroutine routine) {
         if (!routine.Active || routine.Finished) yield break;
         foreach (var item in routine.enumerators) {
             yield return item;

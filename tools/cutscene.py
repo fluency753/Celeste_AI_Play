@@ -23,8 +23,12 @@ def story_pending(obs: dict) -> bool:
         return True
     level = obs.get('level') or {}
     return obs.get('scene') == 'Level' and not level.get('skippingCutscene') and bool(
-        level.get('inCutscene') or level.get('dialogOpen') or level.get('dialogWaiting') or level.get('dialogChoices')
+        obs.get('pauseHint') or level.get('inCutscene') or level.get('dialogOpen') or level.get('dialogWaiting') or level.get('dialogChoices')
         or (not obs.get('controllable') and (obs.get('storyPlaybackState') or {}).get('state') == 'playing'))
+
+
+def pause_blocks_story(obs: dict) -> bool:
+    return bool(obs.get('pauseMenu') or ((obs.get('level') or {}).get('paused') and not obs.get('pauseHint')))
 
 
 def story_input(obs: dict) -> str | None:
@@ -47,7 +51,7 @@ def cutscene_skippable(obs: dict) -> bool:
     if scene == "IntroVignette":
         return True
     level = obs.get("level") or {}
-    return scene == "Level" and bool(level.get("inCutscene")) and not level.get("skippingCutscene")
+    return scene == "Level" and bool(level.get("inCutscene")) and not (level.get("skippingCutscene") or obs.get('pauseHint'))
 
 
 def skip_by_pause_menu(client, on_step: StepHook | None = None, max_wait_frames: int = 60,
@@ -116,6 +120,10 @@ def skip_by_pause_menu(client, on_step: StepHook | None = None, max_wait_frames:
     return True, obs, used, "skipped"
 
 
+class NoExitOption(RuntimeError):
+    """暂停菜单里没有允许用的退出选项。"""
+
+
 def leave_level_by_pause_menu(client, max_wait_frames: int = 60, *, allowed_exit_ids=None) -> dict:
     """在关卡里用暂停菜单"返回地图"（没有就选"保存并退出"），回到选章页。返回最新观测。"""
     def step(inputs: list[str]) -> dict:
@@ -127,6 +135,8 @@ def leave_level_by_pause_menu(client, max_wait_frames: int = 60, *, allowed_exit
                 if allowed_exit_ids is None else tuple(allowed_exit_ids))
     if not exit_ids:
         raise ValueError('没有允许的退出操作')
+    if obs.get('pauseHint'):
+        raise MenuPromptRequired({'obs': obs, 'result': {'consumed': 0, 'planned': 0}})
     if menu is not None and not any(it.get("id") in exit_ids
                                      for it in menu["items"] if it["selectable"]):
         obs = step(["1,B", "20"])  # 停在别的子菜单里：先退回去
@@ -149,7 +159,7 @@ def leave_level_by_pause_menu(client, max_wait_frames: int = 60, *, allowed_exit
     ids = [it.get("id") for it in menu["items"]]
     wanted = next((key for key in exit_ids if key in ids),None)
     if wanted is None:
-        raise RuntimeError('当前菜单没有可用的保存退出选项')
+        raise NoExitOption('当前菜单没有可用的保存退出选项')
     target = next(it["index"] for it in menu["items"] if it.get("id") == wanted)
     for _ in range(len(menu["items"]) + 2):
         if menu["selection"] == target:

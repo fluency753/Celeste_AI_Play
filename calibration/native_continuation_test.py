@@ -66,6 +66,7 @@ class CodexGoalContinuationTests(unittest.IsolatedAsyncioTestCase):
         self.idle_reply = None
         self.next_turn_after_interrupt = None
         self.old_interrupt_late_error = False
+        self.failure_at_interrupt = None
 
     def event(self, method, turn=None, **extra):
         values = {'threadId': 'thread', **extra}
@@ -75,7 +76,14 @@ class CodexGoalContinuationTests(unittest.IsolatedAsyncioTestCase):
 
     async def request(self, method, params, **kwargs):
         self.events.append((method, dict(params)))
+        if method == 'model/list':
+            from calibration.model_catalog_test import model
+            return {'data': [model('fixture')]}
         if method == 'turn/interrupt':
+            if self.failure_at_interrupt:
+                self.runner._event('turn/completed', {'threadId': 'thread', 'turn': {
+                    'id': params['turnId'], 'status': 'failed', 'error': self.failure_at_interrupt}})
+                return {}
             if self.next_turn_after_interrupt:
                 self.event('turn/completed', params['turnId'])
                 self.event('turn/started', self.next_turn_after_interrupt)
@@ -128,6 +136,7 @@ class CodexGoalContinuationTests(unittest.IsolatedAsyncioTestCase):
         self.event('turn/started', 'two')
         self.assertEqual(self.runner.turn_id, 'two')
         self.assertEqual(self.runner.turns, 2)
+        self.assertEqual(self.runner._tools_before_turn, 1)
         self.assertFalse(self.runner.turn_done.is_set())
         self.cfg.max_minutes = self.metrics.elapsed() / 60
         with patch.object(self.runner, '_request', new_callable=AsyncMock) as dispatch:
@@ -140,8 +149,102 @@ class CodexGoalContinuationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(method, row.get('status')) for method, row in self.events if method != 'thread/read'],
                          [('thread/goal/set', 'active'), ('thread/goal/set', 'paused'), ('turn/interrupt', None)])
 
-    async def test_operator_message_drains_native_turn_before_controller_handoff(self):
+    async def test_premature_goal_stop_pauses_and_notifies_once(self):
+        from orchestrator.pause_callback import owner
+        self.cfg.pause_callback_command = 'exit 0'
+        callback = owner(self.cfg, self.path)
+        self.addCleanup(callback.close)
         task = await self.native()
+        self.event('turn/completed', 'one')
+        self.event('thread/goal/updated', goal={'objective': OBJECTIVE, 'status': 'complete'})
+        await asyncio.wait_for(task, 3)
+        self.assertTrue(self.runner.paused)
+        self.assertEqual(self.metrics.state.status, 'paused')
+        self.goal.hold('重复报告')
+        callback.close()
+        events = list((self.path / 'pause_callbacks').glob('*.json'))
+        self.assertEqual(len(events), 1)
+        event = json.loads(events[0].read_text(encoding='utf-8'))
+        self.assertEqual((event['kind'], event['category'], event['session_id']), ('error', 'native_goal', 'thread'))
+        self.assertIn('主控尚未核验目标达成', event['reason'])
+
+    async def test_unconfirmed_goal_pause_keeps_ownership_and_closes_transport(self):
+        task = await self.native()
+        self.fail_goal_pause = True
+        self.goal.hold('原生续轮异常')
+        with self.assertRaisesRegex(CodexRPCError, 'goal pause refused'):
+            await asyncio.wait_for(task, 3)
+        self.assertTrue(self.runner.retain_on_model_failure)
+        self.assertTrue(self.cfg._keep_frozen)
+        self.assertTrue(self.runner.rpc.closing)
+        self.assertEqual(sum(p.get('status') == 'paused' for method, p in self.events), 1)
+
+    async def test_pending_map_request_yields_only_after_other_work_stops(self):
+        task = await self.native()
+        pending = [{'id': 'one', 'name': '入口'}]
+        self.session.map_task = SimpleNamespace(pending_requests=lambda: pending)
+        self.runner._count_waiting_tool('celeste_request_map_entry')
+        self.metrics.add(tool_calls=2)  # 申请之外还做了其他工作
+        self.event('turn/completed', 'one')
+        self.event('turn/started', 'two')
+        self.assertTrue(self.goal.allows_turn_tools())
+        self.runner._count_waiting_tool('celeste_observe')
+        self.metrics.add(tool_calls=1)
+        self.event('turn/completed', 'two')
+        self.event('turn/started', 'late')
+        self.assertFalse(self.goal.allows_turn_tools())
+        async with asyncio.timeout(3):
+            while self.metrics.state.status != 'map_wait':
+                if task.done():
+                    task.result()
+                await asyncio.sleep(.01)
+        self.assertEqual(self.goal.status, 'paused')
+        self.assertIsNotNone(self.runner.pause_at)
+        pending.clear()
+        self.runner.note_reminders.system_message('map_task_entry:one', '已批准')
+        await asyncio.wait_for(task, 3)
+        self.assertIsNone(self.runner.pause_at)
+        self.assertTrue(self.goal.needs_controller_turn())
+        self.assertIn('已批准', self.runner._fresh_notes()[0])
+
+    async def check_error_during_pause(self, error):
+        task = await self.native()
+        self.idle_reply = asyncio.Event()
+        self.runner._model_catalog_fault = self.runner.paused = True
+        self.runner._event('turn/completed', {'threadId': 'thread', 'turn': {
+            'id': 'one', 'status': 'failed', 'error': error}})
+        async with asyncio.timeout(3):
+            while not any(method == 'thread/read' for method, _ in self.events):
+                await asyncio.sleep(.01)
+        with self.assertRaisesRegex(ValueError, '正在结束'):
+            await self.runner._resume_control({'id': 1})
+        self.assertTrue(self.runner.paused)
+        self.idle_reply.set()
+        with self.assertRaises(CodexRPCError) as caught:
+            await asyncio.wait_for(task, 3)
+        self.assertEqual(caught.exception.error, error)
+        self.assertEqual(self.goal.status, 'paused')
+
+    async def test_catalog_pause_preserves_native_quota_failure(self):
+        await self.check_error_during_pause({'codexErrorInfo': 'usageLimitExceeded'})
+
+    async def test_catalog_pause_preserves_native_login_failure(self):
+        await self.check_error_during_pause({'message': 'token_expired'})
+
+    async def test_operator_handoff_propagates_original_turn_failure_and_keeps_message(self):
+        task = await self.native()
+        self.failure_at_interrupt = {'message': 'model at capacity'}
+        self.runner.pending_messages = [{'id': 1, 'text': '下一步'}]
+        with self.assertRaisesRegex(CodexRPCError, 'model at capacity'):
+            await asyncio.wait_for(task, 3)
+        self.assertEqual(self.runner.pending_messages, [{'id': 1, 'text': '下一步'}])
+        self.assertFalse(self.runner.turn_active)
+        self.assertEqual(self.goal.status, 'paused')
+
+    async def test_operator_message_drains_native_turn_before_controller_handoff(self):
+        self.assertTrue(self.runner._can_steer_controls())
+        task = await self.native()
+        self.assertFalse(self.runner._can_steer_controls())
         async with self.runner.action_lock:
             self.runner.pending_messages = [{'id': 1, 'text': '用户任务更新'}]
             async with asyncio.timeout(3):
@@ -152,6 +255,9 @@ class CodexGoalContinuationTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(any(method == 'turn/interrupt' for method, _ in self.events))
         await asyncio.wait_for(task, 3)
         self.assertEqual(self.runner.pending_messages[0]['text'], '用户任务更新')
+        self.assertTrue(self.runner._can_steer_controls())
+        self.runner._model_catalog_fault = True
+        self.assertFalse(self.runner._can_steer_controls())
         self.assertEqual(self.runner.turns, 1)
         self.assertFalse(self.runner.turn_active)
         self.assertEqual(self.runner.turn_result['status'], 'interrupted')
@@ -325,6 +431,7 @@ class ClaudeStopContinuationTests(unittest.IsolatedAsyncioTestCase):
                                         'session_id':self.runner.session_id, **fields})
 
     async def test_hook_continues_only_once_and_acknowledges_the_actual_native_model_start(self):
+        self.metrics.add(tool_calls=1)
         self.hook_event('hook_started', 'stop-one')
         authorization = await self.request(1)
         self.assertTrue(authorization['continue'])
@@ -339,11 +446,29 @@ class ClaudeStopContinuationTests(unittest.IsolatedAsyncioTestCase):
             self.runner._handle({'type':'stream_event', 'event':{'type':'message_start',
                 'message':{'id':'native-next', 'model':'fixture', 'usage':{}}}})
         self.assertEqual(self.runner.turns, 2)
+        self.assertEqual(self.runner._tools_before_turn, 1)
         self.assertFalse(self.runner._native_stop_pending)
         self.runner.pending_messages = [{'id': 8, 'text': '用户输入'}]
         self.hook_event('hook_started', 'stop-two')
         self.assertFalse((await self.request(3))['continue'])
         self.assertEqual(self.runner.pending_messages[0]['id'], 8)
+
+    async def test_stop_yields_for_a_map_decision_or_a_queued_note(self):
+        pending = [{'id': 'one', 'name': '入口'}]
+        self.session.map_task = SimpleNamespace(pending_requests=lambda: pending)
+        self.runner._count_waiting_tool('mcp__celeste__request_map_entry')
+        self.metrics.add(tool_calls=1)
+        self.hook_event('hook_started', 'map')
+        self.assertFalse((await self.request(1))['continue'])
+        pending.clear()
+        self.runner.note_reminders.system_message('map_task_entry:one', '已批准')
+        self.hook_event('hook_started', 'decision')
+        self.assertFalse((await self.request(2))['continue'])
+        self.assertIn('已批准', self.runner.note_reminders.take())
+        self.runner.note_reminders.user_message(42, '下一轮看看')
+        self.hook_event('hook_started', 'note')
+        self.assertFalse((await self.request(3))['continue'])
+        self.assertIn('下一轮看看', self.runner.note_reminders.take())
 
     async def test_failed_or_different_stop_receipt_does_not_create_a_model_turn(self):
         self.hook_event('hook_started', 'actual-stop')

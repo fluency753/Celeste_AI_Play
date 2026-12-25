@@ -6,6 +6,49 @@ from urllib.parse import urlparse
 
 
 class HudSelectionTests(unittest.TestCase):
+    def test_long_campaign_title_preserves_status_in_both_hud_surfaces(self):
+        try:
+            from playwright.sync_api import Error, sync_playwright
+        except ImportError:
+            self.skipTest('Playwright is needed to run the real HUD page')
+        html = (Path(__file__).resolve().parents[1] / 'overlay/hud.html').read_text(encoding='utf-8')
+        title = '如果我的“私人车道”让你差点死掉' * 8
+        metrics = {'status': 'net_wait', 'model': 'gpt-6.2-sol', 'agent': 'gpt62sol-sj-beginner',
+                   'network_retry_reason': 'at capacity', 'chapter': 'Demo/Maps/Long',
+                   'chapter_display_name': title, 'chapter_side': 'B', 'room': 'room-01'}
+        with sync_playwright() as playwright:
+            try:
+                browser = playwright.chromium.launch()
+            except Error as error:
+                self.skipTest(f'Chromium unavailable: {error}')
+            try:
+                for surface, width, scale in (('', 420, 1.25), ('?surface=obs', 420, 1.25),
+                                              ('', 200, 1.25), ('?surface=obs', 300, 1.8)):
+                    with self.subTest(surface=surface, width=width, scale=scale):
+                        page = browser.new_page(viewport={'width': width, 'height': 760})
+                        page.route('**/*', lambda route: route.abort())
+                        page.route('**/hud*', lambda route: route.fulfill(content_type='text/html; charset=utf-8', body=html))
+                        page.route('**/hud/state', lambda route: route.fulfill(
+                            json={'now': time.time(), 'config': {'font_scale': scale}, 'metrics': metrics}))
+                        page.route('**/api/**', lambda route: route.fulfill(json={}))
+                        page.goto(f'http://hud.test/hud{surface}')
+                        room, status = page.locator('#room'), page.locator('#status')
+                        room.wait_for()
+                        self.assertEqual(room.get_attribute('title'), f'{title} B面 · room-01')
+                        self.assertEqual(status.inner_text(), '模型容量不足，等待重试')
+                        self.assertTrue(status.evaluate('(e) => e.scrollWidth <= e.clientWidth + 1'))
+                        self.assertTrue(room.locator('.map-title').evaluate(
+                            "(e) => e.getBoundingClientRect().height <= 2 * parseFloat(getComputedStyle(e).lineHeight) + 1"))
+                        self.assertGreater(room.bounding_box()['y'], status.bounding_box()['y'])
+                        self.assertLessEqual(status.bounding_box()['x'] + status.bounding_box()['width'], width)
+                        side = room.locator('.map-side')
+                        self.assertEqual(side.inner_text(), 'B面')
+                        self.assertGreaterEqual(room.bounding_box()['x'] + room.bounding_box()['width'],
+                                                side.bounding_box()['x'] + side.bounding_box()['width'])
+                        page.close()
+            finally:
+                browser.close()
+
     def test_selected_message_survives_history_refresh_and_copies_to_clipboard(self):
         try:
             from playwright.sync_api import sync_playwright

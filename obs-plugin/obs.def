@@ -11,6 +11,11 @@ obs_remove_tick_callback
 obs_get_video_frame_time
 obs_get_video_info
 obs_get_audio_info
+obs_enum_sources
+obs_source_get_id
+obs_source_active
+obs_source_get_width
+obs_source_get_height
 obs_output_set_video_conversion
 obs_output_set_audio_conversion
 obs_output_can_begin_data_capture
@@ -26,3 +31,4 @@ obs_data_get_string
 obs_data_get_double
 obs_data_release
 obs_queue_task
+os_gettime_ns

@@ -130,19 +130,20 @@ def worker(manifest):
     mutex = None
     try:
         if not data.get("probe") and data.get("service") not in {"hud", "hud-window"}:
+            from .lines import by_bridge, controller_mutex, controller_ports
+            bridge_port, port = controller_ports(data["arguments"], root=ROOT)
+            if data.get('service', 'play') == 'play':
+                # Pin the same endpoints in the child even if the source directory changes.
+                data["arguments"] = [*data["arguments"], '--bridge-port', str(bridge_port), '--mcp-port', str(port)]
             kernel = ctypes.WinDLL("kernel32", use_last_error=True)
             kernel.CreateMutexW.restype = ctypes.c_void_p
             ctypes.set_last_error(0)
-            mutex = kernel.CreateMutexW(None, False, "Local\\CelesteAIPlayController")
+            # 锁按桥接端口区分：两条控制线（两个游戏）可以各有一个主控，同一条线只许一个
+            mutex = kernel.CreateMutexW(None, False, controller_mutex(bridge_port))
             if not mutex or ctypes.get_last_error() == 183:
-                raise RuntimeError("独立试玩主控已经运行，拒绝重复启动")
-            arguments = data["arguments"]
-            port = 47780
-            for index, value in enumerate(arguments):
-                if value == "--mcp-port":
-                    port = int(arguments[index + 1])
-                elif value.startswith("--mcp-port="):
-                    port = int(value.split("=", 1)[1])
+                line = by_bridge(bridge_port)
+                raise RuntimeError(f"{line.label if line else f'桥接端口 {bridge_port} '}的试玩主控已经运行，拒绝重复启动"
+                                   if bridge_port != 47774 else "独立试玩主控已经运行，拒绝重复启动")
             with socket.socket() as check:
                 check.settimeout(1)
                 if check.connect_ex(("127.0.0.1", port)) == 0:

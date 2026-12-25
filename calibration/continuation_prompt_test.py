@@ -55,7 +55,10 @@ class CodexContinuationTests(unittest.IsolatedAsyncioTestCase):
                 runner.pending_messages.append({'id': -1, 'text': initial_user})
             sent = []
 
-            async def request(method, params):
+            async def request(method, params, **options):
+                if method == 'model/list':
+                    from calibration.model_catalog_test import model
+                    return {'data': [model('test')]}
                 if method == 'thread/start':
                     return {'thread': {'id': 'fixture'}, 'model': 'test', 'sandbox': {'type': 'readOnly'}, 'activePermissionProfile': {'id': params['permissions']}}
                 if method == 'thread/resume':

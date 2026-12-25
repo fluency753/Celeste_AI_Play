@@ -64,6 +64,42 @@ class RecordingSessionTests(unittest.TestCase):
             recorder.start()
         return recorder
 
+    def test_successor_of_frozen_map_run_keeps_the_same_recording(self):
+        from orchestrator.chat import successor_run
+        from orchestrator.map_task import MapTask
+        from orchestrator.session_store import write_json
+        self.start().retain()
+        self.advance(3)
+        target = {'sid': 'fixture', 'mode': 0}
+        task = MapTask({'goals': [{'kind': 'clear', 'map': target}]}, {'maps': [target]}, self.first, 4)
+        write_json(self.first / 'run_state.json', {'session_id': 'old', 'play_scope': 'map_task', 'map_task': task.spec})
+        write_json(self.first / 'summary.json', {'game_released': False})
+        successor = successor_run(self.first)
+        saved = Recorder.saved_session(successor)
+        self.assertEqual(saved, Recorder.saved_session(self.first))
+        Recorder.validate_resume(saved, self.hello)
+        self.assertFalse((successor / 'recording').exists())
+
+    def test_start_right_after_obs_waits_for_the_plugins_first_status(self):
+        # 插件连上约半秒后才报第一条状态，桥接收到它才算连上：OBS 刚启动就开录，头几次问到的还是“没连上、没有状态”
+        ready, asked = self.hello['clock'], []
+        def call(command, **args):
+            if command == 'hello':
+                asked.append(command)
+                self.hello['clock'] = ready if len(asked) > 4 else {'connected': False, 'lockstep': False, 'plugin': None}
+            return self.call(command, **args)
+        recorder = Recorder(call, RecordOptions(self.directory, 'ffmpeg', '', audio_source='game_nrt'), log=lambda _: None)
+        with patch('orchestrator.recording.gamewindow.ensure_visible'), patch('orchestrator.recording.time.sleep'):
+            recorder.start()
+        self.assertTrue(recorder.started)
+
+    def test_start_without_obs_says_so_instead_of_blaming_the_plugin_version(self):
+        self.hello['clock'] = {'connected': False, 'lockstep': False, 'plugin': None}
+        recorder = Recorder(self.call, RecordOptions(self.directory, 'ffmpeg', '', audio_source='game_nrt'), log=lambda _: None)
+        with patch.object(Recorder, 'PLUGIN_WAIT_S', 0, create=True), self.assertRaisesRegex(RecordingError, '没有连上桥接的时钟端口'):
+            recorder.start()
+        self.assertNotIn('record', [command for command, _ in self.commands])
+
     def test_player_start_lost_reply_retains_ownership_for_adoption(self):
         def lost_reply(command, **args):
             reply = self.call(command, **args)
@@ -531,22 +567,27 @@ class RecordingSessionTests(unittest.TestCase):
         self.start().retain()
         cfg = RunConfig(agent='test', save='test', model='test')
         cfg.hud_mod = False
-        args = SimpleNamespace(prepared=None, previous={'dir': self.first}, record=True, no_agent=True)
+        args = SimpleNamespace(prepared=None, previous={'dir': self.first}, record=True, no_agent=True, no_hud=True)
         runs = self.root/'runs'
         runs.mkdir()
         latest = runs/'latest.txt'
-        latest.write_text(str(self.second), encoding='utf-8')
+        custom = self.root / 'custom'
+        custom.mkdir()
+        (custom / 'run_state.json').write_text(json.dumps({'bridge_port': 47888}), encoding='utf-8')
+        from orchestrator import lines
+        lines.publish_latest(self.first, 47774, root=self.root)
+        lines.publish_latest(custom, 47888, root=self.root)
         with patch.object(run, 'REPO_ROOT', self.root), \
              patch.object(run, 'parse_args', return_value=(cfg, args)), \
              patch.object(run, 'port_free', return_value=True), \
              patch('orchestrator.bridge_requirements.preflight_bridge', return_value=self.hello), \
-             patch.object(run, 'make_run_dir', return_value=self.second), \
              patch.object(run, 'start_mod_hud', side_effect=RuntimeError('startup failed')), \
              patch.object(run, 'close_obs') as close_obs, \
              patch('tools.bridge_client.BridgeClient') as bridge:
             with self.assertRaises(RuntimeError):
                 run.main()
-        self.assertEqual(latest.read_text(encoding='utf-8'), str(self.first))
+        self.assertEqual(latest.read_text(encoding='utf-8'), str(custom))
+        self.assertEqual(lines.latest_run(47774, root=self.root), self.first)
         self.assertTrue(cfg._keep_frozen)
         close_obs.assert_not_called()
         bridge.assert_not_called()
@@ -559,8 +600,10 @@ class RunRecordingLifecycleTests(unittest.IsolatedAsyncioTestCase):
         from orchestrator.game_session import GameSession
         from orchestrator.metrics import Metrics
         from orchestrator.run import _run_connected_session
-        for interrupt, resume, menu in [(True, False,False), (False, False,False), (True, True,False), (False, True,False), (True,False,True)]:
-            with self.subTest(interrupt=interrupt, resume=resume), tempfile.TemporaryDirectory() as folder:
+        for interrupt, resume, menu, stop_fails in [(True, False, False, False), (False, False, False, False),
+                (True, True, False, False), (False, True, False, False), (True, False, True, False),
+                (False, True, False, True)]:
+            with self.subTest(interrupt=interrupt, resume=resume, stop_fails=stop_fails), tempfile.TemporaryDirectory() as folder:
                 directory = Path(folder)
                 cfg = RunConfig(agent='test', save='test', model='test', engine='codex', runtime='host', sim=False)
                 if resume:
@@ -578,6 +621,8 @@ class RunRecordingLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 if menu:
                     recorder.retain.side_effect=RuntimeError('菜单正常运行')
                 recorder.stop.return_value = {'state':'finished'}
+                if stop_fails:
+                    recorder.stop.side_effect = ConnectionError('录制停止未确认')
                 async def run():
                     if not interrupt:
                         session.done = True
@@ -601,8 +646,9 @@ class RunRecordingLifecycleTests(unittest.IsolatedAsyncioTestCase):
                          patch('orchestrator.run.Playback',return_value=playback), \
                          patch('orchestrator.runtimes.runtime',return_value=SimpleNamespace(runner=lambda *a,**kw:runner)):
                         recorder_class.adopt.return_value = recorder
-                        await _run_connected_session(cfg,args,directory,None,None,None,metrics,None,None,session)
+                        summary = await _run_connected_session(cfg,args,directory,None,None,None,metrics,None,None,session)
                     self.assertEqual(recorder_class.adopt.called, resume)
+                    self.assertEqual(summary['retained_for_resume'], interrupt)
                     if interrupt:
                         recorder.retain.assert_called_once()
                         if menu:
@@ -613,6 +659,10 @@ class RunRecordingLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     else:
                         recorder.stop.assert_called_once()
                         recorder.retain.assert_not_called()
+                        if stop_fails:
+                            self.assertIsNone(summary['recording'])
+                            self.assertTrue(summary['recording_pending'])
+                            self.assertEqual(summary['recording_error'], '录制停止未确认')
                 finally:
                     session._frames_log.close();session._decisions_log.close()
 

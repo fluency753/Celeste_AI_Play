@@ -18,7 +18,8 @@ class CampaignCatalogTests(unittest.TestCase):
         steps = []
 
         @contextmanager
-        def lease():
+        def lease(port):
+            self.assertEqual(port, 49123)   # 锁按桥接端口区分控制线
             steps.append('lease acquired')
             try:
                 yield
@@ -124,7 +125,7 @@ class CampaignCatalogTests(unittest.TestCase):
 
                     with urlopen(Request(endpoint, payload, headers), timeout=3) as response:
                         self.assertEqual(json.load(response)['maps'], maps)
-                    status.assert_called_once_with(49124)
+                    status.assert_called_once_with(49123)   # 按桥接端口查这条控制线有没有主控
                     connect.assert_called_once_with(port=49123, timeout=3)
                     client.close.assert_called_once_with()
                     self.assertEqual(lease.call_count, int(sys.platform == 'win32'))

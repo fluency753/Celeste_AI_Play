@@ -73,6 +73,7 @@
 | Anthropic（默认） | Claude Max（或 Pro）订阅；用 `claude setup-token` 生成的长期令牌（有效期一年） | 仓库根目录 `.env` 的 `CLAUDE_CODE_OAUTH_TOKEN` |
 | DeepSeek | API 密钥 | 本机的密钥文件，由 `configs\local.providers.json` 的 `key_file` 指向；或环境变量 `DEEPSEEK_API_KEY` |
 | 原生 GPT（Codex） | 能使用 Codex 的 ChatGPT 账号，在目标工作区容器做设备登录 | 每个工作区的 Codex 持久卷，工作区程序不可读 |
+| Anthropic（API 密钥，`anthropic-api`） | Claude Console 组织的 API 密钥，按用量计费（Max、Ultra 每月附带的 API 额度要先在 claude.ai 的账单设置里把这个 Console 组织关联到订阅） | 本机的密钥文件，由 `configs\local.providers.json` 里 `anthropic-api` 的 `key_file` 指向；或环境变量 `CELESTE_ANTHROPIC_API_KEY` |
 | 其他兼容 Anthropic 接口的平台 | API 密钥 | 同 DeepSeek，用 `key_file` 或 `key_env` 指定的环境变量 |
 
 令牌与密钥只在主控进程的内存里传给容器（`docker exec -e 变量名`，值不进命令行），智能体自写的程序在零网络的沙箱里运行并且看不到它们（见 8 节）。
@@ -167,7 +168,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-依赖：`mcp`（游戏工具服务）、`pillow`（截图放大、MOD 形式 HUD 的绘制）、`uvicorn`（本机 HTTP 服务）、`pywebview`（HUD 窗口）、`numpy`（规划回放、纯享版）。
+依赖：`mcp`（游戏工具服务）、`pillow`（截图放大、MOD 形式 HUD 的绘制）、`uvicorn`（本机 HTTP 服务）、`pywebview`（HUD 窗口）、`numpy`（规划回放、纯享版）、`PyYAML`（创建、启动 AI 副本时读写副本的 Everest 设置）。
 
 ### 4.4 预编译组件与源码编译
 
@@ -193,13 +194,18 @@ Steam 版的默认位置是 `C:\Program Files (x86)\Steam\steamapps\common\Celes
 1. 管理员终端：`wsl --install --no-distribution`，重启电脑；之后 `wsl --version` 应为 2.1.5 或更新（否则 `wsl --update`）。
 2. `winget install Docker.DockerDesktop`（或从 Docker 官网下载），安装时勾选 Use WSL 2；从开始菜单打开 Docker Desktop，接受协议，等左下角显示 Engine running。
 3. 新开 PowerShell 验证：`docker version`、`docker run --rm hello-world`。
-4. 构建镜像（约 1～2 分钟；镜像里有固定版本的 Claude Code、Python 3 与 numpy、scipy、numba、pillow、networkx、gcc/g++，没有游戏文件）：
+4. 构建镜像（约 1～2 分钟；镜像里有固定版本的 Claude Code、Python 3 与 numpy、scipy、numba、pillow、networkx、gcc/g++、CUDA 13.5 编译器 nvcc、.NET 8 SDK（8.0.426，`dotnet` 在 PATH 里），没有游戏文件；构建时从 NVIDIA 官方 Debian 12 软件源下载约 90 MB 的 CUDA 包，另加约 12 MB 软件源索引，再从微软官方 builds.dotnet.microsoft.com 下载约 207 MB 的 .NET SDK 压缩包（按固定的 SHA-256 与官方 SHA-512 校验，压缩包不留在镜像里，解压后约 580 MB；校验和不变时重建镜像不再重下）。容器运行时离线，.NET 只能编不依赖 NuGet 包的项目）：
 
    ```powershell
    docker build -t celeste-agent:0.1 agent-container
    ```
 
 5. 隔离验收（Anthropic 平台、令牌配好之后）：`.\.venv\Scripts\python.exe -m orchestrator.verify --agent <标签>`，应全部"通过"（认证、防火墙、Bash 沙箱、重算程序沙箱、权限，见 USAGE 2.4 节）。
+6. 可选：**容器显卡**（让智能体的程序用宿主的 NVIDIA 显卡，例如把搜索移植到 CUDA）。
+   - 条件：宿主装了支持 CUDA 13.5 的 NVIDIA 驱动（`nvidia-smi` 右上角的 CUDA Version ≥ 13.5；RTX 50 系是 sm_120），Docker Desktop 用 WSL 2；先确认 `docker run --rm --gpus all --entrypoint nvidia-smi celeste-agent:0.1 -L` 能列出显卡。
+   - 开法：新建 `configs\local.container.json`（不入库），列出要开显卡的智能体标签：`{"gpu_agents": ["opus5.5-tasopt"]}`。只对 Claude 执行器生效。下次开跑或续跑时，主控发现容器的 `gpus` 标签不同，按重建流程重建（工作区、会话与 `/tmp` 保留），用 `--gpus all` 建并传 `CELESTE_GPU=1`。
+   - **代价：这个智能体的 Bash 不再在沙箱里运行。** Claude Code 的 Bash 沙箱固定用 bubblewrap 的 `--dev /dev`，显卡设备（WSL 2 的 `/dev/dxg`、Linux 的 `/dev/nvidia*`）不在里面，也没有放行设备的设置项，所以入口脚本把托管配置的 `sandbox.enabled` 改成 false（`agent-container\gpu_settings.py`），其余各项不变。容器本身、出站防火墙、托管配置拒绝联网工具与钩子门禁照旧：程序仍碰不到本机文件、上不了外网；但程序能连所用模型平台的域名，环境里也有登录令牌：主控启动这类智能体的 Claude Code 时不带 `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`（Claude Code 见到它就强制用 bubblewrap 跑 Bash，不管 `sandbox.enabled`，还把 `enableWeakerNestedSandbox` 当成关，在容器里每条 Bash 都会失败）。`orchestrator.verify` 的 Bash 沙箱一项对这样的容器会报不通过，这是预期的。
+   - 验证：`docker exec -u agent celeste-agent-<标签> nvidia-smi -L`；在工作区编一个 CUDA 小程序（`nvcc -arch=sm_120`）跑一遍。显卡程序的浮点结果要和模拟器逐帧核对：CUDA 默认把乘加合并成 FMA，与 .NET 的逐步舍入不同，要逐位一致时编译加 `-fmad=false`。
 
 ### 4.6 智能体平台
 
@@ -221,7 +227,7 @@ winget install Gyan.FFmpeg
 .\.venv\Scripts\python.exe tools\build_obs_plugin.py
 ```
 
-不写 `--obs-dir` 时，脚本依次在 `configs\local.recording.json` 的 `obs_dir`、`C:\Program Files\obs-studio` 与各个 Steam 库里找 OBS；找不到或装在别处时用 `--obs-dir "<OBS 安装目录>"` 指定。
+不写 `--obs-dir` 时，建过私有 OBS（`local\obs`）就装进它；没建过就依次在 `configs\local.recording.json` 的 `obs_dir`、`C:\Program Files\obs-studio` 与各个 Steam 库里找。找不到或装在别处时用 `--obs-dir "<OBS 安装目录>"` 指定：指定了就只用那一份，目录不对时报错退出，不会装到别的 OBS 里。用的是哪一份，脚本开始时先打印出来。
 
 新建 `configs\local.recording.json`（只写要改的键，默认值在 `configs\recording.json`）：
 
@@ -249,7 +255,7 @@ winget install Gyan.FFmpeg
 .\.venv\Scripts\python.exe tools\obs_setup.py stop
 ```
 
-校准测试固定用 `obs_mix` 录音，应"全部通过"：帧数一致、帧号条码一致、声音恢复边在第一帧开头、暂停前最后一帧不被截断；最后一行给出建议的 `audio_offset_ms`（只在改用 `obs_mix` 时需要写进配置）。默认的 `game_nrt` 有自己的检查：`python tools/run_tests.py calibration.recording_audio_test`，以及录完后用 `python tools\check_recording_audio.py <recording 目录>\audio.wav` 离线检查断口。OBS 更新后要重新编译插件、重跑校准。
+校准测试默认使用 `obs_mix`，检查帧数、画面条码及声音接缝，输出建议的 `audio_offset_ms`。加 `--audio-source game_nrt` 可在有可操作角色的测试存档中核对独立双轨的样本数、逐帧画面对账和动作后立即停录。录完可用 `python tools\check_recording_audio.py <recording 目录>\audio.wav` 离线检查断口。OBS 更新后要重新编译插件、重跑校准。
 
 ### 4.8 预置模拟器
 
@@ -394,7 +400,8 @@ HUD 新建的 Codex 会话各用自己的工作区和线程，项目 player 登�
 | `--kb-extra 目录` | 不追加 | 追加本机资料目录（相对路径按仓库根目录算；同名文件覆盖默认版本；续跑沿用），见 [USAGE.md 4.12 节](USAGE.md#412-知识库的阅读权限--kb-deny) |
 | `--no-hud-window` / `--no-hud` | 关 / 关 | 不开 HUD 窗口 / 连 HUD 服务也不开 |
 | `--hud-port` | 47790 | HUD 端口 |
-| `--bridge-port` / `--mcp-port` | 47774 / 47780 | 桥接与游戏工具服务的端口 |
+| `--bridge-port` / `--mcp-port` | 47774 / 47780 | 桥接与游戏工具服务的端口；第二条控制线是 47784 / 47781（[两条控制线](两条控制线.md)） |
+| `--celeste-dir` | 不给 | 这次运行接管的游戏目录（第二条控制线指向它的 AI 副本）；不给时按 `CELESTE_DIR` 与控制台的游戏位置找；续跑沿用 |
 | `--runtime` | `container`（沿用） | `host`：在本机运行、只开放游戏工具（早期的过渡方式，没有沙箱、没有模拟器） |
 | `--skip-enter` | 关 | 已在关卡内可操作时跳过菜单宏 |
 | `--no-agent` | 关 | 只启动工具服务，不启动智能体（调试；可配合 `tools\game_tool.py` 手动调用游戏工具） |
@@ -441,7 +448,7 @@ HUD 新建的 Codex 会话各用自己的工作区和线程，项目 player 登�
 | --- | --- | --- |
 | `configs\recording.json` | 是 | 录制默认值：`obs_dir`、`ffmpeg`、`video_args`、`audio_offset_ms`、`audio_source`（`game_nrt` 或 `obs_mix`）、OBS 配置文件与场景集合名、画布 1920×1080、60 fps、48 kHz、游戏窗口、HUD 浏览器源的地址、位置与大小 |
 | `configs\local.recording.json` | 否 | 本机覆盖上面的键（还可以写 `continuous_music`） |
-| `configs\providers.json` | 是 | 模型平台：`label`、`status`、`auth`、`base_url`、`allowed_domains`（防火墙放行的域名）、`allowed_host_ports`（放行的宿主机端口，例如本机的兼容服务）、`gateway_check`、`key_env`、`key_file`、`model_suffix`、`images`、`autocompact`、`env`（传给 Claude Code 的模型槽位等）、`models`（模型档案：每行 `id`、显示名 `label`、推理强度 `efforts` 与 `default_effort`，可选的 `autocompact`、`context_limit`、`thought` 与 `images`，见 9 节） |
+| `configs\providers.json` | 是 | 模型平台：`label`、`status`、`auth`、`base_url`、`allowed_domains`（防火墙放行的域名）、`allowed_host_ports`（放行的宿主机端口，例如本机的兼容服务）、`gateway_check`、`key_env`、`key_file`、`key_var`（密钥交给 Claude Code 的变量：默认 `ANTHROPIC_AUTH_TOKEN`，Anthropic 官方接口按 API 密钥计费时 `ANTHROPIC_API_KEY`）、`model_suffix`、`images`、`autocompact`、`env`（传给 Claude Code 的模型槽位等）、`models`（模型档案：每行 `id`、显示名 `label`、推理强度 `efforts` 与 `default_effort`，可选的 `autocompact`、`context_limit`、`thought` 与 `images`，见 9 节） |
 | `configs\codex.json` | 是 | Codex 执行器的提供方信息：`label`、`images`、`default_effort`、`allowed_domains`（防火墙为 Codex 放行的域名），以及按模型 ID 叠加在 Codex 模型目录上的 `models`（`label`、`context_limit`、`thought`、`images`） |
 | `configs\local.codex.json` | 否 | 本机覆盖上面的键 |
 | `configs\local.providers.json` | 否 | 本机覆盖与自定义平台；密钥文件位置写在这里；各提供方的用量设置 `usage`（`max_usage`、`quota_wait`、`quota_wait_max_hours`，Anthropic 订阅也写在这里） |
@@ -450,6 +457,7 @@ HUD 新建的 Codex 会话各用自己的工作区和线程，项目 player 登�
 | `configs\local.hud-window.json`、`configs\local.hud-font.json` | 否 | HUD 窗口的位置、大小、置顶选择与字号（自动保存） |
 | `.env` | 否 | `CLAUDE_CODE_OAUTH_TOKEN` |
 | `configs\local.deploy.json` | 否 | 部署向导的回答 |
+| `configs\local.container.json` | 否 | 容器显卡：`gpu_agents` 列出用宿主 NVIDIA 显卡的智能体标签（见 4.5 节第 6 步；这些智能体的 Bash 不在沙箱里） |
 | `configs\local.console.json` | 否 | 控制台记住的游戏位置、各模式的知识库阅读权限；`machine`：本机设置（运行方式、端口、录像与声音、HUD 服务与窗口、自写程序最多用几个 CPU 核 `agent_cpus`）；`last`：没固定在配置里的本次运行设置（上次填写的）与直播、录屏的选择。都是所有配置共用（见 [USAGE.md](USAGE.md) 4.14） |
 | `orchestrator\tuning.py` | 是 | 可调参数的名称、默认值与范围（规划回放的比例、倍速与每轮最长时长、思考语句提前量、解说提醒间隔等）；按运行修改用 `--tune` 或控制台，不用改这个文件 |
 | `orchestrator\config.py`（`RunConfig`） | 是 | 其余默认值，例如镜像名 `celeste-agent:0.1` |
@@ -463,10 +471,11 @@ HUD 新建的 Codex 会话各用自己的工作区和线程，项目 player 登�
 | 47780 | 主控：游戏工具服务（MCP）与 `/gate` | 容器里的 Claude Code（经 `host.docker.internal`）、`tools\game_tool.py` |
 | 127.0.0.1:47790 | 主控：HUD 页面与数据 | HUD 窗口、OBS 浏览器源、浏览器 |
 | 127.0.0.1:47792 | `orchestrator.preparation` 默认启动的 HUD 服务 | 准备原生 GPT 会话时的 HUD |
+| 127.0.0.1:47784 / 47786 / 47781 | 第二条控制线：AI 副本的桥接、录制时钟，以及它那条线的游戏工具服务 | 同上；只在把副本放到第二条线后使用，见 [两条控制线](两条控制线.md) |
 
 另外，桥接与主控、OBS 插件之间还用本机共享内存交换 MOD 形式 HUD 的图片（`Local\CelesteAIHud-<桥接端口>`）与录像声音（`Local\CelesteAIRecordAudio-47776`）。原生 GPT 的 Codex app-server 由主控通过容器 stdio 启动；App Server 不开放监听端口，工具钩子复用主控的门禁端口。
 
-容器的出站防火墙（`agent-container\init-firewall.sh`，容器启动时生效）只放行：所用模型平台的域名（Anthropic 平台放行 Anthropic 官方域名；第三方平台只放行它自己的域名，不放行 Anthropic）、宿主机上主控的端口、平台配置里的宿主机端口；其余一律拒绝，DNS 也封掉。智能体用 Bash 运行的程序在零网络的沙箱（bubblewrap）里，连模型平台也连不上，环境里也没有令牌与密钥。Claude Code 以受限模式启动，文件工具只能访问工作区与知识库；联网工具在托管配置里被拒绝；不允许后台任务。原生 GPT 的 App Server 和原生编程工具也在容器内，使用相同主控门禁和单命令时长限制；工作区程序没有调用次数额度，模拟硬预算仅由主控预测入口核验；Codex 托管权限与共享程序沙箱阻止程序读取登录缓存或联网。改了 `agent-container\` 之后要重新构建镜像，主控发现镜像或平台设置变了会自动重建容器（工作区与会话数据卷保留）。
+容器的出站防火墙（`agent-container\init-firewall.sh`，容器启动时生效）只放行：所用模型平台的域名（Anthropic 平台放行 Anthropic 官方域名；第三方平台只放行它自己的域名，不放行 Anthropic）、宿主机上主控的端口、平台配置里的宿主机端口；其余一律拒绝，DNS 也封掉。智能体用 Bash 运行的程序在零网络的沙箱（bubblewrap）里，连模型平台也连不上，环境里也没有令牌与密钥。（例外：本机设置开了容器显卡的智能体，Bash 不在沙箱里，见 4.5 节第 6 步。）Claude Code 以受限模式启动，文件工具只能访问工作区与知识库；联网工具在托管配置里被拒绝；不允许后台任务。原生 GPT 的 App Server 和原生编程工具也在容器内，使用相同主控门禁和单命令时长限制；工作区程序没有调用次数额度，模拟硬预算仅由主控预测入口核验；Codex 托管权限与共享程序沙箱阻止程序读取登录缓存或联网。改了 `agent-container\` 之后要重新构建镜像，主控发现镜像或平台设置变了会自动重建容器（工作区与会话数据卷保留）。
 
 ## 9. 接入其他平台的模型
 

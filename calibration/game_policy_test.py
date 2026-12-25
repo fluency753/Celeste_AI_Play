@@ -82,9 +82,10 @@ class AdapterPolicyTests(unittest.IsolatedAsyncioTestCase):
                     runner = ClaudeRunner(cfg, root, session, metrics, 'fixture', chat_only=True)
                     runner._validate_effort = AsyncMock(return_value=None)
                 else:
+                    from calibration.model_catalog_test import model as catalog_model
                     runner = CodexRunner(cfg, root, None, metrics, 'fixture', chat_only=True)
-                    catalog = {'models': [{'id': model, 'efforts': ['high', 'xhigh', 'max']}]}
-                    cleanup.enter_context(patch('orchestrator.model_catalog.load_models', return_value=catalog))
+                    runner.rpc.request = AsyncMock(return_value={'data': [catalog_model(model,
+                        supportedReasoningEfforts=[{'reasoningEffort': value} for value in ('high', 'xhigh', 'max')])]})
                 cleanup.callback(runner.close_events)
                 runner.turn_active, runner.turn_id = True, 'turn'
                 async def request():

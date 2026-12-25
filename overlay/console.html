@@ -61,6 +61,13 @@
   .light.frozen i { background: var(--blue); } .light.off i { background: #4A5170; }
   .light .detail { color: var(--muted); }
   .header-actions { display: flex; gap: 8px; }
+  /* 两条控制线：同时开着两个游戏时出现，选中的线决定状态灯、当前运行与控制发给谁 */
+  .line-bar { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; padding: 10px 0; }
+  .line-bar button { display: inline-flex; align-items: center; gap: 7px; padding: 4px 11px 4px 9px; border-radius: 999px; cursor: pointer;
+                     background: transparent; border: 1px solid var(--line-strong); color: var(--muted); font-size: 13px; white-space: nowrap; }
+  .line-bar button i { width: 8px; height: 8px; border-radius: 50%; background: #4A5170; flex: none; }
+  .line-bar button.busy i { background: var(--red); }
+  .line-bar button[aria-pressed="true"] { color: var(--text); border-color: var(--red); background: rgba(224, 71, 91, 0.16); }
 
   /* 冻结提示条：游戏被接管、没有主控在运行时出现 */
   .banner { margin: 14px 22px 0; padding: 12px 16px; border-radius: var(--radius); display: flex; gap: 14px; align-items: center; flex-wrap: wrap;
@@ -193,7 +200,7 @@
   .run-head .who { font-size: 17px; font-weight: 700; }
   .status-dot { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
   .status-dot i { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
-  .run-head .where { margin-left: auto; font-weight: 700; }
+  .run-head .where { margin-left: auto; max-width: 100%; min-width: 0; overflow-wrap: anywhere; font-weight: 700; }
   .run-head .where small { color: var(--muted); font-weight: 400; margin-left: 4px; }
   .clock { font: 600 44px/1.05 "Barlow Semi Condensed", "Bahnschrift SemiCondensed", "Bahnschrift", sans-serif; font-variant-numeric: tabular-nums; margin: 6px 0 2px; }
   .clock small { font-size: 0.6em; color: #C9D0DE; }
@@ -403,6 +410,7 @@
     <button class="tab" role="tab" type="button" data-page="prompts" aria-selected="false">提示词</button>
     <button class="tab" role="tab" type="button" data-page="about" aria-selected="false">关于</button>
   </nav>
+  <div class="line-bar" id="lineBar" role="group" aria-label="控制线" hidden></div>
   <div class="lights" role="status" aria-live="polite">
     <span class="light off" id="lightGame"><i></i>游戏 <span class="detail" id="gameDetail">未连接</span></span>
     <span class="light off" id="lightObs"><i></i>OBS <span class="detail" id="obsDetail">—</span></span>
@@ -623,6 +631,7 @@
         </div>
         <label class="field" style="margin-top:8px">视频编码参数<input type="text" id="videoArgs" placeholder="默认见 configs/recording.json，例如 -c:v h264_nvenc -preset p5"></label>
         <label class="field" style="margin-top:8px">阻塞／错误回调命令<input type="text" id="pauseCallbackCommand" maxlength="4000" placeholder="留空关闭；在本机后台执行，事件 JSON 路径由 CELESTE_PAUSE_EVENT_FILE 提供"></label>
+        <label class="field" style="margin-top:8px">试玩结束回调命令<input type="text" id="finishCallbackCommand" maxlength="4000" placeholder="留空关闭；在本机后台执行，事件 JSON 路径由 CELESTE_FINISH_EVENT_FILE 提供"></label>
         <div class="hint">用于新开游玩与控制台续跑（留空即关闭）；正在进行的试玩不受影响。</div>
 
         <div class="group-title">HUD</div>
@@ -703,9 +712,6 @@
       </div>
       <p class="hint" id="controlStatus"></p>
       <details class="more" style="margin-top:14px" id="mapTaskBox" hidden open>
-        <summary>运行时地图任务</summary>
-        <p class="hint" id="mapTaskProgress"></p>
-        <div id="mapTaskRequests"></div>
       </details>
       <details class="more" style="margin-top:14px" id="planBox" hidden>
         <summary>要通关的范围 <span class="aside" id="planSummary"></span></summary>
@@ -770,6 +776,18 @@
         <button class="btn" type="button" id="launchInstance" hidden title="启动 AI 专用副本（Steam 没开时先静默启动 Steam）">启动 AI 副本</button>
         <span class="note" id="instanceNote" hidden></span>
       </div>
+      <details class="more" id="secondLine" style="margin-top:12px;margin-bottom:0">
+        <summary>第二条控制线（AI 副本与个人游戏上的试玩同时跑）</summary>
+        <p class="hint" id="secondLineNote">没有启用。把一个 AI 专用副本放到第二条线后，它的常驻核心改用另一组端口（桥接 47784、时钟 47786、游戏工具 47781），
+          可以和上面这个游戏上的试玩同时跑；第二条线不录像。换线时这个副本的游戏要先退出。</p>
+        <label class="field">AI 专用副本目录
+          <input type="text" id="secondLineDir" spellcheck="false" placeholder="例如 D:\Celeste_AI_Play\local\instances\main"></label>
+        <div class="launch" style="margin-top:8px">
+          <button class="btn" type="button" id="assignSecondLine">放到第二条线</button>
+          <button class="btn" type="button" id="clearSecondLine" hidden>放回第一条线</button>
+          <button class="btn" type="button" id="launchSecondLine" hidden>启动第二条线的副本</button>
+        </div>
+      </details>
     </section>
 
     <section class="pane" aria-labelledby="saveTitle">
@@ -1110,6 +1128,7 @@
 
 <div class="toast" id="toast" role="status" hidden></div>
 
+<script src="map_task_controls.js"></script>
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
@@ -1117,7 +1136,7 @@ const STATUS = {
   starting: ["等待", "var(--muted)"], studying: ["读知识库", "#7AA2F7"], thinking: ["思考中", "var(--gold)"],
   tool: ["运行工具", "#9D8CF2"], compacting: ["压缩上下文", "var(--gold)"], executing: ["执行中", "var(--green)"],
   auto: ["自动推进", "var(--muted)"], retrying: ["自动重试", "var(--warn)"], replaying: ["规划回放", "var(--gold)"],
-  quota_wait: ["等待额度重置", "var(--muted)"], net_wait: ["模型连接中断，等待重试", "var(--warn)"], model_wait: ["模型被换，正在换回", "var(--warn)"], paused: ["已暂停", "var(--blue)"], done: ["已完成", "var(--muted)"],
+  quota_wait: ["等待额度重置", "var(--muted)"], net_wait: ["模型连接中断，等待重试", "var(--warn)"], model_wait: ["模型被换，正在换回", "var(--warn)"], map_wait: ["等待批准地图申请", "var(--blue)"], paused: ["已暂停", "var(--blue)"], done: ["已完成", "var(--muted)"],
   stopped: ["已结束", "var(--muted)"],
 };
 const EXPLORE_KEYS = ["explore_program_s", "explore_program_runs"];   // 时长单独显示；旧次数键仅为隐藏配置兼容
@@ -1126,7 +1145,69 @@ const ui = { options: null, segOff: {}, status: null, control: null, controlRun:
              chapters: [0], sides: [], mode: "explore", map: "celeste", hudTouched: false, previewTimer: 0, previewOk: false, lastFeed: "",
              tune: {}, kb: {}, kbFile: null, kbView: "edit", page: "run", aboutLoaded: false,
              profiles: null, profileBaseline: null, profileDirty: false, settingsLoading: true, settingsError: null,
-             modelsLoading: false, leaving: false };
+             modelsLoading: false, leaving: false, line: 47774, lineRevision: 0, savesRevision: 0, savesReady: false, lineSaves: {}, lineDrafts: {}, launchShown: new Set(), launchDismissed: new Set() };
+
+// ---------------------------------------------------------------- 控制线（orchestrator/lines.py）
+// 第一条线（桥接 47774）的请求不带参数，与只有一个游戏时完全一样；选中第二条线时，状态、当前运行与控制都带上 line。
+const FIRST_LINE = 47774;
+function lineQuery(prefix = "?") { return ui.line === FIRST_LINE ? "" : `${prefix}line=${ui.line}`; }
+function linesList() { return (ui.status && ui.status.lines) || []; }
+function anyRunning() { return running() || linesList().some(l => l.running); }
+function renderLineBar() {
+  const bar = $("lineBar"), rows = linesList();
+  if (ui.line !== FIRST_LINE && !rows.some(l => l.bridge_port === ui.line)) {
+    selectLine(FIRST_LINE);
+    return;
+  }
+  bar.hidden = rows.length < 2;
+  if (bar.hidden) { bar.replaceChildren(); return; }
+  bar.replaceChildren(...rows.map(l => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = l.running ? "busy" : "";
+    b.setAttribute("aria-pressed", String(l.bridge_port === ui.line));
+    b.title = `${l.label}：桥接 ${l.bridge_port}、游戏工具 ${l.mcp_port}` + (l.game_dir ? `，游戏 ${l.game_dir}` : "");
+    b.append(document.createElement("i"), `${l.label} · ${l.running ? `运行中${l.agent ? " · " + l.agent : ""}` : "空闲"}`);
+    b.disabled = !ui.options;
+    b.addEventListener("click", () => selectLine(l.bridge_port));
+    return b;
+  }));
+}
+async function selectLine(port, reload = false) {
+  if (port === ui.line && !reload) return;
+  if (ui.savesReady && port !== ui.line) ui.lineSaves[ui.line] = $("save").value;      // 两个游戏的存档各是各的：切回来时还是这条线原来选的那个
+  ui.lineDrafts[ui.line] = $("message").value;  // 写到一半的话留在原来那条线，免得发给另一条
+  $("message").value = ui.lineDrafts[port] || "";
+  const revision = ++ui.lineRevision;
+  clearRunConfirmations();
+  ui.status = {lines: linesList()};
+  $("launchBanner").hidden = true;
+  for (const id of ["Game", "Run", "Obs"]) {
+    $("light" + id).className = "light off";
+    $(id.toLowerCase() + "Detail").textContent = "—";
+  }
+  $("sumSave").textContent = "—";
+  $("command").textContent = "";
+  ui.line = port; ui.control = null; ui.controlRun = null; ui.hud = null; ui.lastFeed = "";
+  ui.savesReady = ui.previewOk = false;
+  ++commandPreviewRequest;
+  $("save").replaceChildren();
+  $("saveNote").textContent = "正在读取此控制线的存档…";
+  $("frozenBanner").hidden = true;
+  $("resumeLatest").hidden = true;
+  $("resumeLatest").dataset.run = "";
+  renderMapTask({});
+  updateStartButton();
+  if (ui.taskMaps) {                            // 目录是从原来那个游戏里读的，两个游戏装的图可能不同
+    ui.taskMaps = null; $("mapTaskMap").replaceChildren();
+    $("mapCatalogNote").textContent = "换了控制线，请重新读取这个游戏的地图。";
+  }
+  renderLineBar();
+  await refreshStatus();
+  if (revision !== ui.lineRevision) return;
+  await refreshRun();
+  if (revision === ui.lineRevision) await refreshSaves(ui.lineSaves[port]);
+}
 
 async function getJSON(path) {
   const res = await fetch(path, { cache: "no-store" });
@@ -1259,6 +1340,8 @@ function markdown(src, base = "") {
 
 async function loadOptions() {
   const o = ui.options = await getJSON("/api/console/options");
+  ui.savesReady = !o.saves_error;
+  renderLineBar();
   if (o.execution_environments) {
     $("runMode").replaceChildren(...o.execution_environments.map(env => new Option(env.label, env.id)));
   }
@@ -1322,8 +1405,8 @@ async function loadOptions() {
   schedulePreview();
 }
 
-function fillSaves() {
-  const o = ui.options, sel = $("save"), previous = sel.value;
+function fillSaves(selected) {
+  const o = ui.options, sel = $("save"), previous = selected || sel.value;
   const opts = (o.saves || []).map(s => new Option(`${s.name}（槽位 ${s.slot}）`, `slot:${s.slot}`));
   opts.push(new Option("新建存档…", "new"));
   sel.replaceChildren(...opts);
@@ -1334,15 +1417,29 @@ function fillSaves() {
   onSaveChange();
 }
 
-async function refreshSaves() {
-  const button = $("refreshSaves");
+async function refreshSaves(selected) {
+  const button = $("refreshSaves"), line = ui.line, revision = ++ui.savesRevision;
+  const selectedRevision = ui.lineRevision;
+  const current = () => revision === ui.savesRevision && selectedRevision === ui.lineRevision && line === ui.line;
+  ui.savesReady = ui.previewOk = false;
+  ++commandPreviewRequest;
+  updateStartButton();
   button.disabled = true;
   try {
-    const o = await getJSON("/api/console/options");
+    const o = await getJSON("/api/console/options" + lineQuery());
+    if (!current()) return;
+    ui.savesReady = !o.saves_error;
     ui.options.saves = o.saves; ui.options.saves_error = o.saves_error; ui.options.game = o.game;
-    fillSaves(); fillGameDir(); schedulePreview();
-  } catch (e) { toast("读取存档列表失败：" + e.message, true); }
-  finally { button.disabled = false; }
+    ui.options.save_game_dir = o.save_game_dir;
+    fillSaves(selected); fillGameDir(); schedulePreview();
+  } catch (e) {
+    if (current()) {
+      $("sumSave").textContent = "读取存档失败";
+      $("command").textContent = "";
+      $("saveNote").textContent = "读取存档列表失败，请刷新后再开始。";
+      toast("读取存档列表失败：" + e.message, true);
+    }
+  } finally { if (revision === ui.savesRevision) button.disabled = false; }
 }
 
 function fillMaps() {
@@ -1374,6 +1471,43 @@ function fillGameDir() {
     `AI 专用副本「${instance.name}」：独立存档与 Mod，窗口标题「${instance.window_title}」，OBS 只录这个窗口；个人的《蔚蓝》可以同时玩（个人游戏里请停用 AI 模组）。`;
 }
 
+function renderSecondLine() {
+  const row = linesList().find(l => l.number === 2);
+  const configured = !!(row && row.game_dir);
+  if (configured && document.activeElement !== $("secondLineDir") && !$("secondLineDir").value) $("secondLineDir").value = row.game_dir;
+  $("clearSecondLine").hidden = !configured;
+  $("launchSecondLine").hidden = !configured;
+  $("secondLineNote").textContent = configured
+    ? `第二条线：${row.game_dir}（桥接 ${row.bridge_port}、游戏工具 ${row.mcp_port}，不录像）。顶部的控制线按钮切换查看和控制哪一条。`
+    : "没有启用。把一个 AI 专用副本放到第二条线后，它的常驻核心改用另一组端口（桥接 47784、时钟 47786、游戏工具 47781），"
+      + "可以和上面这个游戏上的试玩同时跑；第二条线不录像。换线时这个副本的游戏要先退出。";
+}
+async function gameSourceChanged(port) {
+  delete ui.lineSaves[port];
+  if (ui.line === port) await selectLine(port, true);
+}
+
+async function assignLine(line) {
+  const dir = $("secondLineDir").value.trim();
+  if (!dir) { toast("先填 AI 专用副本的目录。", true); return; }
+  try {
+    const result = await postJSON("/api/console/lines/assign", { dir, line });
+    if (ui.status) ui.status.lines = result.lines;
+    if (line === 1) { $("secondLineDir").value = ""; if (ui.line !== FIRST_LINE) await selectLine(FIRST_LINE); }
+    await gameSourceChanged(47784);
+    renderLineBar(); renderSecondLine();
+    toast(line === 2 ? `已放到第二条线：${result.dir}（下次启动这个副本时生效）` : `已放回第一条线：${result.dir}`);
+  } catch (e) { toast(e.message, true); }
+}
+async function launchSecondLine() {
+  $("launchSecondLine").disabled = true;
+  try {
+    const result = await postJSON("/api/console/instance/launch", { line: 47784 });
+    toast(result.started ? "正在启动第二条线的副本（需要时先启动 Steam）…" : "第二条线的副本已经在运行。");
+  } catch (e) { toast(e.message, true); }
+  finally { setTimeout(() => { $("launchSecondLine").disabled = false; }, 5000); }
+}
+
 async function createInstance() {
   if (!confirm("从现在的游戏位置复制一份只给 AI 用的游戏（约 2～3 GB，不复制原游戏的 Mods 和存档），并把游戏位置改成它？")) return;
   $("createInstance").disabled = true;
@@ -1381,8 +1515,7 @@ async function createInstance() {
   try {
     const result = await postJSON("/api/console/instance/create", {});
     ui.options.prefs = result.prefs;
-    ui.options.game = await getJSON("/api/console/options").then(o => o.game);
-    fillGameDir();
+    await gameSourceChanged(FIRST_LINE);
     toast(result.missing_mods && result.missing_mods.length
       ? `副本已创建：${result.dir}。源安装里没有 AI 模组，请运行 deploy_bridge.ps1 -CelesteDir 副本目录`
       : `副本已创建：${result.dir}`);
@@ -1403,7 +1536,7 @@ async function saveGameDir() {
   try {
     ui.options.prefs = await postJSON("/api/console/prefs", { celeste_dir: $("celesteDir").value.trim() });
     toast($("celesteDir").value.trim() ? "已记住游戏位置。" : "已清除，改为自动查找。");
-    await refreshSaves();
+    await gameSourceChanged(FIRST_LINE);
   } catch (e) { toast(e.message, true); }
 }
 
@@ -1794,23 +1927,23 @@ function readMapTask() {
 }
 
 async function loadMapTaskCatalog() {
-  const button = $("loadMapCatalog");
+  const button = $("loadMapCatalog"), line = ui.line, revision = ui.lineRevision;
   const select = $("mapTaskMap");
   const note = $("mapCatalogNote");
+  const second = line !== FIRST_LINE ? linesList().find(l => l.bridge_port === line) : null;
   button.disabled = true;
   try {
-    const catalog = await postJSON("/api/console/campaign-catalog", {
-      bridge_port: Number($("bridgePort").value || 47774),
-      mcp_port: Number($("mcpPort").value || 47780),
-    });
+    // 第一条线的端口可以在高级设置里改；第二条线用它自己的一组
+    const catalog = await postJSON("/api/console/campaign-catalog", second
+      ? { bridge_port: second.bridge_port, mcp_port: second.mcp_port }
+      : { bridge_port: Number($("bridgePort").value || 47774), mcp_port: Number($("mcpPort").value || 47780) });
+    if (revision !== ui.lineRevision) return;
     ui.taskMaps = catalog.maps;
-    select.replaceChildren(...ui.taskMaps.map((row, index) => new Option(
-      [row.lobby_name || row.level_set, row.name_zh || row.name || row.sid, row.side_label || row.side,
-       row.lobby_role === "heart_side" ? "Heart Side" : "", row.sid].filter(Boolean).join(" · "), index)));
+    select.replaceChildren(...mapTaskOptions(ui.taskMaps));
     note.textContent = "已读取 " + ui.taskMaps.length + " 个地图入口";
     updateSummary();
   } catch (e) {
-    note.textContent = e.message;
+    if (revision === ui.lineRevision) note.textContent = e.message;
   } finally {
     button.disabled = false;
   }
@@ -1829,13 +1962,7 @@ function editMapTask(action) {
       if (!task.start) throw new Error("请先指定跨图起点");
       task.campaign = row.collab ? { kind: "collab", id: row.collab } : { kind: "level_set", id: row.level_set };
     } else {
-      const kind = $("mapTaskKind").value;
-      const goal = { kind, map };
-      if (kind === "room") {
-        goal.room = $("mapTaskRoom").value.trim();
-        if (!goal.room) throw new Error("请填写实际房间名");
-      }
-      task.goals.push(goal);
+      task.goals.push(mapTaskGoal(row, $("mapTaskKind").value, $("mapTaskRoom").value));
     }
     $("mapTask").value = JSON.stringify(task, null, 2);
     note.textContent = "";
@@ -1846,32 +1973,20 @@ function editMapTask(action) {
   }
 }
 
-function renderMapTask(task) {
-  $("mapTaskBox").hidden = !task;
-  if (!task) return;
-  const state = task.completed ? "已达成" : task.unverifiable ? "无法自动核验 lobby 完成"
-    : task.started ? "目标 " + Math.min(task.index + 1, task.total) + " / " + task.total : "等待进入起点";
-  $("mapTaskProgress").textContent = state + " · " + (task.name || task.goal.map.sid) + " · " + task.goal.kind;
-  const list = $("mapTaskRequests");
-  const signature = JSON.stringify(task.requests);
-  if (list.dataset.requests === signature) return;
-  list.dataset.requests = signature;
-  list.replaceChildren(...task.requests.map(request => {
-    const row = document.createElement("div");
-    row.className = "controls";
-    const label = document.createElement("span");
-    label.textContent = request.name + " · " + request.map.sid + " · mode " + request.map.mode + " · " + request.reason;
-    row.append(label);
-    for (const approve of [true, false]) {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "btn small";
-      button.textContent = approve ? "批准" : "拒绝";
-      button.addEventListener("click", () => sendControl("map_task_entry", JSON.stringify({ id: request.id, approve })));
-      row.append(button);
-    }
-    return row;
-  }));
+let mapControls;
+function renderMapTask(c) {
+  if (!mapControls && c.chapter_plan?.map_task) {
+    mapControls = createMapTaskControls({
+      readCatalog: () => getJSON("/api/control/map-catalog" + lineQuery()),
+      submit: (run, kind, text) => {
+        if (run !== ui.controlRun) throw Error("当前运行已变化，请刷新后重试");
+        return postJSON("/api/control", { run, kind, text, line: ui.line, chat_only: false });
+      },
+      changed: refreshRun,
+      report: toast,
+    });
+  }
+  mapControls?.update(ui.controlRun, c, !c.private_hud_control);
 }
 
 function formOptions() {
@@ -1915,6 +2030,7 @@ function formOptions() {
     hud_port: withDefault("hudPort", "hud_port"), ffmpeg: $("ffmpeg").value.trim(),
     record_video_args: $("videoArgs").value.trim(), audio_offset_ms: numberOrNull("audioOffset"),
     pause_callback_command: $("pauseCallbackCommand").value.trim(),
+    finish_callback_command: $("finishCallbackCommand").value.trim(),
     recording_mode: $("recordingMode").value, freeze_chapter_select: $("freezeChapterSelect").checked,
     freeze_file_select: $("freezeFileSelect").checked, freeze_main_menu: $("freezeMainMenu").checked,
     tune, kb_deny: kbDeny(ui.mode), kb_allow: ui.mode === "explore" ? kbAllow(ui.mode) : [],
@@ -1941,7 +2057,7 @@ async function preview(request) {
   if (!ui.options) return;
   const el = $("command");
   try {
-    const result = await postJSON("/api/console/preview", { options: formOptions() });
+    const result = await postJSON("/api/console/preview", { options: formOptions(), line: ui.line, save_game_dir: ui.options.save_game_dir });
     if (request !== commandPreviewRequest) return;
     el.textContent = result.command; el.classList.remove("invalid"); ui.previewOk = true;
   } catch (e) {
@@ -1953,27 +2069,33 @@ async function preview(request) {
 function running() { return !!(ui.status && ui.status.orchestrator && ui.status.orchestrator.running); }
 function updateStartButton() {
   const busy = running();
-  $("start").disabled = !ui.previewOk || busy;
+  $("start").disabled = !ui.savesReady || !ui.previewOk || busy || !!ui.launching;
+  const second = ui.line !== FIRST_LINE ? linesList().find(l => l.bridge_port === ui.line) : null;
   $("startNote").textContent = busy ? "已有主控在运行：等它结束、或在中间一栏停止 / 中断后再开新的运行。"
+    : second ? `在第二条线上开跑：游戏是 ${second.game_dir || "（未指定副本）"}，不录像；存档按这个副本里的。`
     : "开始后主控在后台启动：检查游戏与 OBS、进入存档，然后交给智能体。";
-  $("kbSave").title = busy ? "有主控在运行时不能保存" : "";
+  $("kbSave").title = anyRunning() ? "有主控在运行时不能保存" : "";
   if (ui.promptFile) updatePromptButtons();
 }
 
 async function startRun(event) {
   event.preventDefault();
-  if (!ui.previewOk || running()) return;
+  if (!ui.savesReady || !ui.previewOk || running() || ui.launching) return;
+  const line = ui.lineRevision, preview = commandPreviewRequest;
+  ui.launching = true;
   $("start").disabled = true;
   try {
     await flushUsageSaves();
     await saveLast().catch(() => null);          // 开跑前先记下这次填写的
-    await postJSON("/api/console/start", { options: formOptions() });
+    if (line !== ui.lineRevision || preview !== commandPreviewRequest ||
+        !ui.savesReady || !ui.previewOk || running()) throw Error("开跑设置已变化，请核对后再开始");
+    await postJSON("/api/console/start", { options: formOptions(), line: ui.line, save_game_dir: ui.options.save_game_dir });
     toast("已启动主控：正在检查游戏与 OBS、进入存档。");
     $("launchBanner").hidden = true;
     await refreshStatus();
   } catch (e) {
-    toast(e.message, true); updateStartButton();
-  }
+    toast(e.message, true);
+  } finally { ui.launching = false; updateStartButton(); }
 }
 
 // ---------------------------------------------------------------- 配置（顶部的配置栏；后端 orchestrator/profiles.py）
@@ -2124,7 +2246,8 @@ const MACHINE_FIELDS = [["runtime", "runMode", "select"], ["bridge_port", "bridg
   ["record_video_args", "videoArgs", "text"], ["audio_offset_ms", "audioOffset", "number"], ["recording_mode", "recordingMode", "select"],
   ["freeze_chapter_select", "freezeChapterSelect", "check"], ["freeze_file_select", "freezeFileSelect", "check"],
   ["freeze_main_menu", "freezeMainMenu", "check"], ["keep_obs_open", "keepObs", "check"], ["continuous_music", "continuousMusic", "check"],
-  ["agent_cpus", "agentCpus", "number"], ["pause_callback_command", "pauseCallbackCommand", "text"]];
+  ["agent_cpus", "agentCpus", "number"], ["pause_callback_command", "pauseCallbackCommand", "text"],
+  ["finish_callback_command", "finishCallbackCommand", "text"]];
 const MACHINE_TUNE_KEYS = ["agent_cpus"];            // 可调参数里属于本机的：开跑时写成 --tune
 const CLAUDE_ONLY_TUNES = ["thought_max_hanzi", "thought_temp_max_hanzi"];
 const USAGE_KEYS = ["max_usage", "quota_wait", "quota_wait_max_hours"];
@@ -2372,8 +2495,37 @@ async function deleteProfile() {
 
 // ---------------------------------------------------------------- 状态灯、冻结提示与运行记录
 
+// 这条控制线上启动失败或异常退出的说明；没有，或者点过“知道了”时返回 null。每条线只显示自己的
+function launchProblem(orch) {
+  const open = key => !ui.launchDismissed.has(key);
+  if (orch.ownership_error && open(orch.ownership_run)) return { key: orch.ownership_run, text: orch.ownership_error, log: "" };
+  if (orch.failed && orch.launched_wall && open(orch.launched_wall)
+      && (ui.launchShown.has(orch.launched_wall) || Date.now() / 1000 - orch.launched_wall < 3600))
+    return { key: orch.launched_wall, log: orch.log_tail || "",
+             text: `主控没能完成这次运行就退出了（退出码 ${orch.host_exit_code ?? "—"}），没有写出运行总结。最后几行输出：` };
+  if (orch.crash && open(orch.crash.run))
+    return { key: orch.crash.run, log: orch.crash.log_tail || "",
+             text: (orch.crash.cause
+                 ? `${orch.crash.cause}，主控随后因异常结束：${orch.crash.error}。需要重新启动游戏后续跑；运行总结已写出`
+                 : `主控在运行中因异常退出：${orch.crash.error}。运行总结已写出`)
+               + (orch.crash.error_file ? `，完整异常链见 ${orch.crash.error_file}` : "") + "。运行记录 controller.log 的最后几行：" };
+  return null;
+}
+
 async function refreshStatus() {
-  try { ui.status = await getJSON("/api/console/status"); } catch (e) { return; }
+  const line = ui.line, revision = ui.lineRevision;
+  let status;
+  try { status = await getJSON("/api/console/status" + lineQuery()); } catch (e) { return; }
+  if (revision !== ui.lineRevision) return;          // 等回复的时候换了控制线：这是另一条线的状态
+  const previousGame = linesList().find(row => row.bridge_port === line);
+  ui.status = status;
+  const currentGame = linesList().find(row => row.bridge_port === line);
+  if (previousGame && currentGame && currentGame.game_dir !== previousGame.game_dir) {
+    return gameSourceChanged(line);
+  }
+  renderLineBar();
+  if (revision !== ui.lineRevision) return;
+  renderSecondLine();
   const s = ui.status, g = s.game || {}, orch = s.orchestrator || {};
   const light = (id, cls, detailId, text) => { $(id).className = "light " + cls; $(detailId).textContent = text; };
   if (!g.running) light("lightGame", "off", "gameDetail", "未运行");
@@ -2388,36 +2540,27 @@ async function refreshStatus() {
   light("lightRun", orch.running ? "active" : "off", "runDetail", orch.running ? `运行中 · ${runName || "启动中"}` : "空闲");
   const frozen = g.running && g.active && !orch.running;
   $("frozenBanner").hidden = !frozen;
-  const resumable = ui.runs.find(r => r.resumable && !r.parked);
+  const releaseTarget = s.release_target || {};
+  const resumable = ui.runs.find(r => r.resumable && !r.parked && r.dir === releaseTarget.run);
   $("resumeLatest").hidden = !resumable;
+  $("resumeLatest").dataset.run = resumable?.dir || "";
   if (frozen) $("frozenText").textContent = resumable
     ? `游戏冻结在 ${resumable.agent} 停下的地方（章节计时不走）。可以续跑这次运行，或交还控制让游戏恢复正常。`
-    : "游戏被接管、停在当前帧（章节计时不走），没有主控在运行。不续跑时交还控制，游戏恢复正常运行。";
-  if (orch.ownership_error && ui.dismissedLaunch !== orch.ownership_run) {
-    $('launchText').textContent = orch.ownership_error;
-    $('launchLog').textContent = '';
-    ui.launchKey = orch.ownership_run;
-    $('launchBanner').hidden = false;
-  } else if (orch.failed && orch.launched_wall && ui.dismissedLaunch !== orch.launched_wall
-      && Date.now() / 1000 - orch.launched_wall < 3600) {
-    $("launchBanner").hidden = false;
-    $("launchText").textContent = `主控没能完成这次运行就退出了（退出码 ${orch.host_exit_code ?? "—"}），没有写出运行总结。最后几行输出：`;
-    $("launchLog").textContent = orch.log_tail || "";
-    ui.launchKey = orch.launched_wall;
-  } else if (orch.crash && ui.dismissedLaunch !== orch.crash.run) {
-    $("launchBanner").hidden = false;
-    $("launchText").textContent = (orch.crash.cause
-        ? `${orch.crash.cause}，主控随后因异常结束：${orch.crash.error}。需要重新启动游戏后续跑；运行总结已写出`
-        : `主控在运行中因异常退出：${orch.crash.error}。运行总结已写出`)
-      + (orch.crash.error_file ? `，完整异常链见 ${orch.crash.error_file}` : "") + "。运行记录 controller.log 的最后几行：";
-    $("launchLog").textContent = orch.crash.log_tail || "";
-    ui.launchKey = orch.crash.run;
+    : releaseTarget.process_id
+      ? `游戏进程 ${releaseTarget.process_id} 停在当前帧。可以手动交还控制。`
+      : "游戏被接管、停在当前帧（章节计时不走），没有主控在运行。不续跑时交还控制，游戏恢复正常运行。";
+  const problem = launchProblem(orch);
+  $("launchBanner").hidden = !problem;
+  if (problem) {
+    $("launchText").textContent = problem.text; $("launchLog").textContent = problem.log;
+    ui.launchKey = problem.key; ui.launchShown.add(problem.key);
   }
   updateStartButton();
   updateKbSave();
 }
 
 async function refreshRuns() {
+  if (!ui.status) await refreshStatus();      // 要先知道哪几条线在跑，不然刚打开页面时正在跑的会显示成异常退出
   try { ui.runs = await getJSON("/api/console/runs"); } catch (e) { return; }
   const list = $("runs");
   list.replaceChildren(...ui.runs.map(r => {
@@ -2427,29 +2570,35 @@ async function refreshRuns() {
     title.textContent = `${r.agent} · ${when}`;
     const meta = document.createElement("span"); meta.className = "meta";
     const mode = r.mode === "explore" ? "探索" : "速通";
-    const current = running() && ui.status && ui.status.run && ui.status.run.dir === r.dir;
+    // 哪条线上正在跑的都算“进行中”，不只是现在看的这条线
+    const current = linesList().some(l => l.running && l.run === r.dir)
+                 || running() && ui.status && ui.status.run && ui.status.run.dir === r.dir;
+    // 续跑回到这次运行原来的那条控制线：那条线上有主控在运行时不能续跑
+    const lineBusy = (r.bridge_port ?? FIRST_LINE) === ui.line ? running()
+                   : linesList().some(l => l.bridge_port === r.bridge_port && l.running);
     const result = current ? "进行中" : !r.finished ? "没有总结（异常退出）" : r.completed ? "通关" : (r.stop_reason || "已结束");
-    meta.textContent = `${r.model || "—"} · ${mode}${r.live ? " + 直播" : ""} · 存档 ${r.save || "—"} · ${result}`
+    meta.textContent = (r.line === 2 ? "第二条线 · " : "") + `${r.model || "—"} · ${mode}${r.live ? " + 直播" : ""} · 存档 ${r.save || "—"} · ${result}`
       + (r.total_time_ticks ? ` · 章节计时 ${ticksText(r.total_time_ticks)}` : "") + (r.deaths != null ? ` · 死亡 ${r.deaths}` : "");
     const side = document.createElement("span"); side.className = "side";
     const tag = document.createElement("span"); tag.className = "tag";
-    if (r.completed) { tag.classList.add("ok"); tag.textContent = "通关"; }
+    if (current) { tag.textContent = r.recording_pending ? "正在录像" : "无录像"; }
+    else if (r.completed) { tag.classList.add("ok"); tag.textContent = "通关"; }
     else if (r.parked) { tag.textContent = r.resumable ? "已挂起 · 可续跑" : "挂起 · 待交还游戏"; }
     else if (r.resumable) { tag.classList.add("frozen"); tag.textContent = "游戏冻结中"; }
     else if (r.game_released === false) { tag.textContent = "停下时保持冻结"; }
     else tag.textContent = r.recording ? (r.pure ? "录像 + 纯享版" : "有录像") : "无录像";
-    if(r.recording_pending)tag.textContent += ' · 录像待续接／收尾';
+    if (r.recording_pending && !current) tag.textContent += " · 录像待续接／收尾";
     if(r.chapter_videos?.length)tag.textContent += ` · ${r.chapter_videos.length} 章视频`;
     side.appendChild(tag);
     if (r.resumable) {
       const b = document.createElement("button"); b.className = "btn small blue"; b.type = "button"; b.textContent = r.parked ? "恢复挂起试玩" : "续跑";
-      b.disabled = running();
+      b.disabled = lineBusy;
       b.addEventListener("click", () => resumeRun(r.dir));
       side.appendChild(b);
       if (r.recording_pending) {   // 原录像接不上（OBS 关了、独立音频停了）时用：放弃原录像，另起一段
         const n = document.createElement("button"); n.className = "btn small"; n.type = "button"; n.textContent = "另起录像续跑";
         n.title = "原录像接不上时（OBS 关了或崩溃、独立音频停了）放弃它，这次续跑另起一段录像";
-        n.disabled = running();
+        n.disabled = lineBusy;
         n.addEventListener("click", () => resumeRun(r.dir, true));
         side.appendChild(n);
       }
@@ -2463,18 +2612,19 @@ async function refreshRuns() {
 
 async function resumeRun(dir, newRecording = false) {
   try {
-    await postJSON("/api/console/resume", { run: dir || (ui.runs.find(r => r.resumable && !r.parked) || {}).dir, new_recording: newRecording });
+    if (!dir) throw Error("续跑目标已变化，请刷新后重试");
+    await postJSON("/api/console/resume", { run: dir, new_recording: newRecording });
     toast(newRecording ? "已启动续跑：放弃原录像，另起一段录像。" : "已启动续跑：接着原来的章节、统计与会话。");
     await refreshStatus();
   } catch (e) { toast(e.message, true); }
 }
 async function releaseGame() {
   try {
-    const r = await postJSON("/api/console/release", {});
+    const r = await postJSON("/api/console/release", { line: ui.line, target: (ui.status || {}).release_target });
     toast("已交还游戏控制，游戏恢复正常运行。" + (r && r.note ? r.note : ""), !!(r && r.note));
     await refreshStatus();
   }
-  catch (e) { toast(e.message, true); }
+  catch (e) { toast(e.message, true); await refreshStatus(); }
 }
 
 // ---------------------------------------------------------------- 当前运行：统计、控制与对话
@@ -2490,13 +2640,24 @@ function serverNow() { return Date.now() / 1000 + ((ui.clockSync && ui.clockSync
 async function refreshRun() {
   if (ui.runBusy) return;               // 上一次还没返回就跳过，免得并发请求乱序覆盖
   ui.runBusy = true;
+  const revision = ui.lineRevision, moved = () => revision !== ui.lineRevision;   // 等回复的时候换了控制线：丢掉，结束后按新的线重新读
   try {
     try {
       const t0 = Date.now() / 1000;
-      ui.hud = await getJSON("/hud/state");
+      const hud = await getJSON("/hud/state" + lineQuery());
+      if (moved()) return;
+      ui.hud = hud;
       syncClock(ui.hud && ui.hud.now, t0, Date.now() / 1000);
-    } catch (e) { ui.hud = null; }
-    try { const c = await getJSON("/api/control"); ui.control = c.control || {}; ui.controlRun = c.run; } catch (e) { ui.control = null; }
+    } catch (e) { if (moved()) return; ui.hud = null; }
+    try {
+      const query = new URLSearchParams(lineQuery());
+      if (mapControls?.pendingId()) query.set("map_action_id", mapControls.pendingId());
+      const c = await getJSON("/api/control" + (query.size ? "?" + query : ""));
+      if (moved()) return;
+      ui.control = c.control || {};
+      if (ui.controlRun !== c.run) clearRunConfirmations();
+      ui.controlRun = c.run;
+    } catch (e) { if (moved()) return; ui.control = null; }
     const m = ui.hud && ui.hud.metrics;
     const live = running() && m;
     $("runIdle").hidden = !!live; $("runLive").hidden = !live;
@@ -2504,7 +2665,10 @@ async function refreshRun() {
     renderControls();
     const current = currentChapterId();
     document.querySelectorAll("#route button").forEach((b, i) => b.classList.toggle("current", running() && current === i));
-  } finally { ui.runBusy = false; }
+  } finally {
+    ui.runBusy = false;
+    if (moved()) refreshRun();
+  }
 }
 
 // 思考、工具时间：metrics.json 只在事件时写入，两次写入之间按本页时钟（换算成主机时间）实时走表
@@ -2528,9 +2692,10 @@ function renderRun(m) {
   const [text, color] = (replaying && !["net_wait", "compacting"].includes(m.status)) ? STATUS.replaying : (STATUS[m.status] || [m.status || "—", "var(--muted)"]);
   $("runStatus").textContent = m.status === "studying" ? `${text} ${Math.round((m.kb_progress || 0) * 100)}%` : text;
   if (m.status === 'net_wait' && /at capacity|overloaded|modelCapacity/i.test(m.network_retry_reason || '')) $('runStatus').textContent = '模型容量不足，等待重试';
-  $('runStatus').title = m.network_retry_reason || '';
+  if (m.model_catalog_error && (m.activity_status || m.status) === 'paused') $('runStatus').textContent = '模型目录异常，已暂停';
+  $('runStatus').title = m.model_catalog_error || m.network_retry_reason || '';
   $("runDot").style.background = color;
-  const chapterName = chapterForSid(m.chapter)?.label || (m.chapter || "");
+  const chapterName = m.chapter_display_name || chapterForSid(m.chapter)?.label || (m.chapter || "");
   $("runWhere").replaceChildren(chapterDisplay(chapterName, m.chapter_side), Object.assign(document.createElement("small"), { textContent: m.room || "" }));
   const done = m.piece_done != null ? !!m.piece_done : (m.splits || []).some(s => s.chapter === m.chapter);
   const base = m.chapter_base || {};       // 按一局算，换图、换章不清零（与 HUD 相同）
@@ -2580,7 +2745,17 @@ function renderControls() {
     effort.dataset.levels = wanted;
   }
   if (document.activeElement !== effort) effort.value = c.effort_manual || "auto";
-  effort.disabled = !connected || !c.effort_control;
+  effort.disabled = !connected || !c.effort_control || !!c.model_catalog_error;
+  const effortAction = (c.actions || []).find(a => a.kind === 'effort');
+  const resumeAction = (c.actions || []).find(a => a.kind === 'resume');
+  effort.title = c.model_catalog_error || (effortAction?.status === 'error' ? effortAction.detail : '');
+  $('pauseToggle').title = resumeAction?.status === 'error' ? resumeAction.detail : (c.model_catalog_error || '');
+  const rejected = (c.actions || []).find(a => (a === effortAction || a === resumeAction) && a.status === 'error');
+  const rejectionKey = rejected && ui.controlRun + ':' + rejected.id;
+  if (connected && rejectionKey && $('pauseToggle').dataset.rejection !== rejectionKey) {
+    $('pauseToggle').dataset.rejection = rejectionKey;
+    toast(rejected.detail, true);
+  }
   const cut = $("liveCutscene");
   if (document.activeElement !== cut) cut.value = c.cutscene_mode || "auto";
   cut.disabled = !connected || !c.cutscene_control;
@@ -2614,7 +2789,7 @@ function renderControls() {
 
 // 运行中改之后要通关的范围（按段）：已完成（绿）、正在玩（金）与之前的段不能改，之后的段点选
 function renderPlan(c) {
-  renderMapTask(c.chapter_plan?.map_task);
+  renderMapTask(c);
   const plan = c.chapter_plan, box = $("planBox");
   box.hidden = !(c.chapters_control && plan && running());
   if (box.hidden) { ui.planDraft = null; return; }
@@ -2738,16 +2913,24 @@ function renderChapterPlan(c, plan) {
     changed ? `改为：${label(plan.current)}${names.length ? " → " + names.join(" → ") : "（通关后结束）"}` : "";
 }
 
-async function sendControl(kind, text = "") {
-  if (!ui.controlRun) return toast("还没有连上这次运行", true);
-  try { await postJSON("/api/control", { run: ui.controlRun, kind, text }); await refreshRun(); return true; }
+async function sendControl(kind, text = "", queued) {
+  const run = ui.controlRun;
+  if (!run) return toast("还没有连上这次运行", true);
+  try {
+    const action = await postJSON("/api/control", { run, kind, text, line: ui.line, chat_only: Boolean(ui.control?.chat_only) });
+    queued?.(action.id, run);
+    await refreshRun();
+    return true;
+  }
   catch (e) { toast(e.message, true); return false; }
 }
 
 async function refreshFeed() {
   if (!running() && ui.lastFeed) return;
+  const line = ui.line;
   let data;
-  try { data = await getJSON("/hud/history?limit=60"); } catch (e) { return; }
+  try { data = await getJSON("/hud/history?limit=60" + lineQuery("&")); } catch (e) { return; }
+  if (line !== ui.line) return;
   const items = data.items || [];
   const signature = JSON.stringify(items.map(i => [i.id, i.text, i.kind]));
   if (signature === ui.lastFeed) return;
@@ -2772,7 +2955,7 @@ async function sendMessage(event) {
   const text = $("message").value.trim();
   if (!text) return;
   $("send").disabled = true;
-  try { await postJSON("/api/control", { run: ui.controlRun, kind: "message", text }); $("message").value = ""; toast("已发给智能体。"); }
+  try { await postJSON("/api/control", { run: ui.controlRun, kind: "message", text, line: ui.line, chat_only: Boolean(ui.control?.chat_only) }); $("message").value = ""; toast("已发给智能体。"); }
   catch (e) { toast(e.message, true); }
   finally { renderControls(); refreshFeed(); }
 }
@@ -2965,10 +3148,10 @@ function setKbView(view) {
 
 function updateKbSave() {
   const f = ui.kbFile;
-  $("kbSave").disabled = !f || !f.editable || !f.dirty || running() || profileReadonly();
+  $("kbSave").disabled = !f || !f.editable || !f.dirty || anyRunning() || profileReadonly();
   $("kbRevert").disabled = !f || !f.dirty;
   $("kbReset").hidden = !f || !f.edited || profileReadonly();
-  $("kbReset").disabled = running();
+  $("kbReset").disabled = anyRunning();
 }
 
 async function saveKbFile() {
@@ -3740,7 +3923,7 @@ function closePromptEditor() {
 
 function updatePromptButtons() {
   const f = ui.promptFile;
-  const blocked = running() && !f?.live_editable;
+  const blocked = anyRunning() && !f?.live_editable;
   const locked = profileReadonly();
   $("promptSave").disabled = !f || !f.dirty || blocked || locked;
   $("promptRevert").disabled = !f || !f.dirty;
@@ -3997,10 +4180,13 @@ document.querySelectorAll("[data-pin]").forEach(box => box.addEventListener("cha
 for (const id of ["quotaWait", "quotaHours", "maxUsage"]) $(id).addEventListener("change", saveUsageSoon);
 $("save").addEventListener("change", onSaveChange);
 $("newSave").addEventListener("input", () => { updateSummary(); schedulePreview(); });
-$("refreshSaves").addEventListener("click", refreshSaves);
+$("refreshSaves").addEventListener("click", () => refreshSaves());
 $("saveGameDir").addEventListener("click", saveGameDir);
 $("createInstance").addEventListener("click", createInstance);
 $("launchInstance").addEventListener("click", launchInstance);
+$("assignSecondLine").addEventListener("click", () => assignLine(2));
+$("clearSecondLine").addEventListener("click", () => assignLine(1));
+$("launchSecondLine").addEventListener("click", launchSecondLine);
 $("celesteDir").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); saveGameDir(); } });
 $("mapTaskEnabled").addEventListener("change", () => {
   const enabled = $("mapTaskEnabled").checked;
@@ -4170,8 +4356,8 @@ $("goalSave").addEventListener("click", () => {
 $("compose").addEventListener("submit", sendMessage);
 $("message").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("compose").requestSubmit(); } });
 $("releaseGame").addEventListener("click", releaseGame);
-$("resumeLatest").addEventListener("click", () => resumeRun());
-$("launchDismiss").addEventListener("click", () => { $("launchBanner").hidden = true; ui.dismissedLaunch = ui.launchKey; });
+$("resumeLatest").addEventListener("click", e => resumeRun(e.currentTarget.dataset.run));
+$("launchDismiss").addEventListener("click", () => { $("launchBanner").hidden = true; ui.launchDismissed.add(ui.launchKey); });
 window.addEventListener("beforeunload", (e) => {
   if (ui.leaving) return;      // 切换、新建或删除配置后重新载入：已经问过了
   if (unsavedEdits() || provDirty()) { e.preventDefault(); e.returnValue = ""; }
@@ -4179,6 +4365,14 @@ window.addEventListener("beforeunload", (e) => {
 
 // 危险操作点两次：第一次只把按钮换成确认文字，3 秒内再点才执行
 const pending = {};
+function clearRunConfirmations() {
+  for (const id of ["stopRun", "interruptRun", "planEndHere"]) {
+    if (!pending[id]) continue;
+    clearTimeout(pending[id].timer);
+    $(id).textContent = pending[id].label;
+    delete pending[id];
+  }
+}
 function confirmTwice(id, text) {
   const b = $(id);
   if (pending[id]) { clearTimeout(pending[id].timer); b.textContent = pending[id].label; delete pending[id]; return true; }

@@ -28,27 +28,16 @@ def _kernel():
 
 CONTROLLER_MUTEX = 'Local\\CelesteAIPlayController'
 ERROR_ALREADY_EXISTS = 183
+_agent_labels = {}      # 本进程拿着的智能体标签：锁名 -> 句柄，进程退出时系统收回
 
 
-def hold_cli_controller_lease(environ=None, *, kernel=None, last_error=None, attempts=5, delay=0.2):
-    """命令行直接启动的主控持有与后台宿主相同的互斥锁，直到进程退出。
-
-    后台宿主（CELESTE_CONTROLLER_HOST）已为其子进程持有该锁，此时不再申请，避免自锁。
-    返回需在进程生命周期内保留的句柄；非 Windows 返回 None。互斥锁已存在时说明另一个主控
-    （或维护工具）正在运行，短暂重试以容忍其他工具的瞬时存在检查，仍存在就拒绝启动。
-    """
-    environ = os.environ if environ is None else environ
-    if environ.get('CELESTE_CONTROLLER_HOST'):
-        return None
-    if kernel is None:
-        if os.name != 'nt':
-            return None
-        kernel = _kernel()
+def _hold_mutex(name, *, kernel, last_error, attempts, delay):
+    """拿住一把命名互斥锁，句柄留到进程退出。别的进程正拿着时短暂重试（容忍其他工具的瞬时存在检查），仍在就返回 None。"""
     import time
     for attempt in range(attempts):
         if last_error is None:
             ctypes.set_last_error(0)
-        handle = kernel.CreateMutexW(None, False, CONTROLLER_MUTEX)
+        handle = kernel.CreateMutexW(None, False, name)
         error = last_error() if last_error is not None else ctypes.get_last_error()
         if not handle:
             raise OSError(f'无法创建主控互斥锁（Windows 错误 {error}）')
@@ -57,15 +46,66 @@ def hold_cli_controller_lease(environ=None, *, kernel=None, last_error=None, att
         kernel.CloseHandle(handle)
         if attempt + 1 < attempts:
             time.sleep(delay)
-    raise RuntimeError('已有主控或维护工具在运行（主控互斥锁已被持有）；未连接桥接或启动录制。'
-                       '请先中断并等待它退出后再启动')
+    return None
+
+
+def hold_cli_controller_lease(environ=None, *, kernel=None, last_error=None, attempts=5, delay=0.2, bridge_port=47774):
+    """命令行直接启动的主控持有与后台宿主相同的互斥锁（按桥接端口区分控制线，见 orchestrator/lines.py），直到进程退出。
+
+    后台宿主（CELESTE_CONTROLLER_HOST）已为其子进程持有该锁，此时不再申请，避免自锁。
+    返回需在进程生命周期内保留的句柄；非 Windows 返回 None。互斥锁一直存在时说明另一个主控
+    （或维护工具）正在运行，拒绝启动。
+    """
+    environ = os.environ if environ is None else environ
+    if environ.get('CELESTE_CONTROLLER_HOST'):
+        return None
+    if kernel is None:
+        if os.name != 'nt':
+            return None
+        kernel = _kernel()
+    from .lines import controller_mutex
+    handle = _hold_mutex(controller_mutex(bridge_port), kernel=kernel, last_error=last_error, attempts=attempts, delay=delay)
+    if handle is None:
+        raise RuntimeError('已有主控或维护工具在运行（主控互斥锁已被持有）；未连接桥接或启动录制。'
+                           '请先中断并等待它退出后再启动')
+    return handle
+
+
+def hold_agent_label(agent, explore, *, kernel=None, last_error=None, attempts=5, delay=0.2):
+    """运行智能体的主控（试玩、准备、聊天）从开始到退出都拿着自己的智能体标签；别的主控正拿着时拒绝。
+
+    标签和模式相同的两个主控用的是同一个容器和工作区，但容器里记着游戏工具的端口：另一条控制线上的主控
+    会认为配置变了，删掉容器重建，前一个正在用的智能体就被关掉了。非 Windows 返回 None。
+    """
+    if kernel is None:
+        if os.name != 'nt':
+            return None
+        kernel = _kernel()
+    from .lines import agent_mutex
+    name = agent_mutex(agent, explore)
+    if name not in _agent_labels:
+        handle = _hold_mutex(name, kernel=kernel, last_error=last_error, attempts=attempts, delay=delay)
+        if handle is None:
+            raise RuntimeError(f'智能体标签 {agent} 正在被另一个主控使用（试玩、准备或聊天）。同一个标签是同一个容器和工作区，'
+                               '两条控制线要用不同的标签；请换一个标签，或等那边结束')
+        _agent_labels[name] = handle
+    return _agent_labels[name]
+
+
+def agent_label_busy(agent, explore):
+    """这个智能体标签是不是正被别的进程拿着（本进程自己拿着的不算）。"""
+    from .lines import agent_mutex, mutex_exists
+    name = agent_mutex(agent, explore)
+    return name not in _agent_labels and mutex_exists(name)
 
 
 @contextmanager
-def controller_lease():
+def controller_lease(bridge_port=47774):
+    """持有这条控制线（按桥接端口区分）的主控锁；已有主控或维护工具持有时拒绝。"""
+    from .lines import controller_mutex
     k = _kernel()
     ctypes.set_last_error(0)
-    handle = k.CreateMutexW(None, False, CONTROLLER_MUTEX)
+    handle = k.CreateMutexW(None, False, controller_mutex(bridge_port))
     error = ctypes.get_last_error()
     if not handle:
         raise ctypes.WinError(error)

@@ -140,13 +140,13 @@ class ChapterResetTests(unittest.TestCase):
         unknown = block_note({'rule_id': 'menu.unknown_item', 'action': 'menu_item', 'reason': 'x',
                               'expected': 'resume/retry/skip_cutscene/cancel', 'actual': 'Mod Options'})
         self.assertIn('Mod Options', unknown)
-        self.assertIn('只能选继续、重试、跳过剧情或取消', unknown)
+        self.assertIn('可选继续、重试、跳过剧情、取消和已识别的地图提示', unknown)
         entry = block_note({'rule_id': 'target.map', 'action': 'enter_map', 'reason': 'x',
                             'expected': 'Celeste/5-MirrorTemple', 'actual': 'Celeste/4-GoldenRidge'})
         self.assertIn('地图与任务不符', entry)
         self.assertNotIn('暂停菜单', entry)
         self.assertIn('主控操作权限拦截', describe_step({'consumed': 1, 'planned': 2, 'stop': 'chapter_reset_blocked', 'events': []}))
-        self.assertIn('只能选继续、重试、跳过剧情或取消', play_prompt(self.cfg))
+        self.assertIn('已识别的地图提示', play_prompt(self.cfg))
         self.session.action_policy_supported = 0
         with self.assertRaises(ActError):
             self.session._step_options()

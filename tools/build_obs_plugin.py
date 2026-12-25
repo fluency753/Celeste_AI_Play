@@ -5,10 +5,11 @@ libobs 的头文件从 obs-studio 仓库按与本机 OBS 相同的版本取（�
 
 用法（仓库根目录；安装前先关闭 OBS）：
     python tools/build_obs_plugin.py                                                 # 自动找 OBS，构建并安装
-    python tools/build_obs_plugin.py --obs-dir "<OBS 安装目录>"                        # 指定 OBS 目录
+    python tools/build_obs_plugin.py --obs-dir "<OBS 安装目录>"                        # 只用这一份，目录不对就报错退出
     python tools/build_obs_plugin.py --no-install                                    # 只构建
     python tools/build_obs_plugin.py --obs-version 32.2.2 --no-install               # 不读本机 OBS，指定版本
 
+不写 --obs-dir 时，建过私有 OBS（local/obs）就用它，否则用你自己的 OBS。用的是哪一份，开始时先打印出来。
 输出：build/obs-plugin/celeste-lockstep.dll；安装到 <OBS>/obs-plugins/64bit/。
 """
 from __future__ import annotations
@@ -92,8 +93,8 @@ def obs_running() -> bool:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--obs-dir", help="OBS 安装目录（含 bin\\64bit\\obs64.exe）；不写时依次看 configs/local.recording.json 的 "
-                    "obs_dir、Program Files 与各个 Steam 库")
+    ap.add_argument("--obs-dir", help="OBS 安装目录（含 bin\\64bit\\obs64.exe），目录不对时报错退出，不改用别的 OBS；不写时依次看"
+                    "私有 OBS（local/obs）、configs/local.recording.json 的 obs_dir、Program Files 与各个 Steam 库")
     ap.add_argument("--obs-version", help="不读本机 OBS，直接指定 libobs 版本（如 32.2.2）")
     ap.add_argument("--no-install", action="store_true")
     args = ap.parse_args()
@@ -107,7 +108,7 @@ def main() -> int:
         from tools.obs_setup import find_obs_dir
         obs_dir = find_obs_dir(args.obs_dir)
     version = args.obs_version or obs_version(obs_dir)
-    print(f"OBS 版本 {version}", flush=True)
+    print(f"OBS 版本 {version}" + (f"（{obs_dir}）" if obs_dir else ""), flush=True)
     headers = fetch_headers(version)
     BUILD.mkdir(parents=True, exist_ok=True)
     lib = BUILD / "libobs.a"

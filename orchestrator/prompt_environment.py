@@ -4,7 +4,8 @@ import re
 from .execution import execution_environment, workspace_capabilities
 
 
-GAME_NAMES = ('observe', 'act', 'narrate', 'set_effort', 'stop_run', 'finish_goal', 'exit_level',
+# 主控可能登记的全部游戏工具。Claude Code 的放行名单（agent.GAME_TOOLS）也由它生成
+GAME_NAMES = ('observe', 'act', 'narrate', 'set_effort', 'stop_run', 'finish_goal', 'request_map_entry', 'exit_level',
               'cutscene', 'simulate', 'travel', 'goto_room', 'practice_savestate', 'start_speedrun_recording',
               'switch_target', 'console_command')
 

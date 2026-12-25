@@ -13,7 +13,7 @@ from pathlib import Path
 if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools.bridge_client import BridgeClient, summarize_obs
-from tools.cutscene import leave_level_by_pause_menu, skip_by_pause_menu, story_input, story_pending
+from tools.cutscene import NoExitOption, leave_level_by_pause_menu, skip_by_pause_menu, story_input, story_pending
 from tools.menu_navigation import checked_step, MenuActionBlocked, MenuPromptRequired
 
 QUIET = dict(image=False, entities=False, tiles=False, trajectory=False)
@@ -27,10 +27,17 @@ def press(c: BridgeClient, key: str, settle: int = 12) -> dict:
     return step(c, [f"1,{key}", str(settle)])
 
 
+OFFICIAL_PREFIX = "Celeste/"
+LAST_OFFICIAL_AREA = 10       # 官图在游戏的地图列表里是 0～10，排在所有 Mod 图前面
+
+
 def area_id(sid: str | None) -> int | None:
-    """官方章节的编号：Celeste/0-Intro → 0，Celeste/1-ForsakenCity → 1。"""
+    """官方章节的编号：Celeste/0-Intro → 0，Celeste/1-ForsakenCity → 1。
+    Mod 图返回 None：它们的图名里也有编号（例如 StrawberryJam2021/1-Beginner/…），不能当成官方章节。"""
     if sid == "Celeste/LostLevels":
         return 10
+    if not str(sid).startswith(OFFICIAL_PREFIX):
+        return None
     try:
         return int(str(sid).split("/", 1)[1].split("-", 1)[0])
     except (IndexError, ValueError):
@@ -39,6 +46,33 @@ def area_id(sid: str | None) -> int | None:
 
 PANEL_SIDES = {"A": "Normal", "B": "BSide", "C": "CSide"}   # 面板报告的 panelSide（AreaMode 的名字）
 SIDE_ORDER = ("Normal", "BSide", "CSide")                     # 面板里各面从左到右的顺序（OuiChapterPanel.Reset）
+
+
+def press_toward(c: BridgeClient, area: int, chapter: int) -> dict:
+    """选章页上朝官方章节 chapter 按一步。左右只在当前图集里移动；停在 Mod 图的图集时先按上，换到前一个图集，
+    官图排在最前面，一直往上就能到（换一次图集的动画约 30～50 帧）。"""
+    if area > LAST_OFFICIAL_AREA:
+        return press(c, "U", settle=60)
+    return press(c, "R" if chapter > area else "L", settle=20)
+
+
+def different_save(obs, name, slot):
+    save = obs.get('save') or {}
+    return (save.get('name') is not None and save['name'] != name) or (
+        slot is not None and save.get('slot') != slot)
+
+
+def leave_level(c: BridgeClient, obs: dict, save_name: str, *, wrong_save: bool) -> dict:
+    """离开现在这个关卡，回到地图。存档停在合集的 Mod 图里时，暂停菜单只有“返回大厅”，没有“返回地图”：
+    选“保存并退出”再载入还是这张图，所以停下说明，不来回重试。"""
+    sid = (obs.get("level") or {}).get("sid")
+    if wrong_save or str(sid).startswith(OFFICIAL_PREFIX):
+        return leave_level_by_pause_menu(c)
+    try:
+        return leave_level_by_pause_menu(c, allowed_exit_ids=("menu_pause_return",))
+    except NoExitOption:
+        raise RuntimeError(f"存档 {save_name} 停在 Mod 图 {sid} 里，这里的暂停菜单没有“返回地图”，换不到官图。"
+                           "先在游戏里回到选章页（合集里的图先返回大厅），再重新开始") from None
 
 
 def level_side(obs: dict) -> str:
@@ -82,8 +116,7 @@ def _enter_save(c: BridgeClient, save_name: str, max_actions: int = 120, chapter
         scene = obs.get("scene")
         menu = obs.get("menu") or {}
         loaded = (obs.get("save") or {}).get("name")
-        wrong_save = loaded is not None and loaded != save_name  # 游戏里当前载入的是别的存档
-        wrong_save = wrong_save or (selected_save_slot is not None and (obs.get('save') or {}).get('slot') != selected_save_slot)
+        wrong_save = different_save(obs, save_name, selected_save_slot)
         if create_if_missing and not native_started:
             wrong_save = True  # 同名的已加载存档也不能代替显式新建
         if destination == 'loaded':
@@ -93,6 +126,11 @@ def _enter_save(c: BridgeClient, save_name: str, max_actions: int = 120, chapter
                 return obs
             if not wrong_save and scene == 'Overworld' and not menu.get('next') and menu.get('current') in {'OuiChapterSelect','OuiChapterPanel'}:
                 return obs  # 原生载入没有在玩章节；保留地图，不代选一章。
+        if obs.get('pauseHint'):
+            matches_chapter = chapter is None or area_id((obs.get('level') or {}).get('sid')) == chapter
+            if destination == 'play' and not teleport and not wrong_save and matches_chapter and (side is None or level_side(obs) == side):
+                return obs
+            raise MenuPromptRequired({'obs': obs, 'result': {'consumed': 0, 'planned': 0}})
         if teleport and not wrong_save and loaded is not None and (
                 scene == "Level" or (scene == "Overworld" and not menu.get("next")
                                      and menu.get("panelReady") is not False
@@ -129,7 +167,7 @@ def _enter_save(c: BridgeClient, save_name: str, max_actions: int = 120, chapter
                     raise RuntimeError(f"等待剧情跳过时没有取得新帧，已停止：\n{summarize_obs(obs)}")
                 continue
             if elsewhere and (obs.get("controllable") or level.get("paused")):
-                obs = leave_level_by_pause_menu(c)  # 在别的存档或别的章节里：先返回地图
+                obs = leave_level(c, obs, save_name, wrong_save=wrong_save)  # 在别的存档或别的章节里：先返回地图
                 continue
             # 桥接 1.0.3 起"可操作"只看角色的真实状态，剧情刚开始的几帧也算可操作：自动跳过剧情时先试着跳过再交出
             if obs.get("controllable") and (cutscene_mode == 'agent' or not level.get("inCutscene")
@@ -186,7 +224,7 @@ def _enter_save(c: BridgeClient, save_name: str, max_actions: int = 120, chapter
         if wrong_save and current in ("OuiChapterSelect", "OuiChapterPanel"):
             obs = press(c, "B", settle=30)["obs"]  # 别的存档的地图：退回主菜单，再从选档页选
         elif current == "OuiChapterSelect" and chapter is not None and menu.get("area", chapter) != chapter:
-            obs = press(c, "R" if chapter > menu["area"] else "L", settle=20)["obs"]
+            obs = press_toward(c, menu["area"], chapter)["obs"]
         elif current == "OuiChapterPanel" and chapter is not None and menu.get("panelArea", chapter) != chapter:
             obs = press(c, "B", settle=30)["obs"]  # 打开的是别的章节面板：退回选章页
         elif current == "OuiChapterPanel" and side_panel is not None:
@@ -378,7 +416,7 @@ def travel_to(c: BridgeClient, save_name: str, chapter: int, panel_slot, *, save
             area = menu.get("area")
             if type(area) is not int:
                 raise RuntimeError("选章页没有报告光标所在的章节，没有换图")
-            obs = press(c, "R" if chapter > area else "L" if chapter < area else "C", settle=20 if area != chapter else 30)["obs"]
+            obs = (press(c, "C", settle=30) if area == chapter else press_toward(c, area, chapter))["obs"]
             continue
         if menu.get("panelArea") != chapter:
             obs = press(c, "B", settle=30)["obs"]        # 打开的是别的章节面板（返回地图后停在刚离开的那一章）：退回选章页
@@ -452,7 +490,8 @@ def load_save_and_freeze(c: BridgeClient, save_name: str, *, save_slot: int,
                        menu_speed=menu_speed, should_stop=should_stop, cutscene_mode='agent', destination='loaded')
 
 
-def to_file_select(c: BridgeClient, max_actions: int = 120, menu_speed: int = 4) -> dict:
+def to_file_select(c: BridgeClient, max_actions: int = 120, menu_speed: int = 4, *,
+                   target_save: str | None = None, target_slot: int | None = None) -> dict:
     """从任意画面退回选档页（光标停在存档列表上，没有选中任何存档）。
     录制开局之前用：这一段不进录像，所以可以快进；之后从选档页开始录，选存档、进章节都按正常速度。"""
     obs = c.call("activate", entities=False, tiles=False)["obs"]
@@ -463,7 +502,8 @@ def to_file_select(c: BridgeClient, max_actions: int = 120, menu_speed: int = 4)
         if scene == "Level":
             level = obs["level"]
             if obs.get("controllable") or level.get("paused"):
-                obs = leave_level_by_pause_menu(c)  # 先返回地图
+                obs = leave_level(c, obs, target_save or '', wrong_save=(
+                    target_save is None or different_save(obs, target_save, target_slot)))
                 continue
             if level.get("inCutscene") and not level.get("skippingCutscene"):
                 skipped, obs, _, _ = skip_by_pause_menu(c)

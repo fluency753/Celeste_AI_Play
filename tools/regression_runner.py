@@ -196,6 +196,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     # 回归里的桥接都是替身：不读本机真实的连接口令文件（tools/bridge_client.py）。
     os.environ.setdefault('CELESTE_AI_TOKEN_DIR', str(RESULTS / 'no-ipc-tokens'))
+    # Test repositories are local. Windows patch.dict can lose empty GIT_CONFIG_VALUE_n
+    # on restore, leaving a count that breaks every subsequent Git child in this worker.
+    os.environ['GIT_CONFIG_COUNT'] = '0'
     verbosity = 2 if args.verbose else 1
     start = Path(args.start_directory).resolve()
     if args.worker:

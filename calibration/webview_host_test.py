@@ -131,10 +131,14 @@ class WebviewHostTests(unittest.TestCase):
         webview.create_window.return_value = self.window
         webview.start.side_effect = self.window.events.before_load.emit
         with patch.dict('sys.modules', {'webview': webview}), \
-             patch('sys.argv', ['overlay.console']), \
-             patch('overlay.console.ensure_service'), \
+             patch('sys.argv', ['overlay.console', '--port', '45001']), \
+             patch('overlay.console.ensure_service') as ensure, \
+             patch('overlay.console.default_console_port') as discover, \
              patch('overlay.console.threading.Thread'):
             self.assertEqual(main(), 0)
+        ensure.assert_called_once_with(45001, restart=False)
+        discover.assert_not_called()
+        self.assertEqual(webview.create_window.call_args.args[1], 'http://127.0.0.1:45001/console')
         self.assertEqual(self.response.removals, 1)
 
     @unittest.skipUnless(sys.platform == 'win32', 'Native WebView2 check requires Windows')

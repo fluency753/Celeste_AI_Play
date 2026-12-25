@@ -1,4 +1,5 @@
 """Read-only save inventory and explicit selection validation. Never edits game saves."""
+from pathlib import Path
 import xml.etree.ElementTree as ET
 
 from .gamepaths import celeste_dir
@@ -16,9 +17,10 @@ def validate_new_name(name):
     return name.strip()
 
 
-def inventory():
+def inventory(game_dir=None):
+    """game_dir 里的存档；不给时是第一条控制线的游戏（照常自动找）。"""
     try:
-        directory = celeste_dir() / 'Saves'
+        directory = (celeste_dir() if game_dir is None else Path(game_dir)) / 'Saves'
         if not directory.is_dir():
             raise ValueError(f'{directory} 不存在：先启动一次游戏并建好存档')
     except (OSError, KeyError, TypeError, ValueError) as exc:

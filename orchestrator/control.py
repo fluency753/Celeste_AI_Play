@@ -57,10 +57,19 @@ class RunControl:
         finally:
             db.close()
 
-    def enqueue(self, kind, text=""):
+    @staticmethod
+    def _state(db):
+        row = db.execute("SELECT data FROM state WHERE id=1").fetchone()
+        return json.loads(row[0]) if row else {}
+
+    @staticmethod
+    def _connected(state):
+        return not state.get("stopped") and time.time() - state.get("wall", 0) < 5
+
+    def enqueue(self, kind, text="", *, connected_mode=None):
         if kind not in {"message", "note", "pause", "resume", "fast", "effort", "detach", "goal", "goal_clear", "stop", "cutscene_mode",
                         "interrupt", "park", "chapters", "sim_update", "act_limit", "chapter_reset", "action_permissions", "bridge_reload",
-                        "detour", "playback", "map_task_entry", "wall_budget"}:
+                        "detour", "playback", "map_task_entry", "map_task_append", "wall_budget"}:
             raise ValueError("未知控制指令")
         text = str(text).strip()
         if kind == 'wall_budget':
@@ -73,6 +82,12 @@ class RunControl:
             if (not isinstance(data, dict) or set(data) != {'id', 'approve'}
                     or not isinstance(data['id'], str) or len(data['id']) != 32 or type(data['approve']) is not bool):
                 raise ValueError('地图申请决定需要原申请编号和是否批准')
+        if kind == 'map_task_append':
+            data = json.loads(text)
+            if (not isinstance(data, dict) or set(data) != {'goal', 'expected_total'}
+                    or type(data['expected_total']) is not int or not 1 <= data['expected_total'] <= 100
+                    or not isinstance(data['goal'], dict)):
+                raise ValueError('追加地图目标须提交一个目标及提交前的目标总数')
         if kind == 'act_limit':
             data = json.loads(text)
             if not isinstance(data, dict) or set(data) != {'frames'} or type(data['frames']) is not int:
@@ -117,6 +132,14 @@ class RunControl:
         if kind in {"message", "note"} and not 1 <= len(text) <= 4000:
             raise ValueError("提示须为 1–4000 个字符")
         with self._db() as db:
+            if connected_mode is not None:
+                # 界面校验完成后，主控可能刚退出或已经换成聊天主控。
+                db.execute("BEGIN IMMEDIATE")
+                state = self._state(db)
+                if not self._connected(state) or bool(state.get("chat_only")) != connected_mode:
+                    raise ValueError("主控连接已变化，指令尚未发送，请重试")
+                if kind == 'map_task_append' and not state.get('map_task_append_control'):
+                    raise ValueError('当前任务无法运行中追加地图目标，请检查任务状态及主控版本')
             cursor = db.execute("INSERT INTO actions VALUES(NULL,?,?,?,?,?)", (kind, text, "queued", "等待主控接收", time.time()))
             return cursor.lastrowid
 
@@ -194,6 +217,15 @@ class RunControl:
             return [dict(row) for row in db.execute("SELECT * FROM actions WHERE status='queued' ORDER BY id")]
         return []
 
+    def close_play_queue_for_chat(self, finished_wall):
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if self._connected(self._state(db)):
+                raise ValueError('该会话的主控仍在线，请直接在 HUD 中操作')
+            if db.execute("INSERT OR IGNORE INTO preferences VALUES('play_queue_closed','true')").rowcount:
+                db.execute("UPDATE actions SET status='error',detail=? WHERE status IN ('queued', 'waiting') AND wall<=?",
+                           ('原主控已退出，未确认送达。如需继续，请重新发送。', finished_wall))
+
     def cutscene_preference(self):
         with self._db() as db:
             row=db.execute("SELECT data FROM preferences WHERE key='cutscene_mode'").fetchone()
@@ -208,6 +240,16 @@ class RunControl:
         with self._db(timeout=timeout) as db:
             db.execute("UPDATE actions SET status=?,detail=? WHERE id=?", (status, detail, ident))
 
+    def cancel_queued(self, ident, detail):
+        with self._db() as db:
+            db.execute("UPDATE actions SET status='error',detail=? WHERE id=? AND status='queued'", (detail, ident))
+
+    def begin_map_append(self, ident):
+        with self._db() as db:
+            return db.execute("UPDATE actions SET status='working',detail=? "
+                              "WHERE id=? AND kind='map_task_append' AND status='queued'",
+                              ('主控正在追加地图目标', ident)).rowcount == 1
+
     def reply(self, ident, text):
         if text.strip():
             with self._db() as db:
@@ -216,22 +258,33 @@ class RunControl:
     def heartbeat(self, *, skip_busy=False, **state):
         with self._db(skip_busy=skip_busy) as db:
             db.execute("INSERT OR REPLACE INTO state VALUES(1,?)", (json.dumps({**state, "wall": time.time()}),))
+            if state.get('stopped'):
+                db.execute("UPDATE actions SET status='error',detail=? WHERE kind='map_task_append' AND status='queued'",
+                           ('原主控已停止，地图目标未追加',))
 
-    def snapshot(self):
+    def snapshot(self, *, map_append_id=None, map_action_id=None):
         with self._db() as db:
-            row = db.execute("SELECT data FROM state WHERE id=1").fetchone()
-            state = json.loads(row[0]) if row else {}
+            state = self._state(db)
             actions = [dict(row) for row in db.execute("SELECT * FROM actions ORDER BY id DESC LIMIT 60")]
             # note：不打断当前操作的留言，随智能体下一次工具调用（或下一轮消息）送达，历史里与普通消息一样显示
             messages = [{**row, "id": "user:" + str(row["id"]), "role": "user"} for row in actions if row["kind"] in ("message", "note")]
             messages += [{**dict(row), "role": "assistant", "status": "submitted"} for row in
                          db.execute("SELECT * FROM replies ORDER BY wall DESC LIMIT 60")]
             messages.sort(key=lambda message: message["wall"])
-            connected = not state.get("stopped") and time.time() - state.get("wall", 0) < 5
+            connected = self._connected(state)
             preference=db.execute("SELECT data FROM preferences WHERE key='effort'").fetchone()
             manual_effort=json.loads(preference[0]) if preference else None
             story=db.execute("SELECT data FROM preferences WHERE key='cutscene_mode'").fetchone()
             mode=json.loads(story[0]) if story else state.get('cutscene_mode','auto')
-            return {**state, "cutscene_mode":mode, "effort_manual":manual_effort, "connected": connected,
-                    "fast_pending":bool(connected and state.get('fast_pending')),
-                    "messages": messages[-60:], "actions": actions[:10]}
+            snapshot = {**state, "cutscene_mode":mode, "effort_manual":manual_effort, "connected": connected,
+                        "fast_pending":bool(connected and state.get('fast_pending')),
+                        "messages": messages[-60:], "actions": actions[:10]}
+            if map_action_id is not None:
+                row = db.execute("SELECT id,status,detail FROM actions WHERE id=? "
+                                 "AND kind IN ('map_task_entry', 'map_task_append')", (map_action_id,)).fetchone()
+                snapshot['map_action_receipt'] = dict(row) if row else None
+            if map_append_id is not None:
+                row = db.execute("SELECT id,status,detail FROM actions WHERE id=? AND kind='map_task_append'",
+                                 (map_append_id,)).fetchone()
+                snapshot['map_append_receipt'] = dict(row) if row else None
+            return snapshot

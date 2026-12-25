@@ -41,22 +41,22 @@ import sys
 import uuid
 from pathlib import Path
 
-from .config import REPO_ROOT, RunConfig, autocompact_window, compact_budget, find_docker_exe
+from .config import REPO_ROOT, RunConfig, autocompact_window, compact_budget, find_docker_exe, provider_key_var
 from .game_session import GameSession
 from .kb_study import KbStudy
 from .metrics import Metrics
 from .execution import execution_environment, workspace_capabilities
 from .play_lifecycle import MAX_IDLE_TURNS
+from .prompt_environment import GAME_NAMES
 from .session_controls import RuntimeCapabilities, SessionControls
 from .session_store import load_json, write_json
 from .prompting import (play_prompt, study_prompt, resume_prompt, net_resume_prompt, model_resume_prompt,
                         first_play_prompt)
 from .telemetry import publish
 
-GAME_TOOLS = ['mcp__celeste__' + name for name in
-              ('observe', 'act', 'set_effort', 'cutscene', 'exit_level', 'simulate', 'stop_run', 'finish_goal', 'travel',
-               'goto_room', 'start_speedrun_recording', 'practice_savestate', 'switch_target', 'console_command')]
 NARRATE_TOOL = "mcp__celeste__narrate"   # 所有模式都有：更新 HUD 上的解说（算思考时间，不算工具）
+# 放行给 Claude Code 的游戏工具：--permission-mode dontAsk 下，没列在这里的工具登记了也会被直接拒绝
+GAME_TOOLS = ['mcp__celeste__' + name for name in GAME_NAMES if name != 'narrate']
 # /effort 命令成功时 Claude Code 的回复，例如 "Set effort level to low (this session only): ..."
 EFFORT_OK = re.compile(r"^Set effort level to ([A-Za-z0-9][A-Za-z0-9_.-]*)(?=\s|$)")
 # 额度用完时 Claude Code 给出的提示（没收到 rejected 限额事件时的后备判断），例如
@@ -268,6 +268,8 @@ class ClaudeRunner(SessionControls):
         self._native_stop_requests = deque(maxlen=128)
         self._init_controls(disabled=prepare_only, start_paused=start_paused)
         self.action_lock = getattr(session, 'tool_lock', self.action_lock)
+        if session is not None and not self.execution.capabilities.needs_container:
+            session.host_map_decisions = self.note_reminders.take_map_decisions
         from .output_usage import ClaudeUsage
         self.usage_tracker = ClaudeUsage(metrics, run_dir / 'output_usage.json', self.session_id,
                                         self._record_output_usage)
@@ -307,6 +309,7 @@ class ClaudeRunner(SessionControls):
         if (not self.turn_active or self.turn_done.is_set() or self._native_stop_pending
                 or self.paused or self.user_interrupted or self._command_active or not self.metrics.playing
                 or self.model_mismatch or self.net_outage or self.quota_until is not None
+                or self.note_reminders.has_turn_message() or self._map_wait_requests() is not None
                 or self.pending_messages or self.resume_notice or self.metrics.state.effort_pending
                 or not self._play_can_start_turn() or self._native_wall_budget_expired()):
             return denied
@@ -557,9 +560,10 @@ class ClaudeRunner(SessionControls):
 
     def _provider_env(self) -> dict[str, str]:
         """第三方提供方：接口地址、API 密钥与模型槽位。都经 docker exec -e 名字 从环境传进容器，值不进命令行；
-        不传 Claude 订阅令牌，所以订阅令牌不会发给第三方。"""
+        不传 Claude 订阅令牌，所以订阅令牌不会发给第三方。密钥放进哪个变量看提供方的 key_var（provider_key_var）：
+        默认 ANTHROPIC_AUTH_TOKEN，Anthropic 官方接口按 API 密钥计费时是 ANTHROPIC_API_KEY。"""
         info = self.cfg.provider_info or {}
-        env = {"ANTHROPIC_BASE_URL": info["base_url"], "ANTHROPIC_AUTH_TOKEN": self.token}
+        env = {"ANTHROPIC_BASE_URL": info["base_url"], provider_key_var(info): self.token}
         for key, value in (info.get("env") or {}).items():
             env[key] = str(value).replace("{model_base}", self.cfg.model).replace("{model}", self._model_name())
         return env
@@ -713,6 +717,7 @@ class ClaudeRunner(SessionControls):
                 self.metrics.pause()
                 self.metrics.update(status='chat_idle' if self.chat_only else 'paused')
             if self.control:
+                self._restore_map_decisions()
                 self.control_task = asyncio.create_task(self._controls())
                 self.heartbeat_task = asyncio.create_task(self._heartbeat())
             self._start_token_worker()
@@ -886,7 +891,11 @@ class ClaudeRunner(SessionControls):
                     self.completed_preparation = True
                     self.stop_reason = '知识库准备完成'
                     return True
+                waited = not self.user_interrupted and await self._wait_for_map_decision(lambda: not reader.done())
+                if waited and reader.done():
+                    continue       # 等待期间 Claude Code 退出了：回到循环开头按退出处理
                 self.idle_turns = (self.idle_turns + 1 if self._tool_calls_this_turn == 0
+                                   and not waited and not self._open_map_requests()   # 申请还没处理：不算空转
                                    and not self.user_interrupted and not self.paused and not self.chat_only else 0)
                 if self.idle_turns >= MAX_IDLE_TURNS:
                     self.stop_reason = f"连续 {MAX_IDLE_TURNS} 轮没有调用工具"
@@ -1151,6 +1160,7 @@ class ClaudeRunner(SessionControls):
         self._tool_calls_this_turn = 0
         self._native_stop_seen = False
         self._native_stop_turn_allowed = True
+        self._begin_tool_count()
         self._rules_inflight = None
         digest = self._startup_rules_digest
         if digest and (self._force_rules or digest != self._rules_digest):
@@ -1319,6 +1329,7 @@ class ClaudeRunner(SessionControls):
                         self.turns += 1
                         self.turn_id = str(self.turns)
                         self._tool_calls_this_turn = 0
+                        self._begin_tool_count()
                         # The aggregate result still belongs to this original stdin input.
                         self.metrics.turn_acknowledged(self.turn_id)
                     self._check_reply_model(event, raw.get('message') or {})
@@ -1406,6 +1417,7 @@ class ClaudeRunner(SessionControls):
             for index, block in enumerate(message.get("content") or []):
                 if block.get("type") == "tool_use":
                     self.metrics.add(tool_calls=1)
+                    self._count_waiting_tool(block.get("name"))
                 if block.get('type') == 'text' and block.get('text'):
                     if self.naming_only:
                         self.naming_reply = block['text']

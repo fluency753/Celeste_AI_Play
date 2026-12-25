@@ -80,19 +80,55 @@ def validate_task(value):
     return {'start': start, 'campaign': campaign, 'goals': goals, 'include_epilogue': include_epilogue, 'allow': allowed}
 
 
+def validate_extension(original, candidate, progress):
+    total = len(original['goals'])
+    if {**candidate, 'goals': candidate['goals'][:total]} != original:
+        raise ValueError('地图任务只能在末尾追加，须保持原目标顺序、起点与放行配置')
+    if len(candidate['goals']) == total:
+        return
+    index = progress.get('index')
+    if type(index) is not int or not 0 <= index <= total:
+        raise ValueError('原地图任务的进度记录无效')
+    if index == total or progress.get('completed'):
+        raise ValueError('原地图目标已全部登记完成，请另开任务')
+    if len(candidate['goals']) > 100:
+        raise ValueError('追加后的地图目标（含自动尾声）最多 100 项')
+
+
+def read_checkpoint(directory, original, *, required=False):
+    try:
+        checkpoint = load_json(directory / 'map_task.json')
+    except FileNotFoundError:
+        if required:
+            raise
+        return {'spec': original}
+    if not isinstance(checkpoint, dict) or 'index' not in checkpoint:
+        raise ValueError('原地图任务的进度记录无效')
+    return {'spec': original, **checkpoint}
+
+
+def resume_spec(checkpoint, requested=None):
+    original = validate_task(checkpoint['spec'])
+    if requested is None:
+        return original
+    validate_extension(original, requested, checkpoint)
+    return requested
+
+
 class MapTask:
-    def __init__(self, spec, catalog, directory, slot):
+    def __init__(self, spec, catalog, directory, slot, *, save_state=True, checkpoint=None):
         self.spec = validate_task(spec)
         self.maps = {Map.read(row): row for row in catalog['maps']}
         self.slot = slot
         self.path = directory / 'map_task.json'
-        self.state = (load_json(self.path) if self.path.exists() else
-                      {'owner': uuid.uuid4().hex, 'epoch': None, 'sequence': 0, 'started': self.spec['start'] is None,
-                       'index': 0, 'events': [], 'grants': [], 'completed': False})
+        checkpoint = read_checkpoint(directory, spec) if checkpoint is None else checkpoint
+        self.state = dict(checkpoint) if 'index' in checkpoint else {
+            'owner': uuid.uuid4().hex, 'epoch': None, 'sequence': 0, 'started': self.spec['start'] is None,
+            'index': 0, 'events': [], 'grants': [], 'completed': False}
+        self.state.pop('spec', None)
         self.start = Map.read(self.spec['start']) if self.spec['start'] is not None else None
         if self.start is not None:
             self._require(self.start)
-        self.goals = self.spec['goals']
         self.preauthorized = set()
         for row in self.spec['allow']:
             key = Map.read(row)
@@ -109,7 +145,29 @@ class MapTask:
             if not self.campaign_maps:
                 raise ValueError('指定 campaign 没有加载任何地图')
             self.campaign_maps.add(self.start)
-        for goal in self.goals:
+        self._validate_goals(self.goals)
+        # A resumed task may refer to a Mod that has since been disabled.
+        for grant in self.state['grants']:
+            self._require(Map.read(grant))
+        if previous := self.state.get('settling'):
+            self._require(Map.read(previous))
+        for request in self.pending_requests() + self.unsynced_decisions():
+            self._require(Map.read(request['map']))
+        if Map('Celeste/7-Summit', 0) in self.maps:
+            summit = Map('Celeste/7-Summit', 0)
+            epilogue = Map('Celeste/8-Epilogue', 0)
+            self.native_routes = {summit: epilogue} if epilogue in self.maps else {}
+        else:
+            self.native_routes = {}
+        if save_state:
+            self.persist()
+
+    @property
+    def goals(self):
+        return self.spec['goals']
+
+    def _validate_goals(self, goals):
+        for goal in goals:
             key = Map.read(goal['map'])
             row = self._require(key)
             if self.campaign_maps is not None and key not in self.campaign_maps:
@@ -122,22 +180,45 @@ class MapTask:
                 if proof_map != key and (proof['kind'] != 'clear' or info.get('lobby_role') != 'heart_side'
                                          or info.get('lobby_sid') != key.sid):
                     raise ValueError('指定证据与 lobby 不匹配')
-        if Map('Celeste/7-Summit', 0) in self.maps:
-            summit = Map('Celeste/7-Summit', 0)
-            epilogue = Map('Celeste/8-Epilogue', 0)
-            self.native_routes = {summit: epilogue} if epilogue in self.maps else {}
-        else:
-            self.native_routes = {}
-        self.persist()
+
+    def append_goal(self, goal, expected_total):
+        if expected_total != len(self.goals):
+            raise ValueError('地图目标列表已变化，请刷新后重试')
+        candidate = validate_task({**self.spec, 'goals': [*self.goals, goal]})
+        validate_extension(self.spec, candidate, self.state)
+        self._validate_goals(candidate['goals'][expected_total:])
+        self.persist(spec=candidate)
 
     def _require(self, key):
         if key not in self.maps:
             raise ValueError(f'游戏未加载地图 {key.sid}（mode {key.mode}）')
         return self.maps[key]
 
-    def persist(self, state=None):
+    def _map_name(self, key):
+        row = self.maps[key]
+        return row.get('name_zh') or row.get('name') or key.sid
+
+    def _map_side(self, key):
+        row = self.maps[key]
+        return row.get('side_label') or row.get('side')
+
+    def _describe_goal(self, goal):
+        key = Map.read(goal['map'])
+        return dict(goal, name=self._map_name(key), side=self._map_side(key))
+
+    def persist(self, state=None, *, spec=None):
         state = self.state if state is None else state
-        write_json(self.path, state, indent=2)
+        spec = self.spec if spec is None else spec
+        # Entering a campaign can expand scope without advancing the goal.
+        # Retire covered requests in the same snapshot as any scope change.
+        requests = state.get('requests', [])
+        if any(r['state'] == 'pending' and self._current_request(r, state) for r in requests):
+            allowed = self.allowed(state)
+            state = {**state, 'requests': [
+                {**r, 'state': 'covered'} if r['state'] == 'pending' and self._current_request(r, state)
+                and Map.read(r['map']) in allowed else r for r in requests]}
+        write_json(self.path, {**state, 'spec': spec}, indent=2)
+        self.spec = spec
         self.state = state
 
     def current(self, state):
@@ -164,50 +245,109 @@ class MapTask:
         return {key, *(m for m, row in self.maps.items() if lobby and
                        (m.sid == lobby and m.mode == 0 or broad and row.get('lobby_sid') == lobby and m.sid != lobby))}
 
-    def request(self, value, reason):
+    def request(self, value, reason, *, recovery=False):
         key = Map.read(value)
         self._require(key)
+        if self.state['index'] >= len(self.goals) and not recovery:
+            raise ValueError('最后一个地图目标已登记，目前只需完成结算，不能再申请其他地图')
         if key in self.allowed():
             return {'state': 'allowed', 'map': key.json()}
+        for request in self.unsynced_decisions():
+            if request['map'] == key.json():
+                return request
+            if request['state'] == 'approved' and key in self._map_scope(Map.read(request['map']), broad=False):
+                return {'state': 'pending', 'map': key.json(), 'sync_pending': True}
         if not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 400:
             raise ValueError('申请理由须为 1～400 字')
         state = deepcopy(self.state)
         requests = state.setdefault('requests', [])
         for request in requests:
-            if request['index'] == state['index'] and request['map'] == key.json():
+            if self._current_request(request, state) and request['map'] == key.json():
                 return request
         if len(requests) >= 100:
             raise ValueError('本次运行的地图申请已满')
         request = {'id': uuid.uuid4().hex, 'index': state['index'], 'map': key.json(),
                    'name': self.maps[key].get('name_zh') or self.maps[key].get('name') or key.sid,
                    'reason': reason.strip(), 'state': 'pending'}
+        if recovery:
+            request['recovery'] = True
         requests.append(request)
         self.persist(state)
         return request
 
-    def resolve(self, request_id, approve):
+    def _current_request(self, request, state):
+        return (request['index'] == state['index'] and request['state'] not in ('expired', 'covered')
+                and (state['index'] < len(self.goals) or request.get('recovery')))
+
+    def expire_recoveries(self, current=None):
+        stale = [r for r in self.pending_requests() if r.get('recovery') and Map.read(r['map']) != current]
+        if stale:
+            state = deepcopy(self.state)
+            for row in state['requests']:
+                if row in stale:
+                    row['state'] = 'expired'
+            self.persist(state)
+
+    def decision_history(self):
+        return [r for r in self.state.get('requests', []) if r['state'] in ('approved', 'denied')
+                and not r.get('sync_pending') and self._current_request(r, self.state)]
+
+    def unsynced_decisions(self):
+        return [r for r in self.state.get('requests', []) if r.get('sync_pending') and self._current_request(r, self.state)]
+
+    @staticmethod
+    def _grant(state, request):
+        if request['map'] not in state['grants']:
+            state['grants'].append(request['map'])
+
+    def confirm_decisions(self):
+        if not self.unsynced_decisions():
+            return []
+        state = deepcopy(self.state)
+        confirmed = []
+        for row in state['requests']:
+            if self._current_request(row, state) and row.pop('sync_pending', False):
+                if row['state'] == 'approved':
+                    self._grant(state, row)
+                confirmed.append(row)
+        self.persist(state)
+        return confirmed
+
+    def resolve(self, request_id, approve, *, require_sync=False):
         state = deepcopy(self.state)
         request = next((r for r in state.get('requests', []) if r['id'] == request_id), None)
-        if not request or request['index'] != state['index'] or state['index'] >= len(self.goals):
+        if not request or not self._current_request(request, state):
             raise ValueError('地图申请已过期')
         decision = 'approved' if approve else 'denied'
         if request['state'] == decision:
             return request
         if request['state'] != 'pending':
             raise ValueError('地图申请已有不同决定')
-        if approve and request['map'] not in state['grants']:
-            state['grants'].append(request['map'])
+        if Map.read(request['map']) in self._proposed_scope():
+            raise ValueError('其他申请已覆盖这张地图，请先核对同步状态')
         request['state'] = decision
+        if require_sync:
+            request['sync_pending'] = True
+        elif approve:
+            self._grant(state, request)
         self.persist(state)
         return request
 
-    def admission(self):
+    def _proposed_scope(self):
+        allowed = self.allowed()
+        for row in self.unsynced_decisions():
+            if row['state'] == 'approved':
+                allowed |= self._map_scope(Map.read(row['map']), broad=False)
+        return allowed
+
+    def admission(self, *, sync=False):
+        allowed = self._proposed_scope() if sync else self.allowed()
         return {'owner': self.state['owner'], 'slot': self.slot,
-                'maps': [key.json() for key in sorted(self.allowed())],
+                'maps': [key.json() for key in sorted(allowed)],
                 'epoch': self.state['epoch'], 'watermark': self.state['sequence'],
                 'transit': [self.state['settling']] if self.state.get('settling') else [],
                 'routes': [{'source': a.json(), 'target': b.json()} for a, b in self.native_routes.items()
-                           if a in self.allowed() or self.state.get('settling') == a.json()]}
+                           if a in allowed or self.state.get('settling') == a.json()]}
 
     def observe(self, obs):
         """Commit real observations before the bridge may discard their events."""
@@ -263,8 +403,10 @@ class MapTask:
         settled_menu = settled_chapter_menu(obs)
         if previous and not obs.get('saving') and (settled_menu
                 or live is not None and live != Map.read(previous) and obs.get('controllable')):
+            returning_lobby = live in self._map_scope(Map.read(previous), broad=False)
             continuing_native_exit = (state['index'] < len(self.goals) and live is not None
-                                      and obs.get('summitEpilogue') and live not in self.allowed(state))
+                                      and (returning_lobby or obs.get('summitEpilogue'))
+                                      and live not in self.allowed({**state, 'settling': None}))
             state['settling'] = live.json() if continuing_native_exit else None
             updated = True
         if 'heart_pending_at' in state:
@@ -296,16 +438,21 @@ class MapTask:
             return event['kind'] in ('enter', 'room') and event['room'] == goal['room']
         return event['kind'] == goal['kind']
 
+    def pending_requests(self):
+        """当前目标下用户还没决定的范围外地图申请。"""
+        state = self.state
+        return [r for r in state.get('requests', []) if self._current_request(r, state) and r['state'] == 'pending']
+
     def status(self):
         state = self.state
+        goals = self.goals
         goal = self.current(state)
         key = Map.read(goal['map'])
-        info = self.maps[key]
         known_proof = (goal['kind'] != 'lobby' or 'proof' in goal
                        or any(row.get('clears_lobby_sid') == key.sid for row in self.maps.values()))
-        return {'goal': goal, 'name': info.get('name_zh') or info.get('name'),
+        return {'goal': goal, 'name': self._map_name(key), 'side': self._map_side(key),
                 'allowed': [key.json() for key in sorted(self.allowed(state))],
-                'requests': [r for r in state.get('requests', []) if r['index'] == state['index']
-                             and r['state'] == 'pending' and state['index'] < len(self.goals)],
-                'index': state['index'], 'total': len(self.goals), 'started': state['started'],
+                'requests': self.pending_requests(), 'sync_pending': self.unsynced_decisions(),
+                'remaining': [self._describe_goal(future) for future in goals[state['index'] + 1:]],
+                'index': state['index'], 'total': len(goals), 'started': state['started'],
                 'completed': state['completed'], 'unverifiable': goal['kind'] == 'lobby' and not known_proof and not state['completed']}

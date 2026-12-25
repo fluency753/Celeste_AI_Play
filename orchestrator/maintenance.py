@@ -175,7 +175,8 @@ def main():
     parser.add_argument('--report', type=Path)
     args = parser.parse_args()
     from overlay.console_api import orchestrator_status
-    if orchestrator_status()['running']:
+    # 只核对这条控制线（桥接端口）：另一条线上的试玩照常进行
+    if orchestrator_status(args.bridge_port)['running']:
         parser.error('主控仍在运行，请先中断并等待退出；未连接桥接')
     from tools.bridge_client import BridgeClient
     report_path = args.report or Path('local')/f'maintenance-exit-{time.strftime("%Y%m%d-%H%M%S")}.json'
@@ -187,7 +188,7 @@ def main():
         temporary.replace(report_path)
         print(json.dumps(data, ensure_ascii=False), flush=True)
 
-    with controller_lease():
+    with controller_lease(args.bridge_port):
         client = BridgeClient(port=args.bridge_port, timeout=60)
         try:
             save_and_exit(client, save_slot=args.save_slot, run_dir=args.run, progress=progress)

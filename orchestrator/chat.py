@@ -1,4 +1,4 @@
-"""通关后按需唤起原 agent 会话，仅聊天，不建立游戏桥接或录制连接。
+"""试玩结束后按需唤起原 agent 会话，仅聊天，不建立游戏桥接或录制连接。
 
 具备工作区工具通道时，始终可以读写文件和运行程序，不需要 --allow-programs。
 --allow-programs 保留为兼容参数。--sim：Claude 执行器挂载只读模拟器（/sim），以保存快照做离线验证，仍不连接游戏；
@@ -10,6 +10,7 @@ import argparse
 import asyncio
 import json
 import shutil
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -22,6 +23,14 @@ from .execution import execution_environment, workspace_capabilities
 from .control import control_database
 from .session_store import load_json, write_json
 from . import run_log
+
+
+def _can_wake_after_play(summary):
+    return (summary.get("completed") is True or summary.get("user_stopped") is True
+            or (summary.get("parked") is True and summary.get("game_released") is True)
+            or (summary.get("status") in ("done", "stopped") and summary.get("game_released") is True
+                and not summary.get("retained_for_resume") and not summary.get("error"))
+            or bool((summary.get("goal") or {}).get("completion_report")))
 
 
 def can_wake(directory, *, state=None):
@@ -39,10 +48,7 @@ def can_wake(directory, *, state=None):
                     and preparation.get("kb_study", {}).get("complete") is True
                     and not preparation.get("quick_check") and preparation.get("success") is not False)
         summary = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
-        return bool(state.get("session_id")) and (
-            summary.get("completed") is True or summary.get("user_stopped") is True
-            or (summary.get("parked") is True and summary.get("game_released") is True)
-            or bool((summary.get("goal") or {}).get("completion_report")))
+        return bool(state.get("session_id")) and _can_wake_after_play(summary)
     except (OSError, ValueError):
         return False
 
@@ -78,12 +84,26 @@ def successor_run(directory):
     detour = RunControl(directory).detour_preference() if control_database(directory).exists() else None
     if detour is not None:
         state['allow_detour'] = detour
+    from .recording import Recorder
+    summary = load_json(directory / 'summary.json') if (directory / 'summary.json').exists() else {}
+    recording = Recorder.saved_session(directory) if summary.get('game_released') is False else None
+    checkpoint = None
+    if state.get('play_scope') == 'map_task' or state.get('map_task') is not None:
+        from .map_task import read_checkpoint, resume_spec
+        checkpoint = read_checkpoint(directory, state.get('map_task'), required=True)
+        state['map_task'] = checkpoint['spec'] = resume_spec(checkpoint)
     stamp = time.strftime("%Y%m%d-%H%M%S")
     target, number = directory.parent / stamp, 1
     while target.exists():
         number += 1
         target = directory.parent / f"{stamp}-{number}"
     target.mkdir(parents=True)
+    if recording:
+        Recorder.link_saved(recording, target)
+    if checkpoint is not None:
+        write_json(target / 'map_task.json', checkpoint, indent=2)
+        if (directory / 'campaign_catalog.json').is_file():
+            shutil.copy2(directory / 'campaign_catalog.json', target / 'campaign_catalog.json')
     for name in ("metrics.json", "summary.json", "goal.json", "sim_energy.json"):
         if (directory / name).exists():
             shutil.copy2(directory / name, target / name)
@@ -119,7 +139,7 @@ async def chat(directory, name_request=None, allow_programs=False, sim=False, fr
     if name_request and fresh_session:
         raise ValueError('存档命名不开接班会话')
     if not (can_wake(directory) or (not name_request and can_wake_frozen(directory))):
-        raise ValueError("只能唤起已准备、已完成试玩，或中断后保持冻结的会话")
+        raise ValueError("只能唤起已准备、试玩已结束，或中断后保持冻结的会话")
     if fresh_session:
         directory = successor_run(directory)
     run_log.attach(directory)
@@ -156,7 +176,14 @@ async def chat(directory, name_request=None, allow_programs=False, sim=False, fr
         cfg.ref_workspaces = resolve_references(cfg, state.get("ref_workspaces") or [])
     runtime(cfg.engine).token(cfg)
     from .control import RunControl
-    cfg.cutscene_mode=RunControl(directory).cutscene_preference() or state.get('cutscene_mode','auto')
+    control = RunControl(directory)
+    if state.get('session_kind') != 'ready':
+        summary_path = directory / 'summary.json'
+        summary = load_json(summary_path)
+        if (summary.get('game_released') is not False and not summary.get('retained_for_resume')
+                and _can_wake_after_play(summary)):
+            control.close_play_queue_for_chat(summary.get('written_wall') or summary_path.stat().st_mtime)
+    cfg.cutscene_mode=control.cutscene_preference() or state.get('cutscene_mode','auto')
     cfg.sim, cfg.live, cfg.chapters = bool(sim), True, []   # 只有 Claude 能走到这里带 sim：挂 /sim
     # 原运行由主控代跑 /sim（中继）时，聊天带 --sim 也开同一个中继：容器挂载与试玩相同（不重建），
     # 走 /sim/endpoint 的中继客户端在聊天里照常可用；聊天里的推演不计入试玩的模拟统计，也不画规划回放。
@@ -180,14 +207,24 @@ async def chat(directory, name_request=None, allow_programs=False, sim=False, fr
             await asyncio.to_thread(relay.start)
             print('[chat] 已开启主控模拟中继（/sim/endpoint），聊天里的推演不计入试玩统计', flush=True)
         async with host_runner(cfg, directory, metrics, container, session_id=state['session_id'],
-                               resume=not pending, chat_only=True, naming_only=bool(name_request)) as runner:
+                               resume=not pending, chat_only=True, naming_only=bool(name_request),
+                               include_task=cfg.map_task is None) as runner:
             runner.ready_to_play = state.get('session_kind') == 'ready'
+            naming_action = None
             if name_request:
                 from .save_naming import name_prompt
-                runner.control.enqueue('message', name_prompt())
+                naming_action = runner.control.enqueue('message', name_prompt())
             try:
                 await runner.run()
             finally:
+                if naming_action is not None:
+                    primary = sys.exception()
+                    try:
+                        runner.control.cancel_queued(naming_action, '取名会话已退出，未提交取名请求')
+                    except Exception as cleanup:
+                        if primary is None:
+                            raise
+                        primary.add_note(f'清除未提交的取名请求失败：{cleanup}')
                 if pending and getattr(runner, 'turns', 0):
                     _clear_pending(directory)   # 新会话已经开始：之后按编号接续
             if name_request:
@@ -216,6 +253,16 @@ def main():
     parser.add_argument('--fresh-session', action='store_true',
                         help='接班会话：同一工作区与容器里开一个全新的会话，新建运行目录记下它，之后 --resume 新目录续跑')
     args = parser.parse_args()
+    try:
+        state = load_json(args.run / "run_state.json")
+    except (OSError, ValueError):
+        state = {}                       # 读不出来的运行由 chat() 报告
+    if state.get("agent"):
+        from .game_process import hold_agent_label
+        try:
+            hold_agent_label(state["agent"], state.get("knowledge_profile") == "explore")
+        except RuntimeError as exc:
+            raise SystemExit(str(exc)) from None
     try:
         asyncio.run(chat(args.run.resolve(), args.name_save, args.allow_programs, args.sim, args.fresh_session))
     except BaseException as exc:

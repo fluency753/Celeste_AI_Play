@@ -1,5 +1,6 @@
 """Parallel regression entry: discover-equivalent imports, failure reporting and timing cache."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -44,15 +45,31 @@ class RegressionRunnerTests(unittest.TestCase):
                     pass
             ''')
 
-    def run_main(self, *extra, start=None):
+    def run_main(self, *extra, start=None, env=None):
         result = subprocess.run(
             [sys.executable, str(runner.ROOT / 'tools' / 'run_tests.py'),
              '--start-directory', str(start or self.tests), '--output', str(self.root / 'out'),
              '--timings-cache', str(self.root / 'times.json'), *extra],
-            cwd=runner.ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            cwd=runner.ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
             encoding='utf-8', timeout=30,
         )
         return result.returncode, result.stdout
+
+    def test_worker_git_does_not_inherit_incomplete_command_config(self):
+        write(self.tests, 'git_env_test.py', """
+            import shutil, subprocess, tempfile, unittest
+
+            @unittest.skipUnless(shutil.which("git"), "git unavailable")
+            class GitEnvTests(unittest.TestCase):
+                def test_init(self):
+                    with tempfile.TemporaryDirectory() as root:
+                        result = subprocess.run(['git', 'init', '--bare'], cwd=root, capture_output=True)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+            """)
+        env = {**os.environ, 'GIT_CONFIG_COUNT': '1', 'GIT_CONFIG_KEY_0': 'test.blank'}
+        env.pop('GIT_CONFIG_VALUE_0', None)
+        code, output = self.run_main('--workers', '2', env=env)
+        self.assertEqual(code, 0, output)
 
     def test_parallel_run_passes_counts_and_caches_module_times(self):
         code, out = self.run_main('--workers', '2')

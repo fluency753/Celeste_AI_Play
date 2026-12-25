@@ -138,6 +138,20 @@ def key_file_path(key_file: str) -> Path:
     return path if path.is_absolute() else REPO_ROOT / path
 
 
+# 第三方提供方的密钥以哪个环境变量交给容器里的 Claude Code。
+KEY_VARS = ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY")
+
+
+def provider_key_var(provider: dict) -> str:
+    """密钥传给 Claude Code 用的环境变量名。默认 ANTHROPIC_AUTH_TOKEN：请求头是 Authorization: Bearer，兼容 Anthropic
+    接口的第三方平台（DeepSeek 等）都这样认；Anthropic 官方接口按 API 密钥计费时写 "key_var": "ANTHROPIC_API_KEY"，
+    请求头是 x-api-key（官方接口不收 Bearer 形式的 API 密钥）。"""
+    name = str(provider.get("key_var") or "ANTHROPIC_AUTH_TOKEN")
+    if name not in KEY_VARS:
+        raise SystemExit(f"{provider.get('label') or provider.get('name')} 的 key_var 只能是 {' 或 '.join(KEY_VARS)}，现在是 {name!r}")
+    return name
+
+
 def load_api_key(provider: dict) -> str:
     """第三方提供方的 API 密钥：先看环境变量 key_env，再读本机 key_file（只含密钥，或 KEY=VALUE 形式的 .env）。
     密钥只在内存里传给容器，不写进任何文件、日志或命令行。"""
@@ -236,6 +250,7 @@ class RunConfig:
     mcp_port: int = 47780
     max_minutes: float = 240.0      # 现实时间上限（宽松；主要指标是游戏内计时）
     pause_callback_command: str = ''  # 本机可选的阻塞／错误通知命令，不发给 Player
+    finish_callback_command: str = ''  # 本机可选的试玩结束通知命令，不发给 Player
     max_frames_per_act: int = 600   # 单次 act 最多推进的帧数（速通模式；探索模式用 explore_act_frames，见 modes.act_frame_cap）
     min_frames_per_act: int = 1     # 单次 act 最少推进的帧数（两种模式；不超过上限，见 modes.act_frame_min）
     play_speed: int = 1             # 智能体动作块的推进速度（1 = 实时 60 帧/秒）

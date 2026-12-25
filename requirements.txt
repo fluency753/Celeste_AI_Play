@@ -3,3 +3,4 @@ pillow>=11
 uvicorn>=0.30
 pywebview>=6.2 ; sys_platform == "win32"
 numpy>=2
+PyYAML>=6.0.3,<7

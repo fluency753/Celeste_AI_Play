@@ -4,9 +4,11 @@ using Celeste;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using MonoMod.RuntimeDetour;
+using Mono.Cecil;
 using Mono.Cecil.Cil;
 using Monocle;
 using MonoMod.Cil;
+using MonoMod.Utils;
 
 namespace CelesteAI.Bridge;
 
@@ -18,6 +20,7 @@ namespace CelesteAI.Bridge;
 internal static class Hooks {
     private static Hook? endDrawHook;
     private static ILHook? menuConfirmationHook;
+    private static ILHook? retryRegistrationHook;
     private static Hook? chapterEntryHook;
     private static Hook? fileContinueHook, fileNewGameHook, firstAreaHook, levelEntryHook;
     private static Hook? summitCreditsEndHook;
@@ -27,6 +30,7 @@ internal static class Hooks {
 
     public static void Load() {
         InstallMenuGuard();
+        InstallRetryRegistration();
         InstallEntryGuard();
         InstallSummitCreditsHook();
         InstallPico8Guard();
@@ -61,6 +65,8 @@ internal static class Hooks {
         summitCreditsEndHook?.Dispose(); summitCreditsEndHook = null;
         try { menuConfirmationHook?.Dispose(); } catch (Exception e) { Log.Error("chapter reset guard: removing the menu hook failed: " + e.Message); }
         menuConfirmationHook = null;
+        try { retryRegistrationHook?.Dispose(); } catch (Exception e) { Log.Error("native retry registration: removing the hook failed: " + e.Message); }
+        retryRegistrationHook = null;
         endDrawHook?.Dispose();
         endDrawHook = null;
         On.Celeste.Celeste.RenderCore -= OnRenderCore;
@@ -147,6 +153,58 @@ internal static class Hooks {
             levelEntryHook?.Dispose(); levelEntryHook = null;
             Log.Error("map entry guard unavailable: installing the hook failed: " + e);
         }
+    }
+
+    private static void InstallRetryRegistration() {
+        if (ChapterResetGuard.NativeRetryCallback == null) return;
+        try {
+            retryRegistrationHook = new ILHook(typeof(Level).GetMethod("orig_Pause",
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!, ILRetryRegistration);
+        } catch (Exception e) {
+            Log.Error("native retry registration hook unavailable: " + e);
+        }
+    }
+
+    // Look for the verified native Retry callback, then the Pressed registration
+    // in that button's construction. Do not depend on its delegate being passed
+    // directly to Pressed: other IL hooks may compose several decorators there.
+    private static void ILRetryRegistration(ILContext il) {
+        var native = ChapterResetGuard.NativeRetryCallback;
+        var cursor = new ILCursor(il);
+        if (native == null || !cursor.TryGotoNext(MoveType.Before, instruction =>
+                instruction.OpCode == OpCodes.Ldftn && instruction.Operand is MethodReference method &&
+                method.Name == native.Name && method.DeclaringType.FullName == native.DeclaringType!.FullName!.Replace('+', '/') &&
+                method.ResolveReflection() == native)) {
+            Log.Error("native retry registration unavailable: Retry callback construction not found");
+            return;
+        }
+
+        Instruction callbackLoad = cursor.Next!;
+        Instruction? registration = null;
+        for (var instruction = callbackLoad.Next; instruction != null; instruction = instruction.Next) {
+            if (instruction.MatchCallvirt(typeof(TextMenu.Item), nameof(TextMenu.Item.Pressed))) {
+                if (registration != null) break;
+                registration = instruction;
+            }
+            if (registration != null && instruction.MatchCallvirt(typeof(TextMenu), nameof(TextMenu.Add))) {
+                // Before ldftn the original instance target is already on the
+                // stack, even when another hook decorates the resulting Action.
+                var target = new VariableDefinition(il.Method.Module.TypeSystem.Object);
+                il.Body.Variables.Add(target);
+                cursor.Goto(callbackLoad, MoveType.Before);
+                cursor.Emit(OpCodes.Dup);
+                cursor.Emit(OpCodes.Stloc, target);
+                cursor.Goto(registration, MoveType.After);
+                cursor.Emit(OpCodes.Dup);
+                cursor.Emit(OpCodes.Ldarg_0);
+                cursor.Emit(OpCodes.Ldloc, target);
+                cursor.EmitDelegate<Action<TextMenu.Item, Level, object>>(ChapterResetGuard.RegisterNativeRetry);
+                return;
+            }
+            if (instruction.MatchNewobj<TextMenu.Button>() || instruction.OpCode == OpCodes.Ret)
+                break;
+        }
+        Log.Error("native retry registration unavailable: Retry button registration not found");
     }
 
     // MonoMod re-runs this whenever the hook chain of TextMenu.orig_Update changes (e.g. another mod hooks it), so it

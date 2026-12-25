@@ -8,6 +8,11 @@ set -e
 if [ "${CELESTE_CODEX_PLAYER_LOGIN:-}" = 1 ]; then
     sed -i 's|"/home/agent/\.codex/auth\.json"|"/var/lib/celeste-codex-login/auth.json", "/var/lib/celeste-codex-login/log"|' /etc/codex/requirements.toml
 fi
+# 主控按本机设置给这个智能体开了显卡（configs/local.container.json 的 gpu_agents，docker run --gpus all）：
+# Claude Code 的 Bash 沙箱固定用 bwrap --dev /dev，会把显卡设备藏起来，所以关掉 Bash 沙箱；容器与防火墙照旧。
+if [ "${CELESTE_GPU:-}" = 1 ]; then
+    python3 /usr/local/lib/celeste/gpu_settings.py /etc/claude-code/managed-settings.json
+fi
 rm -f /run/firewall-ready /run/firewall-failed
 if /usr/local/sbin/init-firewall.sh; then
     touch /run/firewall-ready

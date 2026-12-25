@@ -262,6 +262,31 @@ class WorkspacePreparationTests(unittest.IsolatedAsyncioTestCase):
             runner.assert_not_called()
 
 
+class GameToolPermissionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_claude_may_call_every_game_tool_the_controller_can_register(self):
+        # Claude Code 以 dontAsk 运行：登记了、但没列进 --allowedTools 的游戏工具，一调用就被拒绝
+        from orchestrator.agent import ClaudeRunner
+        from orchestrator.metrics import Metrics
+        from orchestrator.server import build_server
+        for runtime in ('container', 'host'):
+            cfg = RunConfig(agent='test', save='test', model='opus', runtime=runtime, mode='explore', sim=False,
+                            live=True, sim_assist=True, cutscene_mode='agent')
+            with self.subTest(runtime=runtime), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                metrics = Metrics(root / 'metrics.json', 'test', 'opus', 'high', 60)
+                catalog = await build_server(SimpleNamespace(cfg=cfg, metrics=metrics, workspace=root), catalog=True).list_tools()
+                self.assertIn('request_map_entry', [tool.name for tool in catalog])
+                runner = ClaudeRunner(cfg, root, SimpleNamespace(done=False), metrics,
+                                      'celeste-agent-test' if runtime == 'container' else None)
+                try:
+                    with patch('orchestrator.config.find_docker_exe', return_value='docker'), \
+                         patch('orchestrator.config.find_claude_exe', return_value='claude'):
+                        command = runner._command()
+                finally:
+                    runner.close_events()
+                self.assertEqual({'mcp__celeste__' + tool.name for tool in catalog} - set(command), set())
+
+
 class BackgroundTaskTests(unittest.TestCase):
     def test_only_unlimited_container_speedrun_opens_background_tasks(self):
         # 不限额的速通开放后台任务及停止后台命令的工具；探索模式与限额规划仍关闭。开放的工具与每轮的工具列表核对一致。

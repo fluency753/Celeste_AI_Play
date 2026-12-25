@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from orchestrator.control import RunControl
-from orchestrator.conversations import catalog, prepare_target, release_chat, selected_run, switch_session
+from orchestrator.conversations import catalog, prepare_target, release_chat, selected_run, start_chat, switch_session
 
 
 class ConversationTests(unittest.TestCase):
@@ -135,6 +135,31 @@ class ConversationTests(unittest.TestCase):
                 switch_session(self.anchor, self.anchor, "older")
         self.assertFalse((self.anchor / "hud_session.json").exists())
         self.assertEqual(start.call_args.args, (self.anchor,))
+
+    def test_hud_still_tracks_chat_startup_as_codex_refreshes_login(self):
+        from overlay.server import waking
+        host = self.root / 'fixture-host'
+        host.mkdir()
+        status = host / 'status.json'
+        status.write_text('{"state":"running"}', encoding='utf-8')
+        elapsed = 0
+        control = RunControl(self.source)
+
+        def wait_for_heartbeat(_):
+            nonlocal elapsed
+            elapsed = 70
+            self.assertTrue(waking(self.source))
+            control.heartbeat(chat_only=True, phase='idle')
+
+        with (patch('orchestrator.background.launch', return_value=(host, {})) as launch,
+              patch('orchestrator.conversations.time.monotonic', side_effect=lambda: elapsed),
+              patch('orchestrator.conversations.time.time', side_effect=lambda: 1000 + elapsed),
+              patch('orchestrator.conversations.time.sleep', side_effect=wait_for_heartbeat)):
+            start_chat(self.source)
+            self.assertTrue(control.snapshot()['connected'])
+            status.write_text('{"state":"exited"}', encoding='utf-8')
+            self.assertFalse(waking(self.source))
+        launch.assert_called_once()
 
     def test_active_game_cannot_be_detached(self):
         control = RunControl(self.anchor)

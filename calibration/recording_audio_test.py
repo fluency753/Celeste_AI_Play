@@ -85,7 +85,7 @@ class RecordingAudioTests(unittest.TestCase):
     def test_old_plugin_is_rejected_before_starting_secondary_mixer(self):
         with tempfile.TemporaryDirectory() as folder:
             call = Mock(return_value={"record_audio_nrt": True, "record_audio_tracks": 2, "clock": {"connected": True, "plugin": {}}})
-            with self.assertRaisesRegex(RecordingError, "更新插件"):
+            with patch.object(Recorder, "PLUGIN_WAIT_S", 0), self.assertRaisesRegex(RecordingError, "更新插件"):
                 self.recorder(folder, call).start()
             call.assert_called_once_with("hello")
 
