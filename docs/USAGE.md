@@ -188,7 +188,7 @@ agent 操作触发关卡街机或主菜单 PICO-8 入口时，在切场景及解
 .\.venv\Scripts\python.exe tools\game_instance.py launch      # 启动副本（Steam 没开时先静默启动 Steam）
 ```
 
-控制台“存档与章节”页的“游戏位置”里也有「创建 AI 专用副本」「启动 AI 副本」两个按钮。
+控制台“存档与章节”页的“游戏位置”里也有「创建 AI 专用副本」「启动 AI 副本」两个按钮。启动副本时按实际进程判断 Steam 是否在运行。若需要启动 Steam，会等待登录记录与当前 Steam 进程相符，最长 180 秒。若已超时，请先在 Steam 确认登录，再启动副本。
 
 创建副本和通过控制台或 `tools/game_instance.py launch` 启动副本时，会关闭副本的原版与 Everest **FMOD Live Update**，给个人游戏保留音频实时调试端口。已有副本在下次通过这些入口启动时生效。已有副本若启用了 `EverestXDGFlag` 的共享 Mod 目录，或将 `EVEREST_SAVEPATH` 指向副本外，控制台会显示相关配置错误。首次升级到此版本时，在项目虚拟环境中运行 `python -m pip install -r requirements.txt`。
 

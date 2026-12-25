@@ -512,32 +512,39 @@ def _steam_registry():
     import winreg
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r'Software\Valve\Steam') as key:
         exe = winreg.QueryValueEx(key, 'SteamExe')[0]
-    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r'Software\Valve\Steam\ActiveProcess') as key:
-        user = winreg.QueryValueEx(key, 'ActiveUser')[0]
-    return exe, user
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r'Software\Valve\Steam\ActiveProcess') as key:
+            pid = winreg.QueryValueEx(key, 'pid')[0]
+            user = winreg.QueryValueEx(key, 'ActiveUser')[0]
+    except OSError:
+        return exe, 0, 0
+    return exe, user, pid
 
 
 def _steam_user() -> int:
     try:
-        return int(_steam_registry()[1] or 0)
+        _, user, pid = _steam_registry()
+        return int(user) if user and pid and steam_running(pid) else 0
     except (OSError, ValueError):
         return 0
 
 
-def steam_running() -> bool:
+def steam_running(pid: int | None = None) -> bool:
     """steam.exe 在运行（tasklist 也看得到以管理员身份运行的）。"""
     if sys.platform != 'win32':
         return False
     import csv
     out = subprocess.run(['tasklist', '/FI', 'IMAGENAME eq steam.exe', '/FO', 'CSV', '/NH'], capture_output=True,
                          text=True, errors='replace', creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)).stdout
-    return any(len(row) > 1 and row[0].lower() == 'steam.exe' for row in csv.reader(out.splitlines()))
+    return any(len(row) > 1 and row[0].lower() == 'steam.exe' and (pid is None or row[1] == str(pid))
+               for row in csv.reader(out.splitlines()))
 
 
 def steam_ready() -> bool:
     """Steam 在运行。登录后 Steam 通常在注册表 ActiveProcess 记下登录的用户；但实测 Steam 重新打开后它可能一直是 0，
     《蔚蓝》照样能连上 Steam，所以 steam.exe 进程在就算（没登录时游戏启动后会退出，launch 会报告）。"""
-    return _steam_user() != 0 or steam_running()
+    # 进程退出后 ActiveUser 可能仍非零，不能单凭注册表跳过启动。
+    return steam_running()
 
 
 def ensure_steam(wait_s: float = 180, log=print) -> None:

@@ -212,13 +212,54 @@ class LaunchTests(unittest.TestCase):
                 patch.object(game_instance, 'steam_running', return_value=False):
             self.assertFalse(game_instance.steam_ready())
 
+    def test_stale_login_waits_for_the_new_steam_process_and_user(self):
+        from unittest.mock import MagicMock
+        registry = MagicMock()
+        values = {'SteamExe': 'steam.exe', 'ActiveUser': 1234, 'pid': 100}
+        registry.QueryValueEx.side_effect = lambda key, name: (values[name], 0)
+        running = []
+        polls = []
+
+        def tasklist(*args, **kwargs):
+            return MagicMock(stdout=''.join(f'"steam.exe","{pid}","Console"\n' for pid in running))
+
+        def advance(_):
+            polls.append((values['pid'], values['ActiveUser']))
+            if len(polls) == 1:
+                running.append(200)  # 客户端更新后已换进程，注册表还是旧的登录记录
+            elif len(polls) == 2:
+                values.update(pid=200, ActiveUser=0)
+            elif len(polls) == 3:
+                values.update(ActiveUser=1234)
+            else:
+                self.fail('新进程已登录，仍未返回')
+
+        with patch.dict(sys.modules, winreg=registry), patch.object(game_instance.sys, 'platform', 'win32'), \
+                patch.object(game_instance.subprocess, 'run', side_effect=tasklist), \
+                patch.object(game_instance, '_detached') as start, patch.object(game_instance.time, 'sleep', advance):
+            self.assertFalse(game_instance.steam_ready())
+            game_instance.ensure_steam(log=lambda _: None)
+            game_instance.ensure_steam(log=lambda _: None)
+        start.assert_called_once_with(['steam.exe', '-silent'])
+        self.assertEqual(polls, [(100, 1234), (100, 1234), (200, 0)])
+
     def test_a_freshly_started_steam_is_awaited_until_it_logs_in(self):
         users = iter([0, 0, 1234])
         with patch.object(game_instance, 'steam_ready', return_value=False), \
-                patch.object(game_instance, '_steam_registry', return_value=('steam.exe', 0)), \
+                patch.object(game_instance, '_steam_registry', return_value=('steam.exe', 0, 0)), \
                 patch.object(game_instance, '_steam_user', side_effect=lambda: next(users)), \
                 patch.object(game_instance, '_detached') as start, patch.object(game_instance.time, 'sleep'):
             game_instance.ensure_steam(log=lambda _: None)
+        start.assert_called_once_with(['steam.exe', '-silent'])
+
+    def test_stale_login_does_not_skip_timeout_when_the_new_client_never_registers(self):
+        with patch.object(game_instance, '_steam_registry', return_value=('steam.exe', 1234, 100)), \
+                patch.object(game_instance, 'steam_running', return_value=False), \
+                patch.object(game_instance, '_detached') as start, \
+                patch.object(game_instance.time, 'monotonic', side_effect=[0, 1, 11]), \
+                patch.object(game_instance.time, 'sleep'):
+            with self.assertRaisesRegex(RuntimeError, '没有登录完成'):
+                game_instance.ensure_steam(wait_s=10, log=lambda _: None)
         start.assert_called_once_with(['steam.exe', '-silent'])
 
     def launch(self, poll, *, on_spawn=None, running=(), background=False):
