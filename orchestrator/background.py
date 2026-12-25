@@ -130,10 +130,11 @@ def worker(manifest):
     mutex = None
     try:
         if not data.get("probe") and data.get("service") not in {"hud", "hud-window"}:
-            from .lines import argv_port, by_bridge, controller_mutex
-            arguments = data["arguments"]
-            bridge_port = argv_port(arguments, "--bridge-port", 47774)
-            port = argv_port(arguments, "--mcp-port", 47780)
+            from .lines import by_bridge, controller_mutex, controller_ports
+            bridge_port, port = controller_ports(data["arguments"], root=ROOT)
+            if data.get('service', 'play') == 'play':
+                # Pin the same endpoints in the child even if the source directory changes.
+                data["arguments"] = [*data["arguments"], '--bridge-port', str(bridge_port), '--mcp-port', str(port)]
             kernel = ctypes.WinDLL("kernel32", use_last_error=True)
             kernel.CreateMutexW.restype = ctypes.c_void_p
             ctypes.set_last_error(0)

@@ -413,6 +413,23 @@ class ModMapSaveTests(unittest.TestCase):
             self.enter(game)
         self.assertEqual([k for _, k in game.keys], ['P'])         # 只打开过暂停菜单，没有保存退出
 
+    def test_recording_setup_does_not_save_and_reload_the_same_collab(self):
+        from unittest.mock import Mock
+        from orchestrator import run
+        from orchestrator.config import RunConfig
+        from orchestrator.chapter_recording import ChapterRecording
+        for recording in (True, False):
+            with self.subTest(recording=recording):
+                cfg = RunConfig(agent='fixture', save='s', model='fixture', chapter=4, save_slot=3, recording_mode='chapter')
+                game = ModMapGame(20, 'StrawberryJam2021/1-Beginner/NotYourBadeline', lobby=True)
+                game.close = Mock()
+                recorder = Mock(spec=ChapterRecording, started=False) if recording else None
+                with patch('tools.bridge_client.BridgeClient', return_value=game), self.assertRaisesRegex(RuntimeError, '先返回大厅'):
+                    run.enter_save(cfg, recorder)
+                self.assertEqual(game.keys, [('level', 'P')])
+                if recording:
+                    recorder.start.assert_not_called()
+
     def test_travel_leaves_a_mod_map_set_too(self):
         game = ModMapGame(20)
         self.assertEqual(travel_to(game, 's', 4, (0, 1), save_slot=3)['level']['sid'], RIDGE)

@@ -98,11 +98,15 @@ SOURCE_NAMES = {"explicit": "命令行参数", "env": "环境变量 CELESTE_DIR"
                 "deploy": "部署向导", "running": "正在运行的游戏", "steam": "Steam 库"}
 
 
-def _configured_sources(explicit=None) -> list[tuple[Path, str]]:
+def _configured_sources(explicit=None, *, accept=None) -> list[tuple[Path, str]]:
     configured = [(explicit, "explicit"), (os.environ.get("CELESTE_DIR"), "env"),
                   (_console_prefs().get("celeste_dir"), "console"), (_deploy_answers().get("celeste_dir"), "deploy")]
     found: list[tuple[Path, str]] = []
     for item, source in configured:
+        if item is not None and not isinstance(item, (str, os.PathLike)):
+            if any(accept is None or accept(path) for path, _ in found):
+                continue  # A lower-priority setting cannot invalidate an eligible selection.
+            raise ValueError(f'{SOURCE_NAMES[source]}的 celeste_dir 必须是目录路径')
         if item and Path(item).is_dir() and Path(item) not in [p for p, _ in found]:
             found.append((Path(item), source))
     return found
@@ -114,8 +118,8 @@ def configured_dir() -> Path | None:
     return found[0][0] if found else None
 
 
-def _celeste_sources(explicit=None) -> list[tuple[Path, str]]:
-    found = _configured_sources(explicit)
+def _celeste_sources(explicit=None, *, accept=None) -> list[tuple[Path, str]]:
+    found = _configured_sources(explicit, accept=accept)
     if found:
         return found
     for path, source in [(running_game_dir(), "running"), *[(p, "steam") for p in steam_app_dirs("Celeste")]]:
@@ -124,12 +128,13 @@ def _celeste_sources(explicit=None) -> list[tuple[Path, str]]:
     return found
 
 
-def celeste_dir_info() -> dict:
+def celeste_dir_info(*, accept=None, configured_only=False) -> dict:
     """控制台显示用：现在用的游戏目录与它从哪里来。"""
-    found = _celeste_sources()
-    if not found:
-        return {"path": None, "source": None, "source_name": None}
-    path, source = found[0]
+    found = _configured_sources(accept=accept) if configured_only else _celeste_sources(accept=accept)
+    selected = next((item for item in found if accept is None or accept(item[0])), None)
+    if selected is None:
+        return {"path": None, "source": None, "source_name": None, **({"excluded": True} if found else {})}
+    path, source = selected
     from .game_instance import info
     instance = info(path)
     return {"path": str(path), "source": source, "source_name": SOURCE_NAMES[source],

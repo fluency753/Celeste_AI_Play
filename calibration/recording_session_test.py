@@ -64,6 +64,22 @@ class RecordingSessionTests(unittest.TestCase):
             recorder.start()
         return recorder
 
+    def test_successor_of_frozen_map_run_keeps_the_same_recording(self):
+        from orchestrator.chat import successor_run
+        from orchestrator.map_task import MapTask
+        from orchestrator.session_store import write_json
+        self.start().retain()
+        self.advance(3)
+        target = {'sid': 'fixture', 'mode': 0}
+        task = MapTask({'goals': [{'kind': 'clear', 'map': target}]}, {'maps': [target]}, self.first, 4)
+        write_json(self.first / 'run_state.json', {'session_id': 'old', 'play_scope': 'map_task', 'map_task': task.spec})
+        write_json(self.first / 'summary.json', {'game_released': False})
+        successor = successor_run(self.first)
+        saved = Recorder.saved_session(successor)
+        self.assertEqual(saved, Recorder.saved_session(self.first))
+        Recorder.validate_resume(saved, self.hello)
+        self.assertFalse((successor / 'recording').exists())
+
     def test_start_right_after_obs_waits_for_the_plugins_first_status(self):
         # 插件连上约半秒后才报第一条状态，桥接收到它才算连上：OBS 刚启动就开录，头几次问到的还是“没连上、没有状态”
         ready, asked = self.hello['clock'], []
@@ -555,18 +571,23 @@ class RecordingSessionTests(unittest.TestCase):
         runs = self.root/'runs'
         runs.mkdir()
         latest = runs/'latest.txt'
-        latest.write_text(str(self.second), encoding='utf-8')
+        custom = self.root / 'custom'
+        custom.mkdir()
+        (custom / 'run_state.json').write_text(json.dumps({'bridge_port': 47888}), encoding='utf-8')
+        from orchestrator import lines
+        lines.publish_latest(self.first, 47774, root=self.root)
+        lines.publish_latest(custom, 47888, root=self.root)
         with patch.object(run, 'REPO_ROOT', self.root), \
              patch.object(run, 'parse_args', return_value=(cfg, args)), \
              patch.object(run, 'port_free', return_value=True), \
              patch('orchestrator.bridge_requirements.preflight_bridge', return_value=self.hello), \
-             patch.object(run, 'make_run_dir', return_value=self.second), \
              patch.object(run, 'start_mod_hud', side_effect=RuntimeError('startup failed')), \
              patch.object(run, 'close_obs') as close_obs, \
              patch('tools.bridge_client.BridgeClient') as bridge:
             with self.assertRaises(RuntimeError):
                 run.main()
-        self.assertEqual(latest.read_text(encoding='utf-8'), str(self.first))
+        self.assertEqual(latest.read_text(encoding='utf-8'), str(custom))
+        self.assertEqual(lines.latest_run(47774, root=self.root), self.first)
         self.assertTrue(cfg._keep_frozen)
         close_obs.assert_not_called()
         bridge.assert_not_called()

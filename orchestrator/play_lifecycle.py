@@ -11,6 +11,8 @@ WAITING_TOOLS = frozenset({'observe', 'narrate', 'request_map_entry'})
 
 
 class PlayLifecycle:
+    _map_waiting = False
+
     def _play_budget_remaining(self):
         return self.cfg.budget_seconds - self.metrics.elapsed()
 
@@ -31,6 +33,9 @@ class PlayLifecycle:
             self.metrics.pause(status=status)
 
     def _release_play_time(self):
+        if self._map_waiting:
+            self.metrics.update(status='map_wait')
+            return
         if self.pause_at is not None:
             self.paused_seconds += time.monotonic() - self.pause_at
             self.pause_at = None
@@ -50,39 +55,47 @@ class PlayLifecycle:
 
     async def _wait_for_map_decision(self, connected):
         """智能体申请了范围外的地图，刚结束的这一轮又没做别的事：等用户决定，不自动续轮。
-        等待期间不操作游戏，现实用时停表。申请有了结果、用户发来消息或留言、暂停、停止或执行器断开时返回。
-        返回这次有没有等。"""
+        操作员暂停与审批等待各自持有停表原因。暂停时仍处理消息和决定，由外层轮次门禁决定能否恢复。"""
+        if self.control is None or self.chat_only:
+            return False
         asked = self._open_map_requests()
         did_other_work = (self.metrics.state.tool_calls or 0) - self._tools_before_turn > self._waiting_tools
-        if not asked or did_other_work or self.control is None or self.chat_only:
-            return False
 
-        def undecided():
-            return (connected() and not (self.stop_requested or self.paused or self.pausing or self.session.done)
-                    and not self.pending_messages and not self.note_reminders.has_user_message()
-                    and (self._deciding_map_entry or self._open_map_requests() == asked))
+        def waiting():
+            if not connected() or self._play_stop_requested():
+                return False
+            # The last request disappears from pending before Bridge acknowledges it.
+            if self._deciding_map_entry:
+                return True
+            return (bool(asked) and not did_other_work and not self.pending_messages
+                    and not self.note_reminders.has_turn_message() and self._open_map_requests() == asked)
 
-        if not undecided():
+        if not waiting():
             return False
-        names = '、'.join(asked.values())
-        print(f'[run] 智能体申请进入范围外的地图（{names}），等用户批准或拒绝', flush=True)
-        if asked != self._announced_map_requests:
+        if asked and not self._deciding_map_entry and asked != self._announced_map_requests:
+            names = '、'.join(asked.values())
+            print(f'[run] 智能体申请进入范围外的地图（{names}），等用户批准或拒绝', flush=True)
+            surface = '专用 HUD' if getattr(self.cfg, '_private_player_control', False) else '控制台'
             self._announced_map_requests = asked
             from .telemetry import publish
             try:
                 publish(self.run_dir, 'system:map-wait:' + ':'.join(asked),
-                        f'智能体申请进入范围外的地图：{names}。等你在控制台批准或拒绝，期间不操作游戏，现实用时不走。',
+                        f'智能体申请进入范围外的地图：{names}。等你在{surface}批准或拒绝，期间不操作游戏，现实用时不走。',
                         role='system', kind='系统')
             except OSError as error:
                 print(f'[run] 等待批准的提示未写入 HUD：{error}', flush=True)
+        self._map_waiting = True
         self._hold_play_time('map_wait')
-        while undecided():
-            if self.control_task is not None and self.control_task.done():
-                await self.control_task
-                break
-            await asyncio.sleep(.1)
-        if not (self.stop_requested or self.paused or self.pausing or self.session.done):
-            self._release_play_time()
+        try:
+            while waiting():
+                if self.control_task is not None and self.control_task.done():
+                    await self.control_task
+                    break
+                await asyncio.sleep(.1)
+        finally:
+            self._map_waiting = False
+            if not (self.stop_requested or self.paused or self.pausing or self.session.done):
+                self._release_play_time()
         return True
 
     def _continue_turn_prompt(self, prepare_text=None):

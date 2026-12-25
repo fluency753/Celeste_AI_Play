@@ -254,6 +254,10 @@ class RecordedMCPServer(MCPServer):
                 if warning and isinstance(exc, Exception):
                     raise ToolError(str(exc) + '；' + warning) from exc
                 raise
+            take = getattr(self.journal.session, 'host_map_decisions', None)
+            if take is not None:
+                for text in take():
+                    result.content.append(TextContent(type='text', text=text))
             warning = self.journal.finish(record, result=result)
             if warning:
                 result.content.append(TextContent(type='text', text=warning))

@@ -28,11 +28,14 @@ def held_notes(owner):
     return '\n\n'.join(text for _, text in held)
 
 
-def map_decision(request):
+def map_decision(request, total):
+    index = request['index']
+    scope = f'第 {index + 1} 个目标' if index < total else '最终结算的越界恢复'
     label = f"{request['name']}（SID {request['map']['sid']}，mode {request['map']['mode']}）"
     if request['state'] == 'approved':
-        return f'用户批准了范围外地图的申请：{label}。这张地图和返回所属大厅的路线已放行，到当前目标完成为止。'
-    return f'用户拒绝了范围外地图的申请：{label}。这张地图仍然不能进入。'
+        return (f'用户批准了范围外地图的申请：{label}。放行仅适用于{scope}，含返回所属大厅的路线。'
+                '若已进入下一目标，此授权已过期。')
+    return f'用户拒绝了范围外地图的申请：{label}。这次申请没有扩大{scope}的放行范围。'
 
 
 def mark_note(owner, ident, detail):
@@ -153,6 +156,8 @@ class SessionControls(PlayLifecycle):
             self.session.token_boundary_wake = lambda: loop.call_soon_threadsafe(self._token_event.set)
         if self.session is not None:
             self.session.note_reminders = self.note_reminders
+            if not self.chat_only:
+                self.session.map_decision_sink = self._notify_map_decision
             self.session.control_guard = self._game_guard
             self.session.tool_guard = self._tool_guard
             self.session.request_pause = self._agent_pause
@@ -580,6 +585,22 @@ class SessionControls(PlayLifecycle):
             self.pending_messages.append({**row, 'text': note})
             self.control.mark(row['id'], 'waiting', status + '，正在通知 agent')
 
+    def _restore_map_decisions(self):
+        # The exclusive Codex runner exists before the game and task are attached.
+        # Restore after connect, before controls can accept new decisions.
+        if not self.chat_only and (task := getattr(self.session, 'map_task', None)):
+            for request in task.decision_history():
+                self._notify_map_decision(request, history=True)
+
+    def _notify_map_decision(self, request, *, history=False):
+        if self.external_transport:
+            return  # The desktop polls the saved decision instead of accepting turn input.
+        facts = map_decision(request, len(self.session.map_task.goals))
+        if history:
+            facts = '续跑时核对当前目标的历史决定。' + facts
+        self.note_reminders.system_message('map_task_entry:' + request['id'],
+            notification('map_task_entry', facts=facts, cfg=self.cfg))
+
     def _resume_play(self):
         was_paused = self.paused
         if not getattr(self, 'model_waiting', False):
@@ -674,11 +695,18 @@ class SessionControls(PlayLifecycle):
                             request = json.loads(row['text'])
                             self._deciding_map_entry = True     # 结果排进通知之前，等着的会话先不续轮
                             try:
-                                decided = await asyncio.to_thread(self.session.resolve_map_entry, request['id'], request['approve'])
+                                await asyncio.to_thread(self.session.resolve_map_entry, request['id'], request['approve'])
+                            except (OSError, RuntimeError) as exc:
+                                saved = next((r for r in self.session.map_task.unsynced_decisions()
+                                              if r['id'] == request['id']), None)
+                                if not saved:
+                                    raise
+                                label = '批准' if request['approve'] else '拒绝'
+                                text = (f"已保存用户{label} {saved['map']['sid']}（mode {saved['map']['mode']}）的决定，"
+                                        "尚未确认桥接同步。可重试同步，确认前请勿尝试入场。")
                                 if not self.external_transport:
-                                    # 随下一次工具结果或下一轮送达：不打断正在进行的一轮，暂停时也不唤起会话
-                                    self.note_reminders.system_message('map_task_entry:' + decided['id'],
-                                        notification('map_task_entry', facts=map_decision(decided), cfg=self.cfg))
+                                    self.note_reminders.system_message('map_task_entry:' + request['id'], text)
+                                raise RuntimeError(f'{text} {exc}') from exc
                             finally:
                                 self._deciding_map_entry = False
                             self.control.mark(row['id'], 'submitted', '已批准地图申请' if request['approve'] else '已拒绝地图申请')
@@ -995,10 +1023,8 @@ class SessionControls(PlayLifecycle):
                 self._bridge_reload_failed = False
                 self.paused = (self.session.done or getattr(self, '_model_catalog_fault', False)
                                or result.get('owner_was_paused', was_paused))
-                if not self.paused and self.pause_at is not None:
-                    self.paused_seconds += time.monotonic() - self.pause_at
-                    self.pause_at = None
-                    self.metrics.resume(quota=False)
+                if not self.paused:
+                    self._release_play_time()
             if result.get('phase') == 'aborted':
                 # Nothing was committed: the original bridge, room and observation stay valid.
                 self.control.mark(row['id'], 'submitted', '已撤销尚未提交的重载交接，原桥接继续运行，游戏与录像未改变')

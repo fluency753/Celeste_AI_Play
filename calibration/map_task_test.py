@@ -10,10 +10,14 @@ from pathlib import Path
 from unittest.mock import Mock, call, patch
 from urllib.request import Request, urlopen
 
+from calibration.isolation import generated_dirs_fixture
 from orchestrator.launch_options import build
 from orchestrator.map_task import Map, MapTask, validate_task
 from orchestrator.run import parse_args
 from orchestrator.session_store import load_json, write_json
+
+
+setUpModule, tearDownModule = generated_dirs_fixture()
 
 
 def identity(sid, mode=0):
@@ -111,6 +115,16 @@ class MapTaskTest(unittest.TestCase):
         self.observe(task, menu='OuiChapterPanel', frame=11)
         self.assertTrue(task.state['completed'])
 
+    def test_blocked_lobby_return_is_a_destination_check(self):
+        from orchestrator.action_policy import block_note
+        note = block_note({'rule_id': 'map_task.lobby_return', 'action': 'return_to_map'})
+        self.assertNotIn('没有这项权限', note)
+        self.assertIn('未进入目的地', note)
+        self.assertIn('request_map_entry', note)
+        note = block_note({'rule_id': 'map_task.scope', 'action': 'enter_map', 'actual': OTHER})
+        self.assertIn(OTHER['sid'], note)
+        self.assertIn('mode 0', note)
+
     def test_approval_covers_only_exact_target_and_its_lobby(self):
         task = self.task(goal('clear', MAP_B))
         request = task.request(OTHER, '解锁入口')
@@ -137,6 +151,33 @@ class MapTaskTest(unittest.TestCase):
         self.assertFalse(task.state['completed'])
         self.observe(task, fact(4, 'enter', BOTTOM), live=BOTTOM)
         self.assertTrue(task.state['completed'])
+
+    def test_resume_validates_saved_admissions_before_overwriting_the_checkpoint(self):
+        task = self.task(goal('clear', MAP_B))
+        request = task.request(OTHER, '投稿图')
+        catalog = {'maps': [row for row in CATALOG['maps'] if row['sid'] != OTHER['sid']]}
+        for status in ('pending', 'sync_pending', 'granted'):
+            if status == 'sync_pending':
+                task.resolve(request['id'], True, require_sync=True)
+            elif status == 'granted':
+                task.confirm_decisions()
+            before = task.path.read_bytes()
+            with self.subTest(status=status), self.assertRaisesRegex(ValueError, OTHER['sid']):
+                MapTask(task.spec, catalog, self.dir, 4)
+            self.assertEqual(before, task.path.read_bytes())
+
+    def test_campaign_activation_retires_only_requests_now_in_scope(self):
+        task = self.task(goal('enter', BOTTOM), start=START, campaign={'kind': 'level_set_tree', 'id': 'Ascensia'})
+        pond = task.request(POND, '前往水池')
+        other = task.request(OTHER, '其他图')
+        self.observe(task, fact(1, 'enter', START), live=START)
+        self.assertEqual(task.request(POND, '查询')['state'], 'allowed')
+        self.assertEqual(task.pending_requests(), [other])
+        self.assertEqual(load_json(task.path)['requests'][0]['state'], 'covered')
+        with self.assertRaisesRegex(ValueError, '过期'):
+            task.resolve(pond['id'], False)
+        task.resolve(other['id'], False)
+        self.assertFalse(task.pending_requests())
 
     def test_pre_authorized_target_reached_before_start_is_not_credited(self):
         task = self.task(goal('enter', BOTTOM), start=START, allow=[BOTTOM],
@@ -321,6 +362,70 @@ class MapTaskTest(unittest.TestCase):
                 parse_args()
             self.assertIn('原地图目标已全部登记完成', error.getvalue())
 
+    def test_new_task_rejection_keeps_frozen_run_and_calls_back(self):
+        from orchestrator import lines, run
+        frozen = self.dir / 'runs' / 'fixture' / '20261210-011000'
+        frozen.mkdir(parents=True)
+        write_json(frozen / 'run_state.json', {'bridge_port': 47774})
+        lines.publish_latest(frozen, 47774, root=self.dir)
+        hello = {'map_task': True, 'campaign_catalog': 1, 'chapter_recording': 1}
+        client = Mock()
+        client.call.side_effect = lambda kind: hello if kind == 'hello' else {'catalog_version': 1, **CATALOG}
+        args = ['orchestrator.run', '--agent', 'fixture', '--save', 'fixture', '--no-agent', '--no-record',
+                '--save-slot', '4', '--pause-callback-command', 'fixture-only', '--map-task',
+                json.dumps({'goals': [goal('clear', identity('absent'))]})]
+        with (patch.object(sys, 'argv', args), patch.object(run, 'REPO_ROOT', self.dir),
+              patch('tools.bridge_client.BridgeClient', return_value=client),
+              patch('orchestrator.bridge_requirements.preflight_bridge', return_value=hello),
+              patch('orchestrator.run.port_free', return_value=True), patch('orchestrator.parked_run.check_reserved_slot'),
+              patch('orchestrator.pause_callback.PauseCallback.notify') as notify,
+              patch('orchestrator.run.enter_save') as enter, self.assertRaisesRegex(ValueError, '未加载地图')):
+            run.main()
+        enter.assert_not_called()
+        notify.assert_called_once()
+        self.assertEqual(lines.latest_run(47774, root=self.dir), frozen)
+        self.assertEqual(lines.latest_run(root=self.dir), frozen)
+        self.assertEqual(len(list(frozen.parent.glob('*/controller_error.txt'))), 1)
+
+    def test_successor_resume_keeps_extension_progress_and_slot_ports(self):
+        from orchestrator import lines, run
+        from orchestrator.chat import successor_run
+        source = self.dir / 'original'
+        source.mkdir()
+        task = MapTask({'goals': [goal('enter', MAP_B), goal('clear', MAP_B)]}, CATALOG, source, 4)
+        state = {'agent': 'fixture', 'save': 'fixture', 'save_slot': 4, 'engine': 'codex', 'sim': False,
+                 'mode': 'explore', 'play_scope': 'map_task', 'cutscene_mode': 'agent', 'map_task': task.spec,
+                 'bridge_port': 47784, 'mcp_port': 47781}
+        write_json(source / 'run_state.json', state)
+        write_json(source / 'metrics.json', {})
+        write_json(source / 'campaign_catalog.json', CATALOG)
+        self.observe(task, fact(1, 'enter', MAP_B), live=MAP_B)
+        task.append_goal(goal('clear', OTHER), 2)
+        task.resolve(task.request(SIDE, '前置')['id'], True)
+        target = successor_run(source)
+        self.assertEqual(load_json(target / 'map_task.json'), load_json(task.path))
+        self.assertEqual(load_json(target / 'campaign_catalog.json'), CATALOG)
+        argv = ['orchestrator.run', '--agent', 'fixture', '--save', 'fixture', '--no-agent', '--no-record',
+                '--resume=' + str(target)]
+        with patch.object(sys, 'argv', argv.copy()), patch('orchestrator.game_process.hold_cli_controller_lease') as lease:
+            run.claim_controller_lease()
+            lease.assert_called_once_with(bridge_port=47784)
+            cfg, args = parse_args()
+        self.assertEqual((cfg.bridge_port, cfg.mcp_port), (47784, 47781))
+        with (patch.object(sys, 'argv', [*argv[:-1], '--resum=' + str(target)]),
+              redirect_stderr(StringIO()) as error, self.assertRaises(SystemExit)):
+            parse_args()
+        self.assertIn('--resum=', error.getvalue())
+        self.assertEqual(lines.controller_ports(argv + ['--bridge-port=47888', '--mcp-port', '47891']), (47888, 47891))
+        hello = {'map_task': True, 'campaign_catalog': 1, 'chapter_recording': 1}
+        client = Mock()
+        client.call.side_effect = lambda kind: hello if kind == 'hello' else {'catalog_version': 1, **CATALOG}
+        with (patch('tools.bridge_client.BridgeClient', return_value=client),
+              patch('orchestrator.bridge_requirements.preflight_bridge', return_value=hello)):
+            run.prepare_game_start(cfg, args, args.previous)
+        run.start_map_task(cfg, self.dir / 'resumed')
+        self.assertEqual(load_json(cfg._map_task_runtime.path), load_json(task.path))
+
     def test_resume_adopts_one_checkpoint_even_if_an_append_arrives_after_parsing(self):
         from orchestrator.run import _main
 
@@ -349,7 +454,7 @@ class MapTaskTest(unittest.TestCase):
              patch('orchestrator.run.port_free', return_value=True), \
              patch('orchestrator.parked_run.check_reserved_slot'), \
              patch('orchestrator.run.make_run_dir', return_value=destination) as make_run, \
-             patch('orchestrator.run.run_log.attach', side_effect=InterruptedError('fixture before game or recorder')):
+             patch('orchestrator.lines.publish_latest', side_effect=InterruptedError('fixture before game or recorder')):
             with self.assertRaisesRegex(ValueError, '须保持原目标顺序'):
                 _main(explicit, explicit_args)
             make_run.assert_not_called()
@@ -415,6 +520,82 @@ class MapTaskRecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def resume_from(self, obs):
         self.session.client.call.return_value = {'obs': obs}
         return await self.action('resume')
+
+    async def test_private_hud_approves_retries_and_appends_without_http_writes(self):
+        from urllib.error import HTTPError
+        from orchestrator.control import RunControl
+        from overlay.player_control_pipe import serve
+        from overlay.server import start_in_thread
+        try:
+            from playwright.async_api import async_playwright, expect
+        except ImportError:
+            self.skipTest('浏览器测试需要 Playwright')
+
+        run = self.session.run_dir
+        (run / 'private_hud_control').touch()
+        write_json(run / 'campaign_catalog.json', CATALOG)
+        write_json(run / 'run_state.json', {'agent': 'fixture', 'engine': 'codex', 'play_scope': 'map_task'})
+        self.runner.control = RunControl(run)
+        request = self.session.request_map_entry(**OTHER, reason='另一座大厅')
+        self.runner._publish_control_state()
+        service = start_in_thread(0, pinned=run)
+        self.addCleanup(service.server_close)
+        self.addAsyncCleanup(asyncio.to_thread, service.shutdown)
+        base = f'http://127.0.0.1:{service.server_port}'
+        for kind, data in [('map_task_entry', {'id': request['id'], 'approve': True}),
+                           ('map_task_append', {'goal': goal('clear', OTHER), 'expected_total': 1})]:
+            payload = json.dumps({'run': str(run), 'kind': kind, 'text': json.dumps(data)}).encode()
+            with self.assertRaises(HTTPError) as error:
+                await asyncio.to_thread(urlopen, Request(base + '/api/control', data=payload,
+                                        headers={'Content-Type': 'application/json'}), timeout=4)
+            with error.exception:
+                self.assertIn('专用 HUD', json.load(error.exception)['error'])
+        self.assertEqual(self.runner.control.pending(), [])
+
+        def submit(directory, kind, text):
+            replies = StringIO()
+            serve(run, [json.dumps([directory, kind, text])], replies)
+            return json.loads(replies.getvalue())
+
+        async with async_playwright() as p:
+            try:
+                browser = await p.chromium.launch()
+            except Exception as error:
+                self.skipTest(f'Chromium unavailable: {error}')
+            try:
+                page = await browser.new_page()
+                await page.expose_function('submitOnPipe', submit)
+                await page.add_init_script('window.pywebview={api:{player_control:window.submitOnPipe}}')
+                await page.goto(base + '/hud')
+                self.session.client.call.side_effect = OSError('sync lost')
+                await page.get_by_role('button', name='批准', exact=True).click()
+                receipt = page.locator('#mapActionStatus')
+                await expect(receipt).to_contain_text('尚未确认桥接同步')
+                self.session.client.call.side_effect = None
+                await page.get_by_role('button', name='重试同步').click()
+                await expect(receipt).to_contain_text('已批准')
+                self.assertIn(Map.read(OTHER), self.task.allowed())
+                self.assertFalse(self.task.unsynced_decisions())
+                self.session.request_map_entry(**SIDE, reason='另一条路')
+                self.session.client.call.side_effect = OSError('sync lost')
+                await page.get_by_role('button', name='拒绝', exact=True).click()
+                await expect(receipt).to_contain_text('尚未确认桥接同步')
+                self.session.client.call.side_effect = None
+                self.session._flush_map_task_admission()
+                await expect(page.get_by_role('button', name='重试同步')).to_have_count(0)
+                await expect(receipt).not_to_contain_text('重试同步')
+                self.assertNotIn(Map.read(SIDE), self.task.allowed())
+                await page.click('#loadLiveMapCatalog')
+                await page.select_option('#liveMapTaskMap', '0')
+                await page.select_option('#liveMapTaskKind', 'lobby')
+                await page.select_option('#liveMapTaskProof', 'heart')
+                await page.click('#appendLiveMapGoal')
+                await expect(receipt).to_contain_text('已追加')
+                await expect(page.locator('#mapTaskRemaining')).to_contain_text('完成大厅')
+                self.assertEqual(self.task.goals[-1], goal('lobby', LOBBY, proof=goal('heart', LOBBY)))
+                await page.goto('about:blank')
+            finally:
+                await browser.close()
 
     async def test_console_appends_to_running_task_and_player_observes_new_queue(self):
         from overlay.server import start_in_thread
@@ -749,6 +930,136 @@ class MapTaskRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.session.metrics.state.frames_played, 121)
         self.assertEqual(self.task.state['index'], 1)
         self.assertFalse(self.session.done)
+
+    async def test_desktop_polling_clears_sync_pending_without_turn_delivery(self):
+        from orchestrator.external_player import ExternalPlayer
+        desktop = ExternalPlayer(self.session.cfg, self.session.run_dir, self.session, self.session.metrics)
+        self.addCleanup(desktop.close_events)
+        for key, approve, expected in [(OTHER, True, 'allowed'), (SIDE, False, 'denied')]:
+            request = self.session.request_map_entry(**key, reason='test')
+            self.session.client.call.side_effect = OSError('outage')
+            with self.assertRaises(OSError):
+                self.session.resolve_map_entry(request['id'], approve)
+            self.assertTrue(self.session.request_map_entry(**key, reason='retry')['sync_pending'])
+            self.session.client.call.side_effect = None
+            self.session.resolve_map_entry(request['id'], approve)
+            self.assertFalse(self.task.unsynced_decisions())
+            self.assertEqual(self.session.request_map_entry(**key, reason='poll')['state'], expected)
+        self.assertFalse(desktop.note_reminders.has_turn_message())
+
+    async def test_lobby_is_covered_only_after_its_member_syncs(self):
+        lobby = self.session.request_map_entry(**OTHER_LOBBY, reason='大厅')
+        member = self.session.request_map_entry(**OTHER, reason='投稿图')
+        self.session.client.call.side_effect = OSError('sync lost')
+        with self.assertRaises(OSError):
+            self.session.resolve_map_entry(member['id'], True)
+        self.assertIn(OTHER_LOBBY, self.session.client.call.call_args.kwargs['maps'])
+        self.assertNotIn(OTHER_LOBBY, self.task.status()['allowed'])
+        self.assertNotIn(OTHER, self.task.status()['allowed'])
+        self.assertTrue(self.session.request_map_entry(**OTHER_LOBBY, reason='查询')['sync_pending'])
+        self.assertFalse(load_json(self.task.path)['grants'])
+        self.session.client.call.side_effect = None
+        self.session.resolve_map_entry(member['id'], True)
+        self.assertIn(OTHER_LOBBY, self.task.status()['allowed'])
+        self.assertFalse(self.task.pending_requests())
+        with self.assertRaises(ValueError):
+            self.session.resolve_map_entry(lobby['id'], False)
+        self.assertEqual(len(self.runner.note_reminders.peek()), 1)
+
+    async def test_terminal_recovery_expires_on_return_or_change_of_map(self):
+        self.session._commit_map_task(self.observations(live=MAP_B, facts=[fact(1, 'clear', MAP_B)]))
+        self.session._commit_map_task(self.observations(live=OTHER))
+        old = self.session.request_map_entry(**OTHER, reason='真实越界')
+        self.assertEqual((await self.resume_from(self.observations(live=SIDE)))['status'], 'error')
+        self.assertFalse(self.task.pending_requests())
+        second = self.session.request_map_entry(**SIDE, reason='真实越界')
+        self.assertEqual((await self.resume_from(self.observations(live=MAP_B)))['status'], 'submitted')
+        self.assertFalse(self.task.pending_requests())
+        for row in (old, second):
+            reply = await self.action('map_task_entry', json.dumps({'id': row['id'], 'approve': True}))
+            self.assertEqual(reply['status'], 'error')
+            self.assertNotIn(row['map'], self.task.status()['allowed'])
+
+    async def test_terminal_requests_require_a_scope_fault(self):
+        self.session._commit_map_task(self.observations(live=MAP_B, facts=[fact(1, 'clear', MAP_B)]))
+        with self.assertRaisesRegex(ValueError, '结算'):
+            self.session.request_map_entry(**OTHER, reason='离开')
+        self.assertFalse(self.task.pending_requests())
+        self.session._commit_map_task(self.observations(live=OTHER))
+        request = self.session.request_map_entry(**OTHER, reason='真实越界')
+        self.assertEqual(self.task.pending_requests(), [request])
+        self.session.resolve_map_entry(request['id'], True)
+        self.assertFalse(self.task.pending_requests())
+        self.assertIn(Map.read(OTHER), self.task.allowed())
+
+    async def test_last_room_observation_has_the_destination_image(self):
+        self.final_room_transition()
+        obs, image, _, _ = self.session._auto_advance(self.session.last_obs, '120')
+        self.assertTrue(self.session.done)
+        self.assertEqual((obs['frame'], image), (121, '121'))
+
+    async def test_cutscene_does_not_confirm_a_dialogue_after_final_room(self):
+        self.final_room_transition(story='dialogue')
+        self.check_final_cutscene('advance')
+
+    async def test_cutscene_does_not_require_choices_after_final_room(self):
+        self.final_room_transition()
+        self.check_final_cutscene('choose')
+
+    async def test_cutscene_holds_at_unsynced_final_room_without_confirm(self):
+        self.final_room_transition(story='dialogue', fail_sync=True)
+        obs, image, info = self.session.cutscene('advance')
+        self.assertFalse(info['finished'])
+        self.assertEqual((obs['frame'], image, info['auto_frames'], info['frames']), (121, '121', 1, 0))
+        self.assertIn('已停止后续推进', info['note'])
+        self.assertTrue(self.session._cancel_bridge_step())
+        self.assertEqual(sum(c.args[0] == 'step' for c in self.session.client.call.call_args_list), 1)
+
+    async def test_choose_stops_after_movement_enters_final_room(self):
+        self.final_room_transition(move_choice=True)
+        obs, image, info = self.session.cutscene('choose', 1)
+        self.assertTrue(info['finished'])
+        self.assertEqual((obs['frame'], image, info['auto_frames'], info['frames']), (121, '121', 0, 1))
+        self.assertIn('未发送确认', info['note'])
+        steps = [c.kwargs['inputs'] for c in self.session.client.call.call_args_list if c.args[0] == 'step']
+        self.assertEqual(steps, [['1,D', '1']])
+
+    def check_final_cutscene(self, action):
+        obs, image, info = self.session.cutscene(action)
+        self.assertTrue(info['finished'])
+        self.assertEqual((obs['frame'], image, info['auto_frames'], info['frames']), (121, '121', 1, 0))
+        self.assertIn('未发送', info['note'])
+        self.assertEqual(sum(c.args[0] == 'step' for c in self.session.client.call.call_args_list), 1)
+
+    def final_room_transition(self, story=None, *, move_choice=False, fail_sync=False):
+        from calibration.formal_run_test import _observation
+        self.task = self.session.map_task = MapTask({'goals': [goal('room', MAP_B, room='dest')]},
+                                                    CATALOG, self.session.run_dir, 4)
+        initial = _observation()
+        level = {**initial['level'], **MAP_B, 'room': 'start', 'inCutscene': True, 'completed': False, 'dialogChoices': []}
+        before = {**initial, **self.observations(live=level), 'frame': 120, 'saving': False, 'controllable': False,
+                  'storyPlaybackState': {'state': 'playing', 'source': 'fixture'}}
+        after = {**before, 'frame': 121, 'storyInput': story, 'level': {**level, 'room': 'dest'},
+                 'map_task_facts': [fact(1, 'room', MAP_B, 'dest')]}
+        if move_choice:
+            for index, obs in enumerate((before, after)):
+                obs['storyInput'] = 'choice'
+                obs['level'].update(dialogChoices=[{'index': i, 'text': str(i)} for i in (0, 1)],
+                                    dialogChoiceReady=True, dialogChoiceIndex=index)
+        current = before
+        def bridge(command, **options):
+            nonlocal current
+            if command == 'map_task_admission' and fail_sync and options['watermark']:
+                raise OSError('test sync failure')
+            if command == 'step':
+                current = after
+                reply = {'obs': current, 'result': {'consumed': 1, 'planned': 30, 'stop': 'map_task_boundary',
+                                                     'events': []}}
+                self.session._after_step(options, reply)
+                return reply
+            return {'obs': current, 'image': str(current['frame'])} if command == 'observe' else {}
+        self.session.client.call.side_effect = bridge
+        self.session.last_obs = before
 
     async def test_automatic_wait_reports_first_map_boundary_before_advancing_again(self):
         self.task = self.session.map_task = MapTask({'goals': [goal('clear', MAP_B), goal('clear', SIDE)]},

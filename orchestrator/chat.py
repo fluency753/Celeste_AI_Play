@@ -84,12 +84,26 @@ def successor_run(directory):
     detour = RunControl(directory).detour_preference() if control_database(directory).exists() else None
     if detour is not None:
         state['allow_detour'] = detour
+    from .recording import Recorder
+    summary = load_json(directory / 'summary.json') if (directory / 'summary.json').exists() else {}
+    recording = Recorder.saved_session(directory) if summary.get('game_released') is False else None
+    checkpoint = None
+    if state.get('play_scope') == 'map_task' or state.get('map_task') is not None:
+        from .map_task import read_checkpoint, resume_spec
+        checkpoint = read_checkpoint(directory, state.get('map_task'), required=True)
+        state['map_task'] = checkpoint['spec'] = resume_spec(checkpoint)
     stamp = time.strftime("%Y%m%d-%H%M%S")
     target, number = directory.parent / stamp, 1
     while target.exists():
         number += 1
         target = directory.parent / f"{stamp}-{number}"
     target.mkdir(parents=True)
+    if recording:
+        Recorder.link_saved(recording, target)
+    if checkpoint is not None:
+        write_json(target / 'map_task.json', checkpoint, indent=2)
+        if (directory / 'campaign_catalog.json').is_file():
+            shutil.copy2(directory / 'campaign_catalog.json', target / 'campaign_catalog.json')
     for name in ("metrics.json", "summary.json", "goal.json", "sim_energy.json"):
         if (directory / name).exists():
             shutil.copy2(directory / name, target / name)

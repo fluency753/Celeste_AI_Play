@@ -156,9 +156,15 @@ class NoteReminders:
             self.pending.pop(str(key), None)
             self.pending[str(key)] = (self.cycle, str(text))
 
-    def has_user_message(self):
+    def has_turn_message(self):
         with self.lock:
-            return any(kind.startswith('user:') for kind in self.pending)
+            return any(kind.startswith(('user:', 'map_task_entry:')) for kind in self.pending)
+
+    def take_map_decisions(self):
+        """Host Claude has no container PreToolUse hook. Attach only map replies here."""
+        with self.lock:
+            keys = [kind for kind in self.pending if kind.startswith('map_task_entry:')]
+            return [self.pending.pop(kind)[1] for kind in keys]
 
     def take_delivered(self):
         with self.lock:

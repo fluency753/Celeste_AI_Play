@@ -56,6 +56,12 @@ def press_toward(c: BridgeClient, area: int, chapter: int) -> dict:
     return press(c, "R" if chapter > area else "L", settle=20)
 
 
+def different_save(obs, name, slot):
+    save = obs.get('save') or {}
+    return (save.get('name') is not None and save['name'] != name) or (
+        slot is not None and save.get('slot') != slot)
+
+
 def leave_level(c: BridgeClient, obs: dict, save_name: str, *, wrong_save: bool) -> dict:
     """离开现在这个关卡，回到地图。存档停在合集的 Mod 图里时，暂停菜单只有“返回大厅”，没有“返回地图”：
     选“保存并退出”再载入还是这张图，所以停下说明，不来回重试。"""
@@ -110,8 +116,7 @@ def _enter_save(c: BridgeClient, save_name: str, max_actions: int = 120, chapter
         scene = obs.get("scene")
         menu = obs.get("menu") or {}
         loaded = (obs.get("save") or {}).get("name")
-        wrong_save = loaded is not None and loaded != save_name  # 游戏里当前载入的是别的存档
-        wrong_save = wrong_save or (selected_save_slot is not None and (obs.get('save') or {}).get('slot') != selected_save_slot)
+        wrong_save = different_save(obs, save_name, selected_save_slot)
         if create_if_missing and not native_started:
             wrong_save = True  # 同名的已加载存档也不能代替显式新建
         if destination == 'loaded':
@@ -485,7 +490,8 @@ def load_save_and_freeze(c: BridgeClient, save_name: str, *, save_slot: int,
                        menu_speed=menu_speed, should_stop=should_stop, cutscene_mode='agent', destination='loaded')
 
 
-def to_file_select(c: BridgeClient, max_actions: int = 120, menu_speed: int = 4) -> dict:
+def to_file_select(c: BridgeClient, max_actions: int = 120, menu_speed: int = 4, *,
+                   target_save: str | None = None, target_slot: int | None = None) -> dict:
     """从任意画面退回选档页（光标停在存档列表上，没有选中任何存档）。
     录制开局之前用：这一段不进录像，所以可以快进；之后从选档页开始录，选存档、进章节都按正常速度。"""
     obs = c.call("activate", entities=False, tiles=False)["obs"]
@@ -496,7 +502,8 @@ def to_file_select(c: BridgeClient, max_actions: int = 120, menu_speed: int = 4)
         if scene == "Level":
             level = obs["level"]
             if obs.get("controllable") or level.get("paused"):
-                obs = leave_level_by_pause_menu(c)  # 先返回地图
+                obs = leave_level(c, obs, target_save or '', wrong_save=(
+                    target_save is None or different_save(obs, target_save, target_slot)))
                 continue
             if level.get("inCutscene") and not level.get("skippingCutscene"):
                 skipped, obs, _, _ = skip_by_pause_menu(c)

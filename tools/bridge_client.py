@@ -86,6 +86,7 @@ class BridgeClient:
             self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self.file = self.sock.makefile("rwb")
             self._authenticate()
+            self._admission_stream_failed = False
         except BaseException as error:
             try:
                 self.close()
@@ -168,7 +169,9 @@ class BridgeClient:
         record_failure = cmd == 'step' or (cmd == 'observe' and (not failure or failure[0] != 'step'))
         try:
             reply = self._call(cmd, on_event, allow_reconnect=allow_reconnect, **args)
-        except Exception:
+        except Exception as error:
+            if cmd == 'map_task_admission' and isinstance(error, OSError):
+                self._admission_stream_failed = True
             # A local step guard can reject the call before allocating a request ID.
             if record_failure and (cmd != 'step' or getattr(self, 'next_id', None) != serial):
                 self.last_call_failure = (cmd, serial)
@@ -194,6 +197,11 @@ class BridgeClient:
             args.update(self.step_options())
         if cmd == 'step' and getattr(self, 'step_filter', None) is not None:
             args = self.step_filter(args)
+        # socket.makefile() cannot read again after a timeout. An admission
+        # retry sends the new snapshot once, never replays an earlier step.
+        if (allow_reconnect and getattr(self, '_admission_stream_failed', False)
+                and (cmd in READ_ONLY or cmd == 'map_task_admission')):
+            self.reconnect()
         req_id = self.next_id
         self._cancel_sent = False
         if cmd == "step" and self.cancel_check is not None:
@@ -221,7 +229,11 @@ class BridgeClient:
                 reply = json.loads(line)
             except ValueError as error:
                 self._log_failure(error, 'decode_reply', cmd, req_id)
+                if cmd == 'map_task_admission':
+                    raise ConnectionError(f'地图范围同步回复损坏：{error}') from error
                 raise
+            if cmd == 'map_task_admission' and not isinstance(reply, dict):
+                raise ConnectionError('地图范围同步回复格式不正确')
             if "event" in reply:
                 if on_event is not None:
                     on_event(reply)

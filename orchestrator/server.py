@@ -605,7 +605,9 @@ def build_server(session: GameSession, study: KbStudy | None = None, *, catalog:
             except ValueError as err:
                 journal.not_executed()
                 raise ToolError(str(err)) from err
-            if request['state'] == 'pending':
+            if request.get('sync_pending'):
+                request = {**request, 'note': '用户决定已保存，桥接同步尚未确认，请勿尝试入场。'}
+            elif request['state'] == 'pending':
                 request = {**request, 'note': '等用户决定，不用反复查询。可以先做范围内的其他事；没有别的事可做时结束本轮' + (
                     '。' if getattr(session.cfg, 'external_player', None) else '，有了结果主控会告诉你并继续。')}
             return [json.dumps(request, ensure_ascii=False)]

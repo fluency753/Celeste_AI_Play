@@ -712,28 +712,6 @@
       </div>
       <p class="hint" id="controlStatus"></p>
       <details class="more" style="margin-top:14px" id="mapTaskBox" hidden open>
-        <summary>运行时地图任务</summary>
-        <p class="hint" id="mapTaskProgress"></p>
-        <p class="hint" id="mapTaskRemaining" hidden></p>
-        <div id="liveMapTaskEditor" hidden>
-          <div class="controls">
-            <button class="btn small" type="button" id="loadLiveMapCatalog">读取本次地图目录</button>
-          </div>
-          <div class="row" style="margin-top:8px">
-            <label class="field">地图<select id="liveMapTaskMap"></select></label>
-            <label class="field">条件<select id="liveMapTaskKind">
-              <option value="clear">通关地图</option><option value="enter">进入地图</option>
-              <option value="room">到达房间</option><option value="lobby">完成 lobby</option>
-            </select></label>
-            <label class="field" id="liveMapTaskRoomField" hidden>房间名<input id="liveMapTaskRoom" type="text"></label>
-            <label class="field" id="liveMapTaskProofField" hidden>完成依据<select id="liveMapTaskProof"></select></label>
-          </div>
-          <div class="controls" style="margin:8px 0">
-            <button class="btn small primary" type="button" id="appendLiveMapGoal">追加到目标末尾</button>
-            <span class="note" id="liveMapTaskNote" role="status"></span>
-          </div>
-        </div>
-        <div id="mapTaskRequests"></div>
       </details>
       <details class="more" style="margin-top:14px" id="planBox" hidden>
         <summary>要通关的范围 <span class="aside" id="planSummary"></span></summary>
@@ -1150,6 +1128,7 @@
 
 <div class="toast" id="toast" role="status" hidden></div>
 
+<script src="map_task_controls.js"></script>
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
@@ -1166,7 +1145,7 @@ const ui = { options: null, segOff: {}, status: null, control: null, controlRun:
              chapters: [0], sides: [], mode: "explore", map: "celeste", hudTouched: false, previewTimer: 0, previewOk: false, lastFeed: "",
              tune: {}, kb: {}, kbFile: null, kbView: "edit", page: "run", aboutLoaded: false,
              profiles: null, profileBaseline: null, profileDirty: false, settingsLoading: true, settingsError: null,
-             modelsLoading: false, leaving: false, line: 47774, lineSaves: {}, lineDrafts: {}, launchShown: new Set(), launchDismissed: new Set() };
+             modelsLoading: false, leaving: false, line: 47774, lineRevision: 0, savesRevision: 0, savesReady: false, lineSaves: {}, lineDrafts: {}, launchShown: new Set(), launchDismissed: new Set() };
 
 // ---------------------------------------------------------------- 控制线（orchestrator/lines.py）
 // 第一条线（桥接 47774）的请求不带参数，与只有一个游戏时完全一样；选中第二条线时，状态、当前运行与控制都带上 line。
@@ -1176,7 +1155,10 @@ function linesList() { return (ui.status && ui.status.lines) || []; }
 function anyRunning() { return running() || linesList().some(l => l.running); }
 function renderLineBar() {
   const bar = $("lineBar"), rows = linesList();
-  if (!rows.some(l => l.bridge_port === ui.line)) ui.line = FIRST_LINE;
+  if (ui.line !== FIRST_LINE && !rows.some(l => l.bridge_port === ui.line)) {
+    selectLine(FIRST_LINE);
+    return;
+  }
   bar.hidden = rows.length < 2;
   if (bar.hidden) { bar.replaceChildren(); return; }
   bar.replaceChildren(...rows.map(l => {
@@ -1186,24 +1168,45 @@ function renderLineBar() {
     b.setAttribute("aria-pressed", String(l.bridge_port === ui.line));
     b.title = `${l.label}：桥接 ${l.bridge_port}、游戏工具 ${l.mcp_port}` + (l.game_dir ? `，游戏 ${l.game_dir}` : "");
     b.append(document.createElement("i"), `${l.label} · ${l.running ? `运行中${l.agent ? " · " + l.agent : ""}` : "空闲"}`);
+    b.disabled = !ui.options;
     b.addEventListener("click", () => selectLine(l.bridge_port));
     return b;
   }));
 }
-async function selectLine(port) {
-  if (port === ui.line) return;
-  ui.lineSaves[ui.line] = $("save").value;      // 两个游戏的存档各是各的：切回来时还是这条线原来选的那个
+async function selectLine(port, reload = false) {
+  if (port === ui.line && !reload) return;
+  if (ui.savesReady && port !== ui.line) ui.lineSaves[ui.line] = $("save").value;      // 两个游戏的存档各是各的：切回来时还是这条线原来选的那个
   ui.lineDrafts[ui.line] = $("message").value;  // 写到一半的话留在原来那条线，免得发给另一条
   $("message").value = ui.lineDrafts[port] || "";
+  const revision = ++ui.lineRevision;
+  clearRunConfirmations();
+  ui.status = {lines: linesList()};
+  $("launchBanner").hidden = true;
+  for (const id of ["Game", "Run", "Obs"]) {
+    $("light" + id).className = "light off";
+    $(id.toLowerCase() + "Detail").textContent = "—";
+  }
+  $("sumSave").textContent = "—";
+  $("command").textContent = "";
   ui.line = port; ui.control = null; ui.controlRun = null; ui.hud = null; ui.lastFeed = "";
+  ui.savesReady = ui.previewOk = false;
+  ++commandPreviewRequest;
+  $("save").replaceChildren();
+  $("saveNote").textContent = "正在读取此控制线的存档…";
+  $("frozenBanner").hidden = true;
+  $("resumeLatest").hidden = true;
+  $("resumeLatest").dataset.run = "";
+  renderMapTask({});
+  updateStartButton();
   if (ui.taskMaps) {                            // 目录是从原来那个游戏里读的，两个游戏装的图可能不同
     ui.taskMaps = null; $("mapTaskMap").replaceChildren();
     $("mapCatalogNote").textContent = "换了控制线，请重新读取这个游戏的地图。";
   }
   renderLineBar();
   await refreshStatus();
+  if (revision !== ui.lineRevision) return;
   await refreshRun();
-  await refreshSaves(ui.lineSaves[port]);
+  if (revision === ui.lineRevision) await refreshSaves(ui.lineSaves[port]);
 }
 
 async function getJSON(path) {
@@ -1337,6 +1340,8 @@ function markdown(src, base = "") {
 
 async function loadOptions() {
   const o = ui.options = await getJSON("/api/console/options");
+  ui.savesReady = !o.saves_error;
+  renderLineBar();
   if (o.execution_environments) {
     $("runMode").replaceChildren(...o.execution_environments.map(env => new Option(env.label, env.id)));
   }
@@ -1413,15 +1418,28 @@ function fillSaves(selected) {
 }
 
 async function refreshSaves(selected) {
-  const button = $("refreshSaves"), line = ui.line;
+  const button = $("refreshSaves"), line = ui.line, revision = ++ui.savesRevision;
+  const selectedRevision = ui.lineRevision;
+  const current = () => revision === ui.savesRevision && selectedRevision === ui.lineRevision && line === ui.line;
+  ui.savesReady = ui.previewOk = false;
+  ++commandPreviewRequest;
+  updateStartButton();
   button.disabled = true;
   try {
     const o = await getJSON("/api/console/options" + lineQuery());
-    if (line !== ui.line) return;
+    if (!current()) return;
+    ui.savesReady = !o.saves_error;
     ui.options.saves = o.saves; ui.options.saves_error = o.saves_error; ui.options.game = o.game;
+    ui.options.save_game_dir = o.save_game_dir;
     fillSaves(selected); fillGameDir(); schedulePreview();
-  } catch (e) { toast("读取存档列表失败：" + e.message, true); }
-  finally { button.disabled = false; }
+  } catch (e) {
+    if (current()) {
+      $("sumSave").textContent = "读取存档失败";
+      $("command").textContent = "";
+      $("saveNote").textContent = "读取存档列表失败，请刷新后再开始。";
+      toast("读取存档列表失败：" + e.message, true);
+    }
+  } finally { if (revision === ui.savesRevision) button.disabled = false; }
 }
 
 function fillMaps() {
@@ -1464,6 +1482,11 @@ function renderSecondLine() {
     : "没有启用。把一个 AI 专用副本放到第二条线后，它的常驻核心改用另一组端口（桥接 47784、时钟 47786、游戏工具 47781），"
       + "可以和上面这个游戏上的试玩同时跑；第二条线不录像。换线时这个副本的游戏要先退出。";
 }
+async function gameSourceChanged(port) {
+  delete ui.lineSaves[port];
+  if (ui.line === port) await selectLine(port, true);
+}
+
 async function assignLine(line) {
   const dir = $("secondLineDir").value.trim();
   if (!dir) { toast("先填 AI 专用副本的目录。", true); return; }
@@ -1471,6 +1494,7 @@ async function assignLine(line) {
     const result = await postJSON("/api/console/lines/assign", { dir, line });
     if (ui.status) ui.status.lines = result.lines;
     if (line === 1) { $("secondLineDir").value = ""; if (ui.line !== FIRST_LINE) await selectLine(FIRST_LINE); }
+    await gameSourceChanged(47784);
     renderLineBar(); renderSecondLine();
     toast(line === 2 ? `已放到第二条线：${result.dir}（下次启动这个副本时生效）` : `已放回第一条线：${result.dir}`);
   } catch (e) { toast(e.message, true); }
@@ -1491,8 +1515,7 @@ async function createInstance() {
   try {
     const result = await postJSON("/api/console/instance/create", {});
     ui.options.prefs = result.prefs;
-    ui.options.game = await getJSON("/api/console/options").then(o => o.game);
-    fillGameDir();
+    await gameSourceChanged(FIRST_LINE);
     toast(result.missing_mods && result.missing_mods.length
       ? `副本已创建：${result.dir}。源安装里没有 AI 模组，请运行 deploy_bridge.ps1 -CelesteDir 副本目录`
       : `副本已创建：${result.dir}`);
@@ -1513,7 +1536,7 @@ async function saveGameDir() {
   try {
     ui.options.prefs = await postJSON("/api/console/prefs", { celeste_dir: $("celesteDir").value.trim() });
     toast($("celesteDir").value.trim() ? "已记住游戏位置。" : "已清除，改为自动查找。");
-    await refreshSaves();
+    await gameSourceChanged(FIRST_LINE);
   } catch (e) { toast(e.message, true); }
 }
 
@@ -1903,23 +1926,8 @@ function readMapTask() {
   catch { throw new Error("地图任务配置不是有效的 JSON"); }
 }
 
-function mapTaskOptions(maps) {
-  return maps.map((row, index) => new Option(
-    [row.lobby_name || row.level_set, row.name_zh || row.name || row.sid, row.side_label || row.side,
-     row.lobby_role === "heart_side" ? "Heart Side" : "", row.sid].filter(Boolean).join(" · "), index));
-}
-
-function mapTaskGoal(row, kind, room) {
-  const goal = { kind, map: { sid: row.sid, mode: row.mode } };
-  if (kind === "room") {
-    goal.room = room.trim();
-    if (!goal.room) throw new Error("请填写实际房间名");
-  }
-  return goal;
-}
-
 async function loadMapTaskCatalog() {
-  const button = $("loadMapCatalog"), line = ui.line;
+  const button = $("loadMapCatalog"), line = ui.line, revision = ui.lineRevision;
   const select = $("mapTaskMap");
   const note = $("mapCatalogNote");
   const second = line !== FIRST_LINE ? linesList().find(l => l.bridge_port === line) : null;
@@ -1929,13 +1937,13 @@ async function loadMapTaskCatalog() {
     const catalog = await postJSON("/api/console/campaign-catalog", second
       ? { bridge_port: second.bridge_port, mcp_port: second.mcp_port }
       : { bridge_port: Number($("bridgePort").value || 47774), mcp_port: Number($("mcpPort").value || 47780) });
-    if (line !== ui.line) return;
+    if (revision !== ui.lineRevision) return;
     ui.taskMaps = catalog.maps;
     select.replaceChildren(...mapTaskOptions(ui.taskMaps));
     note.textContent = "已读取 " + ui.taskMaps.length + " 个地图入口";
     updateSummary();
   } catch (e) {
-    note.textContent = e.message;
+    if (revision === ui.lineRevision) note.textContent = e.message;
   } finally {
     button.disabled = false;
   }
@@ -1965,124 +1973,20 @@ function editMapTask(action) {
   }
 }
 
-async function loadLiveMapTaskCatalog() {
-  const run = ui.controlRun;
-  const button = $("loadLiveMapCatalog");
-  button.disabled = true;
-  try {
-    const data = await getJSON("/api/control/map-catalog" + lineQuery());
-    if (run !== ui.controlRun || data.run !== run) return;
-    ui.liveMapCatalog = data;
-    $("liveMapTaskMap").replaceChildren(new Option("请选择地图", ""), ...mapTaskOptions(data.maps));
-    updateLiveMapTaskFields();
-  } catch (e) {
-    if (run === ui.controlRun) toast(e.message, true);
-  } finally {
-    button.disabled = false;
-    renderMapTask(ui.control || {});
-  }
-}
-
-function updateLiveMapTaskFields() {
-  const kind = $("liveMapTaskKind").value;
-  const maps = ui.liveMapCatalog?.maps || [];
-  const lobby = maps[$("liveMapTaskMap").value];
-  $("liveMapTaskRoomField").hidden = kind !== "room";
-  $("liveMapTaskProofField").hidden = kind !== "lobby" || lobby?.lobby_role !== "lobby";
-  const choices = [new Option("按游戏通关登记", ""), new Option("收集大厅水晶心", "heart")];
-  if (!$("liveMapTaskProofField").hidden) {
-    maps.forEach((map, index) => {
-      if (map.lobby_role === "heart_side" && map.lobby_sid === lobby.sid) {
-        const name = map.name_zh || map.name || map.sid;
-        choices.push(new Option(`通关 ${name} · ${map.side_label || map.side || map.mode}`, index));
-      }
+let mapControls;
+function renderMapTask(c) {
+  if (!mapControls && c.chapter_plan?.map_task) {
+    mapControls = createMapTaskControls({
+      readCatalog: () => getJSON("/api/control/map-catalog" + lineQuery()),
+      submit: (run, kind, text) => {
+        if (run !== ui.controlRun) throw Error("当前运行已变化，请刷新后重试");
+        return postJSON("/api/control", { run, kind, text, line: ui.line, chat_only: false });
+      },
+      changed: refreshRun,
+      report: toast,
     });
   }
-  $("liveMapTaskProof").replaceChildren(...choices);
-  renderMapTask(ui.control || {});
-}
-
-async function appendLiveMapGoal() {
-  const map = ui.liveMapCatalog?.maps[$("liveMapTaskMap").value];
-  const task = ui.control?.chapter_plan?.map_task;
-  if (!map || !task || ui.liveMapCatalog.run !== ui.controlRun) return;
-  try {
-    const goal = mapTaskGoal(map, $("liveMapTaskKind").value, $("liveMapTaskRoom").value);
-    if (goal.kind === "lobby" && $("liveMapTaskProof").value) {
-      const proof = $("liveMapTaskProof").value;
-      const source = proof === "heart" ? map : ui.liveMapCatalog.maps[proof];
-      goal.proof = { kind: proof === "heart" ? "heart" : "clear", map: { sid: source.sid, mode: source.mode } };
-    }
-    ui.liveMapSubmitting = true;
-    renderMapTask(ui.control);
-    await sendControl("map_task_append", JSON.stringify({ goal, expected_total: task.total }),
-      (id, run) => { ui.liveMapAppend = { id, run }; });
-  } catch (e) {
-    toast(e.message, true);
-  } finally {
-    ui.liveMapSubmitting = false;
-    renderMapTask(ui.control || {});
-  }
-}
-
-function showMapAppendReceipt() {
-  const pending = ui.liveMapAppend;
-  if (!pending || pending.run !== ui.controlRun) return;
-  const action = ui.control?.map_append_receipt;
-  if (action?.id !== pending.id || !["submitted", "error"].includes(action.status)) return;
-  ui.liveMapAppend = null;
-  toast(action.detail, action.status === "error");
-}
-
-function describeMapGoal(goal, name, side) {
-  const kind = {clear: "通关", enter: "入场", room: "到达房间", lobby: "完成大厅"}[goal.kind];
-  const label = side && side !== "A" && side !== "A面" ? side : goal.map.mode ? `mode ${goal.map.mode}` : "";
-  return [name || goal.map.sid, label, goal.room ? `${kind} ${goal.room}` : kind].filter(Boolean).join(" · ");
-}
-
-function renderMapTask(c) {
-  const task = c.chapter_plan?.map_task;
-  $("mapTaskBox").hidden = !task;
-  if (!task) return;
-  let state = `目标 ${task.index + 1} / ${task.total}`;
-  if (task.completed) state = "已达成";
-  else if (task.index >= task.total) state = "目标已登记，等待游戏结算";
-  else if (!task.started) state = "等待进入起点";
-  else if (task.unverifiable) state += " · 等待大厅原生通关登记";
-  $("mapTaskProgress").textContent = state + " · " + describeMapGoal(task.goal, task.name, task.side);
-  const remaining = $("mapTaskRemaining");
-  remaining.hidden = !task.remaining?.length;
-  remaining.textContent = remaining.hidden ? "" : "后续目标：" + task.remaining.map(goal => describeMapGoal(goal, goal.name, goal.side)).join(" → ");
-  $("liveMapTaskEditor").hidden = !c.connected || !c.map_task_append_control;
-  const mapSelect = $("liveMapTaskMap");
-  if (ui.liveMapCatalog?.run !== ui.controlRun && mapSelect.options.length) mapSelect.replaceChildren();
-  const append = (c.actions || []).find(action => action.kind === "map_task_append");
-  const lobbyGoal = $("liveMapTaskKind").value === "lobby";
-  const lobby = ui.liveMapCatalog?.maps[mapSelect.value];
-  const wrongLobby = lobbyGoal && !!lobby && lobby.lobby_role !== "lobby";
-  $("appendLiveMapGoal").disabled = !mapSelect.value || wrongLobby || ui.liveMapSubmitting
-    || ui.liveMapAppend?.run === ui.controlRun || ["queued", "working"].includes(append?.status);
-  $("liveMapTaskNote").textContent = wrongLobby ? "完成 lobby 须选择大厅地图" : append?.detail || "";
-  const list = $("mapTaskRequests");
-  const signature = JSON.stringify(task.requests);
-  if (list.dataset.requests === signature) return;
-  list.dataset.requests = signature;
-  list.replaceChildren(...task.requests.map(request => {
-    const row = document.createElement("div");
-    row.className = "controls";
-    const label = document.createElement("span");
-    label.textContent = request.name + " · " + request.map.sid + " · mode " + request.map.mode + " · " + request.reason;
-    row.append(label);
-    for (const approve of [true, false]) {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "btn small";
-      button.textContent = approve ? "批准" : "拒绝";
-      button.addEventListener("click", () => sendControl("map_task_entry", JSON.stringify({ id: request.id, approve })));
-      row.append(button);
-    }
-    return row;
-  }));
+  mapControls?.update(ui.controlRun, c, !c.private_hud_control);
 }
 
 function formOptions() {
@@ -2153,7 +2057,7 @@ async function preview(request) {
   if (!ui.options) return;
   const el = $("command");
   try {
-    const result = await postJSON("/api/console/preview", { options: formOptions() });
+    const result = await postJSON("/api/console/preview", { options: formOptions(), line: ui.line, save_game_dir: ui.options.save_game_dir });
     if (request !== commandPreviewRequest) return;
     el.textContent = result.command; el.classList.remove("invalid"); ui.previewOk = true;
   } catch (e) {
@@ -2165,7 +2069,7 @@ async function preview(request) {
 function running() { return !!(ui.status && ui.status.orchestrator && ui.status.orchestrator.running); }
 function updateStartButton() {
   const busy = running();
-  $("start").disabled = !ui.previewOk || busy;
+  $("start").disabled = !ui.savesReady || !ui.previewOk || busy || !!ui.launching;
   const second = ui.line !== FIRST_LINE ? linesList().find(l => l.bridge_port === ui.line) : null;
   $("startNote").textContent = busy ? "已有主控在运行：等它结束、或在中间一栏停止 / 中断后再开新的运行。"
     : second ? `在第二条线上开跑：游戏是 ${second.game_dir || "（未指定副本）"}，不录像；存档按这个副本里的。`
@@ -2176,18 +2080,22 @@ function updateStartButton() {
 
 async function startRun(event) {
   event.preventDefault();
-  if (!ui.previewOk || running()) return;
+  if (!ui.savesReady || !ui.previewOk || running() || ui.launching) return;
+  const line = ui.lineRevision, preview = commandPreviewRequest;
+  ui.launching = true;
   $("start").disabled = true;
   try {
     await flushUsageSaves();
     await saveLast().catch(() => null);          // 开跑前先记下这次填写的
-    await postJSON("/api/console/start", { options: formOptions(), line: ui.line });
+    if (line !== ui.lineRevision || preview !== commandPreviewRequest ||
+        !ui.savesReady || !ui.previewOk || running()) throw Error("开跑设置已变化，请核对后再开始");
+    await postJSON("/api/console/start", { options: formOptions(), line: ui.line, save_game_dir: ui.options.save_game_dir });
     toast("已启动主控：正在检查游戏与 OBS、进入存档。");
     $("launchBanner").hidden = true;
     await refreshStatus();
   } catch (e) {
-    toast(e.message, true); updateStartButton();
-  }
+    toast(e.message, true);
+  } finally { ui.launching = false; updateStartButton(); }
 }
 
 // ---------------------------------------------------------------- 配置（顶部的配置栏；后端 orchestrator/profiles.py）
@@ -2605,12 +2513,18 @@ function launchProblem(orch) {
 }
 
 async function refreshStatus() {
-  const line = ui.line;
+  const line = ui.line, revision = ui.lineRevision;
   let status;
   try { status = await getJSON("/api/console/status" + lineQuery()); } catch (e) { return; }
-  if (line !== ui.line) return;          // 等回复的时候换了控制线：这是另一条线的状态
+  if (revision !== ui.lineRevision) return;          // 等回复的时候换了控制线：这是另一条线的状态
+  const previousGame = linesList().find(row => row.bridge_port === line);
   ui.status = status;
+  const currentGame = linesList().find(row => row.bridge_port === line);
+  if (previousGame && currentGame && currentGame.game_dir !== previousGame.game_dir) {
+    return gameSourceChanged(line);
+  }
   renderLineBar();
+  if (revision !== ui.lineRevision) return;
   renderSecondLine();
   const s = ui.status, g = s.game || {}, orch = s.orchestrator || {};
   const light = (id, cls, detailId, text) => { $(id).className = "light " + cls; $(detailId).textContent = text; };
@@ -2629,6 +2543,7 @@ async function refreshStatus() {
   const releaseTarget = s.release_target || {};
   const resumable = ui.runs.find(r => r.resumable && !r.parked && r.dir === releaseTarget.run);
   $("resumeLatest").hidden = !resumable;
+  $("resumeLatest").dataset.run = resumable?.dir || "";
   if (frozen) $("frozenText").textContent = resumable
     ? `游戏冻结在 ${resumable.agent} 停下的地方（章节计时不走）。可以续跑这次运行，或交还控制让游戏恢复正常。`
     : releaseTarget.process_id
@@ -2697,7 +2612,8 @@ async function refreshRuns() {
 
 async function resumeRun(dir, newRecording = false) {
   try {
-    await postJSON("/api/console/resume", { run: dir || (ui.runs.find(r => r.resumable && !r.parked) || {}).dir, new_recording: newRecording });
+    if (!dir) throw Error("续跑目标已变化，请刷新后重试");
+    await postJSON("/api/console/resume", { run: dir, new_recording: newRecording });
     toast(newRecording ? "已启动续跑：放弃原录像，另起一段录像。" : "已启动续跑：接着原来的章节、统计与会话。");
     await refreshStatus();
   } catch (e) { toast(e.message, true); }
@@ -2724,7 +2640,7 @@ function serverNow() { return Date.now() / 1000 + ((ui.clockSync && ui.clockSync
 async function refreshRun() {
   if (ui.runBusy) return;               // 上一次还没返回就跳过，免得并发请求乱序覆盖
   ui.runBusy = true;
-  const line = ui.line, moved = () => line !== ui.line;   // 等回复的时候换了控制线：丢掉，结束后按新的线重新读
+  const revision = ui.lineRevision, moved = () => revision !== ui.lineRevision;   // 等回复的时候换了控制线：丢掉，结束后按新的线重新读
   try {
     try {
       const t0 = Date.now() / 1000;
@@ -2735,17 +2651,17 @@ async function refreshRun() {
     } catch (e) { if (moved()) return; ui.hud = null; }
     try {
       const query = new URLSearchParams(lineQuery());
-      if (ui.liveMapAppend) query.set("map_append_id", ui.liveMapAppend.id);
+      if (mapControls?.pendingId()) query.set("map_action_id", mapControls.pendingId());
       const c = await getJSON("/api/control" + (query.size ? "?" + query : ""));
       if (moved()) return;
       ui.control = c.control || {};
+      if (ui.controlRun !== c.run) clearRunConfirmations();
       ui.controlRun = c.run;
     } catch (e) { if (moved()) return; ui.control = null; }
     const m = ui.hud && ui.hud.metrics;
     const live = running() && m;
     $("runIdle").hidden = !!live; $("runLive").hidden = !live;
     if (live) renderRun(m);
-    showMapAppendReceipt();
     renderControls();
     const current = currentChapterId();
     document.querySelectorAll("#route button").forEach((b, i) => b.classList.toggle("current", running() && current === i));
@@ -4283,10 +4199,6 @@ $("mapTaskKind").addEventListener("change", () => {
   $("mapTaskRoomField").hidden = $("mapTaskKind").value !== "room";
 });
 $("loadMapCatalog").addEventListener("click", loadMapTaskCatalog);
-$("loadLiveMapCatalog").addEventListener("click", loadLiveMapTaskCatalog);
-$("liveMapTaskMap").addEventListener("change", updateLiveMapTaskFields);
-$("liveMapTaskKind").addEventListener("change", updateLiveMapTaskFields);
-$("appendLiveMapGoal").addEventListener("click", appendLiveMapGoal);
 $("addMapGoal").addEventListener("click", () => editMapTask("goal"));
 $("setMapStart").addEventListener("click", () => editMapTask("start"));
 $("setMapCampaign").addEventListener("click", () => editMapTask("campaign"));
@@ -4444,7 +4356,7 @@ $("goalSave").addEventListener("click", () => {
 $("compose").addEventListener("submit", sendMessage);
 $("message").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("compose").requestSubmit(); } });
 $("releaseGame").addEventListener("click", releaseGame);
-$("resumeLatest").addEventListener("click", () => resumeRun());
+$("resumeLatest").addEventListener("click", e => resumeRun(e.currentTarget.dataset.run));
 $("launchDismiss").addEventListener("click", () => { $("launchBanner").hidden = true; ui.launchDismissed.add(ui.launchKey); });
 window.addEventListener("beforeunload", (e) => {
   if (ui.leaving) return;      // 切换、新建或删除配置后重新载入：已经问过了
@@ -4453,6 +4365,14 @@ window.addEventListener("beforeunload", (e) => {
 
 // 危险操作点两次：第一次只把按钮换成确认文字，3 秒内再点才执行
 const pending = {};
+function clearRunConfirmations() {
+  for (const id of ["stopRun", "interruptRun", "planEndHere"]) {
+    if (!pending[id]) continue;
+    clearTimeout(pending[id].timer);
+    $(id).textContent = pending[id].label;
+    delete pending[id];
+  }
+}
 function confirmTwice(id, text) {
   const b = $(id);
   if (pending[id]) { clearTimeout(pending[id].timer); b.textContent = pending[id].label; delete pending[id]; return true; }

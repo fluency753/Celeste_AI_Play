@@ -2362,7 +2362,8 @@ class GameSession:
             self.metrics.add(frames_auto=result["consumed"])
             self._log_frames(result, expand_inputs(inputs, 10_000, LETTERS), "(自动推进)", auto=True)
             self._handle_events(result, observation)
-            map_boundary = map_boundary or bool(map_task and result.get('stop') == 'map_task_boundary')
+            map_boundary = map_boundary or bool(map_task and (result.get('stop') == 'map_task_boundary'
+                                                             or result.get('map_task_fault')))
 
         for _ in range(600):
             if map_boundary:
@@ -2632,7 +2633,7 @@ class GameSession:
                 frozen_frames += reply["result"]["consumed"]
             if idle:
                 idle_frames += reply["result"]["consumed"]
-        if map_boundary:
+        if map_boundary and not self._map_motion_block():
             self._commit_map_task(obs)
         if (obs.get('level') or {}).get('skippingCutscene') and total >= wait_budget:
             notes.append('剧情跳过达到等待预算，已交回当前观测。')
@@ -2644,7 +2645,9 @@ class GameSession:
         self.metrics.add(auto_game_s=time.monotonic() - t0)
         if total:
             notes.append(f"主控自动推进了 {total} 帧（转场、剧情、死亡与重生，均为正常速度）")
-            if not self.done and (mode == 'agent' or not self.chapter_finished):
+            # A final map fact can finish the session during an image-less step.
+            # Never return the pre-step picture paired with the destination.
+            if map_task or (not self.done and (mode == 'agent' or not self.chapter_finished)):
                 reply = self.client.call("observe", image=True, scope="room", fields=True)
                 obs, image = enrich_obs(reply["obs"]), reply.get("image")
         if total:
@@ -2815,6 +2818,15 @@ class GameSession:
         if not self.done:
             self._mark_done(self.goals.snapshot().get("stop_reason", "用户停止"))
 
+    def _map_motion_block(self):
+        task = getattr(self, 'map_task', None)
+        if task:
+            fault = getattr(self, '_map_task_scope_fault', None) or getattr(self, '_map_task_sync_fault', None)
+            if fault:
+                return fault
+            if self.done or task.state['completed']:
+                return '地图任务已结束'
+
     def cutscene(self, action: str, choice: int | None = None) -> tuple:
         if action not in {'advance','choose','skip','watch'}:
             raise ActError('剧情自动播放到下一个输入节点，无需 wait；动作须为 advance/choose/skip/watch，教学请用 act')
@@ -2829,8 +2841,20 @@ class GameSession:
                                '没有剧情不代表无法继续，也不足以判定任务阻塞。')
             original_options = [(item.get('index'),item.get('text')) for item in (obs.get('level') or {}).get('dialogChoices') or []]
             auto_frames, auto_notes = 0, []
+            def stopped_before_confirm(reason, current, image, used=0):
+                current = self._track_motion(current)
+                self._update_metrics_from_obs(current)
+                self._write_workspace(current)
+                moved = f'已执行 {used} 帧选项移动，未发送确认输入。' if used else '未发送确认或选择输入。'
+                return current, image, {'action': action, 'frames': used, 'auto_frames': auto_frames,
+                    'auto_notes': auto_notes, 'story_input': story_input(current), 'story_decision': story_decision(current),
+                    'skipped': False, 'scene': current.get('scene'), 'finished': self.done, 'note': reason + '，' + moved}
+
             if action in {'advance','choose'} and not story_input(obs):
-                obs,_,auto_frames,auto_notes = self._auto_advance(obs,None,stop_for_skip=False,story_mode='agent')
+                obs,image,auto_frames,auto_notes = self._auto_advance(obs,None,stop_for_skip=False,story_mode='agent')
+                if reason := self._map_motion_block():
+                    return stopped_before_confirm(reason, obs, image)
+
             def refuse_input(reason, moved_frames=0):
                 current = self._track_motion(enrich_obs(obs))
                 self._update_metrics_from_obs(current); self._write_workspace(current)
@@ -2886,6 +2910,10 @@ class GameSession:
                     if current==choice:
                         obs=step(['1,C','1']);break
                     obs=step(['1,D' if current < choice else '1,U','1'])
+                    if reason := self._map_motion_block():
+                        self.metrics.add(play_game_s=time.monotonic()-started, frames_played=used)
+                        reply = self.client.call('observe', image=True, scope='room', fields=True)
+                        return stopped_before_confirm(reason, enrich_obs(reply['obs']), reply.get('image'), used)
                 else:refuse_input('未能定位对话选项，没有按确认', used)
             elif action=='advance':
                 obs=step(['1,C','1'])
@@ -3606,22 +3634,28 @@ class GameSession:
             map_identity = {'sid': sid, 'mode': mode}
             if getattr(self, '_map_task_scope_fault', None) and Map.read(map_identity) != self._map_task_scope_map:
                 raise ValueError('越界暂停时只能为最近观测到的越界地图提交申请')
-            return self.map_task.request(map_identity, reason)
+            return self.map_task.request(map_identity, reason, recovery=bool(getattr(self, '_map_task_scope_fault', None)))
 
     def resolve_map_entry(self, request_id, approve):
         with self.lock:
             if not self.map_task or self.done:
                 raise ValueError('当前没有进行中的地图任务')
-            request = self.map_task.resolve(request_id, approve)
-            self._map_task_admission_dirty = True
-            self._flush_map_task_admission()
-            return request
+            self.map_task.expire_recoveries(getattr(self, '_map_task_scope_map', None))
+            request = self.map_task.resolve(request_id, approve, require_sync=True)
+            if request.get('sync_pending'):
+                self._map_task_admission_dirty = True
+                self._flush_map_task_admission()
+            return next(r for r in self.map_task.state['requests'] if r['id'] == request_id)
 
     def _flush_map_task_admission(self, *, verify_context=False):
         if getattr(self, '_map_task_admission_dirty', False):
             verification = {'verify_context': True, 'image': False, 'entities': False, 'tiles': False} if verify_context else {}
-            result = self.client.call('map_task_admission', **self.map_task.admission(), **verification)
+            result = self.client.call('map_task_admission', **self.map_task.admission(sync=True), **verification)
+            decisions = self.map_task.confirm_decisions()
             self._map_task_admission_dirty = False
+            if publish := getattr(self, 'map_decision_sink', None):
+                for request in decisions:
+                    publish(request)
             return result.get('obs') if verify_context else None
 
     def recheck_map_task(self):
@@ -3659,6 +3693,11 @@ class GameSession:
             return
         level = obs.get('level') if obs.get('scene') == 'Level' else None
         current = Map.read(level) if level and 'mode' in level else None
+        if connecting and same_slot:
+            task.expire_recoveries(current)
+            if task.unsynced_decisions():
+                self._map_task_admission_dirty = True
+                self._flush_map_task_admission()
         allowed = task.allowed()
         if current is not None:
             previous = task.state.get('settling')
@@ -3667,6 +3706,7 @@ class GameSession:
                 reason = f'游戏已切换到范围外地图 {current.sid}（mode {current.mode}），已停止后续推进'
                 if connecting:
                     raise ActError(reason)
+                task.expire_recoveries(current)
                 self._map_task_scope_map = current
                 self._map_task_scope_fault = reason
                 if not scope_fault and not rechecking:
@@ -3687,6 +3727,7 @@ class GameSession:
                     (verified.get('save') or {}).get('slot') != task.slot or
                     not (live in allowed or settled_chapter_menu(verified) and not verified.get('saving'))):
                 return
+            task.expire_recoveries()
             self._map_task_scope_fault = None
             self._map_task_scope_map = None
         if task.state['completed'] and not self.done:
@@ -4351,6 +4392,7 @@ class GameSession:
 
     def _cancel_bridge_step(self) -> bool:
         return (self.goals.immediate
+                or bool(self._map_motion_block())
                 or (self.goals.stop_motion.is_set() and self.done_reason != "章节完成")
                 or (not self._checkpoint_cleanup and self.done_reason != "章节完成"
                     and getattr(self, 'wall_budget_expired', lambda: False)())

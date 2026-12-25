@@ -87,6 +87,54 @@ class LatestRunTests(unittest.TestCase):
         self.assertEqual(lines.latest_run(47784, root=self.root), line_two)
         self.assertEqual(lines.latest_run(47774, root=self.root), line_one)
 
+    def test_failed_publication_keeps_both_prior_owners(self):
+        first = make_run(self.root, 'a', '20261214-010000', 47774)
+        custom = make_run(self.root, 'b', '20261214-020000', 47888)
+        failed = make_run(self.root, 'c', '20261214-030000', 47774)
+        lines.publish_latest(first, root=self.root)
+        lines.publish_latest(custom, 47888, root=self.root)
+        write = lines._write_text
+        for blocked in (lines.pointer(47774, self.root), self.root / 'runs/latest.txt'):
+            def fail(path, text):
+                if path == blocked:
+                    raise PermissionError('fixture')
+                write(path, text)
+            with patch.object(lines, '_write_text', fail), self.assertRaises(PermissionError):
+                lines.publish_latest(failed, root=self.root)
+            self.assertEqual(lines.latest_run(root=self.root), custom)
+            self.assertEqual(lines.latest_run(47774, root=self.root), first)
+
+    def test_unpublished_startup_never_counts_as_a_legacy_run(self):
+        from orchestrator import run
+        first = make_run(self.root, 'a', '20261214-010000', 47784)
+        with patch.object(run, 'REPO_ROOT', self.root):
+            new = run.make_run_dir('b', publish=False, bridge_port=47784)
+        self.assertEqual(lines.run_bridge_port(new), 47784)
+        (new / 'run_state.json').write_text('{"bridge_port":47784}', encoding='utf-8')
+        self.assertEqual(lines.latest_run(47784, root=self.root), first)
+        with patch.object(lines, '_write_text', side_effect=PermissionError('fixture')), self.assertRaises(PermissionError):
+            lines.publish_latest(new, 47784, root=self.root)
+        self.assertEqual(lines.latest_run(47784, root=self.root), first)
+        with patch.object(run, 'REPO_ROOT', self.root):
+            custom = run.make_run_dir('c', bridge_port=47888)
+        self.assertEqual(lines.run_bridge_port(custom), 47888)
+        self.assertEqual(lines.latest_run(47784, root=self.root), first)
+
+    def test_first_publication_failure_excludes_new_directory_from_legacy_lookup(self):
+        first = make_run(self.root, 'a', '20261214-010000', 47774)
+        custom = make_run(self.root, 'b', '20261214-020000', 47888)
+        lines.publish_latest(custom, 47888, root=self.root)
+        failed = make_run(self.root, 'c', '20261214-030000', 47774)
+        write = lines._write_text
+        def fail(path, text):
+            if path.name == 'latest.txt':
+                raise PermissionError('fixture')
+            write(path, text)
+        with patch.object(lines, '_write_text', fail), self.assertRaises(PermissionError):
+            lines.publish_latest(failed, root=self.root)
+        self.assertEqual(lines.latest_run(47774, root=self.root), first)
+        self.assertEqual(lines.latest_run(root=self.root), custom)
+
     def test_restore_only_rewrites_pointers_that_still_name_the_failed_run(self):
         before = make_run(self.root, 'a', '20261214-010000', 47774)
         failed = make_run(self.root, 'a', '20261214-020000', 47774)
@@ -197,6 +245,10 @@ class ConsoleLineTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(console_api, 'REPO_ROOT', self.root))
         self.enterContext(patch.object(console_api, 'LAUNCH_RECORD', self.root / 'local/console/last_launch.json'))
+        self.enterContext(patch.object(console_api, 'PREFS', self.root / 'configs/local.console.json'))
+        self.enterContext(patch.object(console_api, 'machine_payload', return_value={}))
+        self.enterContext(patch.object(console_api, 'profiles_payload', return_value={}))
+        self.enterContext(patch.object(console_api, 'load_prefs', return_value={}))
         self.mutexes, self.ports = [], []
         self.enterContext(patch.object(console_api, '_mutex_exists', side_effect=lambda n: self.mutexes.append(n) or False))
         self.enterContext(patch.object(console_api, '_port_open', side_effect=lambda p: self.ports.append(p) or False))
@@ -216,6 +268,32 @@ class ConsoleLineTests(unittest.TestCase):
         self.assertFalse(self.api.orchestrator_status(47774)['running'])
         self.assertTrue(self.api.any_running())
 
+    def test_custom_startup_routes_lights_and_release_before_run_state(self):
+        from orchestrator import run
+        with patch.object(run, 'REPO_ROOT', self.root):
+            startup = run.make_run_dir('fixture', bridge_port=47888)
+        self.assertFalse((startup / 'run_state.json').exists())
+        with (patch.object(self.api, 'game_status', side_effect=lambda p: {'running': True, 'active': True, 'port': p}),
+              patch.object(self.api, 'obs_status', return_value={}), patch.object(self.api, '_manual_release_target', None),
+              patch('orchestrator.lines.second_line_dir', return_value=None),
+              patch('orchestrator.gamepaths._configured_sources', return_value=[])):
+            shown = self.api.status()
+        self.assertEqual(shown['game']['port'], 47888)
+        self.assertEqual(shown['lines'][0]['game']['port'], 47888)
+        self.assertEqual(shown['release_target'], {'run': str(startup), 'bridge_port': 47888})
+        with (patch.object(self.api, '_mutex_exists', side_effect=lambda name: name.endswith('-47888')),
+              patch.object(self.api, 'game_status', side_effect=lambda p: {'running': True, 'active': p == 47774, 'port': p}),
+              patch.object(self.api, 'obs_status', return_value={}), patch.object(self.api, '_manual_release_target', None),
+              patch('orchestrator.lines.second_line_dir', return_value=None),
+              patch('orchestrator.gamepaths._configured_sources', return_value=[]),
+              patch('tools.bridge_client.BridgeClient') as bridge):
+            shown = self.api.status()
+            self.assertTrue(shown['orchestrator']['running'])
+            self.assertEqual(shown['release_target'], {'run': str(startup), 'bridge_port': 47888})
+            with self.assertRaisesRegex(ValueError, '主控还在运行'):
+                self.api.release()
+            bridge.assert_not_called()
+
     def test_a_run_on_a_custom_bridge_port_belongs_to_the_first_line(self):
         own = make_run(self.root, 'own', '20261214-010000', 47774)
         custom = make_run(self.root, 'custom', '20261214-020000', 47888)
@@ -229,7 +307,7 @@ class ConsoleLineTests(unittest.TestCase):
               patch.object(self.api, 'game_status', side_effect=lambda port: {'running': True, 'active': port == 47888, 'port': port}),
               patch.object(self.api, 'obs_status', return_value={}), patch.object(self.api, '_manual_release_target', None),
               patch('orchestrator.lines.second_line_dir', return_value=self.root / 'copy'),
-              patch('orchestrator.gamepaths.configured_dir', return_value=None),
+              patch('orchestrator.gamepaths._configured_sources', return_value=[]),
               patch('tools.bridge_client.BridgeClient') as bridge):
             bridge.return_value.call.return_value = {}
             for held in ('Local\\CelesteAIPlayController-47888', 47891):     # 锁或它自己的工具端口，任一个在就算在跑
@@ -251,6 +329,9 @@ class ConsoleLineTests(unittest.TestCase):
             busy.add(47780)         # 它停了，第一条线自己的主控还在跑
             shown = self.api.status()
             self.assertEqual((shown['run']['dir'], shown['orchestrator']['running']), (str(own), True))
+            from overlay import server
+            with patch.object(server, 'REPO_ROOT', self.root):
+                self.assertEqual(server.current_run(None, server.requested_line(47774)).resolve(), own.resolve())
             busy.clear()            # 都停了：回到最近一次运行，可以交还它的游戏
             shown = self.api.status()
             self.assertEqual((shown['run']['dir'], shown['orchestrator']['running']), (str(custom), False))
@@ -266,16 +347,113 @@ class ConsoleLineTests(unittest.TestCase):
     def test_starting_on_the_second_line_adds_its_arguments_and_checks_only_that_line(self):
         launched = []
         with (patch('orchestrator.launch_options.build', return_value=['--agent', 'x', '--save', 'test']),
-              patch('orchestrator.lines.launch_argv', return_value=['--bridge-port', '47784']) as extra,
+              patch('orchestrator.lines.launch_argv', side_effect=lambda line: ['--bridge-port', '47784'] if line.number == 2 else []) as extra,
               patch.object(self.api, '_profile', return_value='default'),
               patch.object(self.api, '_launch', side_effect=lambda argv, port: launched.append((argv, port)) or {})):
-            self.api.start({}, bridge_port=47784)
+            actual = self.api.start({}, bridge_port=47784)
             self.api.start({})
+            with patch('orchestrator.launch_options.normalize', return_value={}):
+                self.assertEqual(self.api.preview({}, bridge_port=47784)['command'], actual['command'])
         self.assertEqual(launched[0], (['--agent', 'x', '--save', 'test', '--bridge-port', '47784'], 47784))
         self.assertEqual(extra.call_args_list[0].args, (lines.SECOND,))
         self.assertEqual(extra.call_args_list[1].args, (lines.FIRST,))
         with self.assertRaises(ValueError):
             self.api.start({}, bridge_port=47790)
+
+    def test_first_line_cannot_override_its_port_with_the_second_line(self):
+        with (patch('orchestrator.launch_options.build', return_value=['--bridge-port', '47784']) as build,
+              patch('orchestrator.launch_options.normalize', return_value={}),
+              patch.object(self.api, '_profile', return_value='default'), patch.object(self.api, '_launch') as launch):
+            for entry in (self.api.preview, self.api.start):
+                with self.assertRaisesRegex(ValueError, '第二条线'):
+                    entry({})
+            launch.assert_not_called()
+            build.return_value = ['--bridge-port', '47888']
+            self.assertIn('47888', self.api.preview({})['command'])
+
+    def test_invalid_lower_priority_directory_does_not_override_the_selected_game(self):
+        import os
+        from orchestrator.saves import inventory
+        second = make_instance(self.root, 'copy')
+        (second / 'Saves' / '4.celeste').write_text('<SaveData><Name>copy</Name></SaveData>', encoding='utf-8')
+        for value in (0, 1):
+            with (patch.dict(os.environ, {'CELESTE_DIR': str(second)}),
+                  patch('orchestrator.gamepaths._console_prefs', return_value={'celeste_dir': value}),
+                  patch('orchestrator.gamepaths._deploy_answers', return_value={})):
+                self.assertEqual(inventory(), [{'slot': 4, 'name': 'copy'}])
+
+    def test_excluded_second_copy_cannot_mask_invalid_first_line_configuration(self):
+        import os
+        second = make_instance(self.root, 'copy')
+        deployed = make_instance(self.root)
+        with (patch.dict(os.environ, {'CELESTE_DIR': str(second)}),
+              patch('orchestrator.gamepaths._console_prefs', return_value={'celeste_dir': 1}),
+              patch('orchestrator.gamepaths._deploy_answers', return_value={'celeste_dir': str(deployed)}),
+              patch('orchestrator.lines.second_line_dir', return_value=second)):
+            self.assertIn('celeste_dir', self.api.options()['saves_error'])
+            self.assertEqual(self.api.options(47784)['save_game_dir'], str(second))
+
+    def test_invalid_first_directory_type_still_lists_second_line(self):
+        import os
+        second = make_instance(self.root, 'copy')
+        (second / 'Saves' / '3.celeste').write_text('<SaveData><Name>copy</Name></SaveData>', encoding='utf-8')
+        with (patch.dict(os.environ, {'CELESTE_DIR': ''}),
+              patch('orchestrator.gamepaths._deploy_answers', return_value={}),
+              patch('orchestrator.gamepaths._console_prefs', return_value={'celeste_dir': 1}),
+              patch('orchestrator.lines.second_line_dir', return_value=second),
+              patch.object(self.api, 'game_status', return_value={})):
+            self.assertIn('celeste_dir', self.api.options()['saves_error'])
+            self.assertEqual(self.api.options(47784)['saves'], [{'slot': 3, 'name': 'copy'}])
+            self.assertEqual([row['game_dir'] for row in self.api.lines_payload()], [None, str(second)])
+
+    def test_bad_first_save_path_does_not_disable_second_line(self):
+        first = make_instance(self.root)
+        (first / 'everest-env.txt').write_text(f'EVEREST_SAVEPATH={self.root / "outside"}', encoding='utf-8')
+        second = make_instance(self.root, 'copy')
+        (second / 'Saves' / '3.celeste').write_text('<SaveData><Name>copy</Name></SaveData>', encoding='utf-8')
+        with (patch('orchestrator.gamepaths._celeste_sources', return_value=[(first, 'console')]),
+              patch('orchestrator.lines.second_line_dir', return_value=second)):
+            self.assertIn('EVEREST_SAVEPATH', self.api.options()['saves_error'])
+            self.assertEqual(self.api.options(47784)['saves'], [{'slot': 3, 'name': 'copy'}])
+            with self.assertRaisesRegex(ValueError, 'EVEREST_SAVEPATH'):
+                self.api.start({})
+
+    def test_manual_directory_and_line_bar_exclude_the_second_copy(self):
+        second = make_instance(self.root, 'copy')
+        first = make_instance(self.root)
+        with (patch.object(self.api, 'PREFS', self.root / 'prefs.json'),
+              patch('orchestrator.gamepaths._configured_sources', return_value=[(second, 'console'), (first, 'deploy')]),
+              patch('orchestrator.gamepaths.running_game_dir', side_effect=AssertionError('unexpected lookup')),
+              patch('orchestrator.lines.second_line_dir', return_value=second),
+              patch.object(self.api, 'game_status', return_value={})):
+            with self.assertRaisesRegex(ValueError, '第二条线'):
+                self.api.save_prefs({'celeste_dir': str(second)})
+            self.assertFalse(self.api.PREFS.exists())
+            self.assertEqual([row['game_dir'] for row in self.api.lines_payload()], [str(first), str(second)])
+
+    def test_first_line_without_a_save_hint_rejects_the_only_second_copy(self):
+        with (patch('orchestrator.gamepaths._celeste_sources', return_value=[(self.root / 'copy', 'running')]),
+              patch('orchestrator.lines.second_line_dir', return_value=self.root / 'copy'),
+              patch.object(self.api, '_launch') as launch, patch('orchestrator.game_instance.launch') as game):
+            for entry in (self.api.preview, self.api.start):
+                with self.assertRaisesRegex(ValueError, '第一条线'):
+                    entry({})
+            with self.assertRaisesRegex(ValueError, '第一条线'):
+                self.api.instance_launch()
+            for extra in (['--bridge-port', '47784'], ['--celeste-dir=copy']):
+                with self.assertRaisesRegex(ValueError, '追加参数'):
+                    self.api.start({}, extra=extra)
+            launch.assert_not_called()
+            game.assert_not_called()
+
+    def test_start_refuses_saves_from_a_replaced_instance(self):
+        with (patch('orchestrator.launch_options.build', return_value=['--agent', 'x']),
+              patch('orchestrator.lines.launch_argv', return_value=['--celeste-dir', 'new', '--no-record']),
+              patch.object(self.api, '_profile', return_value='default'),
+              patch.object(self.api, '_launch') as launch):
+            with self.assertRaisesRegex(ValueError, '游戏目录已变化'):
+                self.api.start({}, bridge_port=47784, save_game_dir='old')
+            launch.assert_not_called()
 
     def test_recording_start_is_refused_while_the_other_line_runs(self):
         busy = {47774: False, 47784: True}
@@ -330,14 +508,14 @@ class ConsoleLineTests(unittest.TestCase):
             self.assertNotEqual(port, 47784, '不该为没启用的第二条线翻找运行')
             return None
         with (patch('orchestrator.lines.second_line_dir', return_value=None),
-              patch('orchestrator.gamepaths.configured_dir', return_value=None),
+              patch('orchestrator.gamepaths._configured_sources', return_value=[]),
               patch.object(self.api, 'game_status', return_value={'running': False}),
               patch('orchestrator.lines.latest_run', side_effect=latest)):
             rows = self.api.lines_payload()
         self.assertEqual([r['number'] for r in rows], [1])
         copy = self.root / 'copy'
         with (patch('orchestrator.lines.second_line_dir', return_value=copy),
-              patch('orchestrator.gamepaths.configured_dir', return_value=None),
+              patch('orchestrator.gamepaths._configured_sources', return_value=[]),
               patch.object(self.api, 'game_status', return_value={'running': False})):
             rows = self.api.lines_payload()
         self.assertEqual([(r['number'], r['bridge_port'], r['game_dir'], r['running']) for r in rows],
@@ -347,9 +525,18 @@ class ConsoleLineTests(unittest.TestCase):
         for game, slot, name in (('own', 0, 'mine'), ('copy', 3, 'spare')):
             (self.root / game / 'Saves').mkdir(parents=True)
             (self.root / game / 'Saves' / f'{slot}.celeste').write_text(f'<SaveData><Name>{name}</Name></SaveData>', encoding='utf-8')
-        with (patch('orchestrator.saves.celeste_dir', return_value=self.root / 'own'),
+        with (patch('orchestrator.gamepaths._celeste_sources', return_value=[(self.root / 'copy', 'running'), (self.root / 'own', 'steam')]) as found,
               patch('orchestrator.lines.second_line_dir', return_value=self.root / 'copy')):
-            self.assertEqual(self.api.options()['saves'], [{'slot': 0, 'name': 'mine'}])
+            selected = self.api.options()
+            self.assertEqual(selected['saves'], [{'slot': 0, 'name': 'mine'}])
+            self.assertEqual(selected['save_game_dir'], str(self.root / 'own'))
+            self.assertEqual(selected['game']['path'], str(self.root / 'own'))
+            with patch('orchestrator.game_instance.launch') as launch:
+                self.api.instance_launch()
+                launch.assert_called_once_with(self.root / 'own', background=True)
+            found.return_value = [(self.root / 'new', 'running')]
+            with patch.object(self.api, '_profile', return_value='default'), self.assertRaisesRegex(ValueError, '游戏目录已变化'):
+                self.api.start({}, save_game_dir=selected['save_game_dir'])
             self.assertEqual(self.api.options(47784)['saves'], [{'slot': 3, 'name': 'spare'}])
         with patch('orchestrator.lines.second_line_dir', return_value=None):
             shown = self.api.options(47784)
@@ -485,6 +672,7 @@ const ui = {line: 47774, status: {orchestrator: {running: false}, lines: [
   {number: 1, label: "第一条线", bridge_port: 47774, mcp_port: 47780, running: false}]}};
 function running() { return !!(ui.status && ui.status.orchestrator && ui.status.orchestrator.running); }
 eval(source);
+function selectLine(port){ ui.line=port;renderLineBar(); }
 const out = {};
 renderLineBar(); out.single = {hidden: els.lineBar.hidden, query: lineQuery()};
 ui.status.lines.push({number: 2, label: "第二条线", bridge_port: 47784, mcp_port: 47781, running: true, agent: "opus"});
@@ -512,7 +700,7 @@ console.log(JSON.stringify(out));
         for needle in ('getJSON("/api/console/status" + lineQuery())', 'getJSON("/hud/state" + lineQuery())',
                        'getJSON("/api/control/map-catalog" + lineQuery())',
                        'const query = new URLSearchParams(lineQuery());', 'getJSON("/api/control" + (query.size ? "?" + query : ""))',
-                       'postJSON("/api/console/start", { options: formOptions(), line: ui.line })',
+                       'postJSON("/api/console/start", { options: formOptions(), line: ui.line, save_game_dir: ui.options.save_game_dir })',
                        'postJSON("/api/console/release", { line: ui.line, target: (ui.status || {}).release_target })'):
             self.assertIn(needle, page)
         import re

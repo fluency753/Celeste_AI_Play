@@ -111,7 +111,8 @@ def line_view(line_port: int = 47774) -> tuple[Path | None, dict, dict]:
     from orchestrator.lines import by_bridge, run_bridge_port
     custom = latest_run() if line_port == 47774 else None
     if custom is not None and by_bridge(port := run_bridge_port(custom)) is None:
-        state = _read_json(custom / "run_state.json")
+        # During startup the control line is known before run_state is published.
+        state = {**_read_json(custom / "run_state.json"), "bridge_port": port}
         controller = _run_controller(state, port)
         if controller["running"] or not orchestrator_status(line_port)["running"]:
             return custom, state, controller
@@ -127,7 +128,6 @@ def any_running() -> bool:
 
 def lines_payload() -> list[dict]:
     """控制台上方的控制线条：每条已启用的线（第二条只在指定了副本或正在运行时出现）的游戏与运行状态。"""
-    from orchestrator.gamepaths import configured_dir
     from orchestrator.lines import LINES, controller_mutex, second_line_dir
     rows = []
     second = second_line_dir()
@@ -139,7 +139,7 @@ def lines_payload() -> list[dict]:
         run, state, status_ = line_view(line.bridge_port)
         if line.number == 2 and second is None and not status_["running"]:
             continue
-        game = configured_dir() if line.number == 1 else second     # 第一条线只看明确配置的位置，不做自动查找
+        game = _first_game_info(configured_only=True)['path'] if line.number == 1 else second
         rows.append({**line.payload(), "running": status_["running"], "agent": state.get("agent"),
                      "run": str(run) if run else None, "game_dir": str(game) if game else None,
                      "game": game_status(_run_port(state, 'bridge_port', line.bridge_port))})
@@ -211,12 +211,12 @@ def _run_port(state, key, default):
     return port if type(port) is int and 1024 <= port <= 65535 else default
 
 
-def _release_target(run, state, line_port: int = 47774):
+def _release_target(run, state, line_port: int = 47774, *, controller_running=False):
     """这条控制线上“交还游戏控制”对着哪个游戏：运行自己的端口上的游戏；那里没有被接管的游戏时看这条线的默认端口。"""
     run_path = str(run) if run else None
     port = _run_port(state, 'bridge_port', line_port)
     game = game_status(port)
-    if port != line_port and not (game.get('running') and game.get('active')):
+    if port != line_port and not controller_running and not (game.get('running') and game.get('active')):
         default_game = game_status(line_port)
         if default_game.get('running') and default_game.get('active'):
             port, game = line_port, default_game
@@ -229,7 +229,7 @@ def status(bridge_port: int = 47774) -> dict:
     """控制台状态灯与当前运行：默认第一条控制线；lines 是所有已启用的线（只有一条时只有它）。"""
     line_of(bridge_port)
     run, state, orchestrator = line_view(bridge_port)
-    target, game = _release_target(run, state, bridge_port)
+    target, game = _release_target(run, state, bridge_port, controller_running=orchestrator['running'])
     if target['bridge_port'] != _run_port(state, 'bridge_port', bridge_port):
         orchestrator = orchestrator_status(target['bridge_port'])      # 交还的是这条线默认端口上的游戏
     summary = _read_json(run / "summary.json") if run else {}
@@ -262,18 +262,43 @@ def _second_line_game(bridge_port: int):
     return directory
 
 
+def _first_game_candidate(directory):
+    from orchestrator.lines import SECOND, line_of_game, second_line_dir
+    second = second_line_dir()
+    return (second is None or directory.resolve() != second.resolve()) and line_of_game(directory) != SECOND
+
+
+def _first_game_info(*, configured_only=False):
+    from orchestrator.gamepaths import celeste_dir_info
+    try:
+        return celeste_dir_info(accept=_first_game_candidate, configured_only=configured_only)
+    except (OSError, RuntimeError, ValueError) as error:
+        # A broken first installation must not prevent listing the other line.
+        return {'path': None, 'source': None, 'source_name': None, 'error': str(error)}
+
+
+def _first_save_game(info):
+    if info.get('error'):
+        raise ValueError(info['error'])
+    if not info.get('path'):
+        raise ValueError('找不到第一条线的游戏目录，请在“存档与章节”指定游戏位置')
+    return Path(info['path'])
+
+
 def options(bridge_port: int = 47774) -> dict:
     """新运行表单要用的选项。存档列表是这条控制线自己的游戏里的，其余与线无关。"""
     from orchestrator.execution import environment_form_options
-    from orchestrator.gamepaths import celeste_dir_info
     from orchestrator.launch_options import DEFAULTS, MAPS
     from orchestrator.play_scope import sim_available
     from orchestrator.runtimes import configured_runtimes
     from orchestrator.tuning import GROUPS, catalog
-    saves, saves_error = [], None
+    first_game = _first_game_info()
+    saves, saves_error, save_game_dir = [], None, None
     try:
         from orchestrator.saves import inventory
-        saves = inventory(_second_line_game(bridge_port))
+        game_dir = _second_line_game(bridge_port) or _first_save_game(first_game)
+        save_game_dir = str(game_dir)
+        saves = inventory(game_dir)
     except Exception as exc:  # noqa: BLE001（没有部署配置时也要能打开控制台）
         saves_error = str(exc)
     deploy = _read_json(REPO_ROOT / "configs" / "local.deploy.json")
@@ -290,12 +315,13 @@ def options(bridge_port: int = 47774) -> dict:
             # 有 B／C 面的章节（第 1～7 章与核心）：控制台按 A／B／C 分行选；B／C 面只整章游玩
             "sides": [{"id": i, "side": side} for side in ("B", "C") for i in SIDE_CHAPTERS],
             "checkpoints": checkpoints,
-            "saves": saves, "saves_error": saves_error, "sim_available": sim_available(REPO_ROOT),
+            "saves": saves, "saves_error": saves_error, "save_game_dir": save_game_dir,
+            "sim_available": sim_available(REPO_ROOT),
             "defaults": {**DEFAULTS, "hud_mod": None}, "execution_environments": environment_form_options(),
             "deploy": {k: deploy.get(k) for k in ("agent", "save", "chapters")},
             "maps": [{"id": k, "label": v, "enabled": True} for k, v in MAPS.items()]
                     + [{"id": "mod", "label": "MOD 地图", "enabled": False, "note": "未来版本中支持"}],
-            "tunables": catalog(), "tunable_groups": list(GROUPS), "prefs": load_prefs(), "game": celeste_dir_info(),
+            "tunables": catalog(), "tunable_groups": list(GROUPS), "prefs": load_prefs(), "game": first_game,
             "profiles": profiles_payload(), **machine_payload()}
 
 
@@ -363,6 +389,8 @@ def save_prefs(update: dict) -> dict:
         value = value.strip().strip('"')
         if value and not is_game_dir(value):
             raise ValueError(f"{value} 里没有 Celeste.exe：请填《蔚蓝》的安装目录（含 Celeste.exe 的那一层）")
+        if value and not _first_game_candidate(Path(value)):
+            raise ValueError('该副本属于第二条线，请为第一条线选择其他游戏目录')
         data["celeste_dir"] = str(Path(value)) if value else ""
     deny_update = allow_update = required_update = None
     if "kb_deny" in update:
@@ -928,7 +956,7 @@ def _button_template(name):
 
 # ---------------------------------------------------------------- 关于页
 
-CONSOLE_VERSION = "1.68.17"     # 控制台的版本（启动器 CelesteAIConsole.exe 的文件版本相同）
+CONSOLE_VERSION = "1.68.18"     # 控制台的版本（启动器 CelesteAIConsole.exe 的文件版本相同）
 GITHUB = "https://github.com/fluency753/Celeste_AI_Play"
 AUTHORS = [{"name": "Fluency", "url": "https://space.bilibili.com/490510003"},
            {"name": "Mechanic Pig", "url": "https://space.bilibili.com/384651096"}]
@@ -1272,10 +1300,9 @@ def about() -> dict:
     """版本、环境、项目地址、作者、更新记录与待办。"""
     import platform
     import re
-    from orchestrator.gamepaths import celeste_dir_info
     git = _run(["git", "log", "-1", "--format=%h|%cs|%s"])
     commit, date, subject = (git.split("|", 2) + ["", "", ""])[:3] if git else ("", "", "")
-    game = celeste_dir_info()
+    game = _first_game_info()
     installed = None
     if game.get("path"):
         try:
@@ -1463,14 +1490,34 @@ def _label_in_use(agent: str | None, explore: bool, bridge_port: int) -> bool:
     return bool(agent) and not orchestrator_status(bridge_port)["running"] and _mutex_exists(agent_mutex(agent, explore))
 
 
-def start(options: dict, profile: str | None = None, extra: list[str] | None = None, bridge_port: int = 47774) -> dict:
+def _launch_arguments(options, bridge_port, profile=None, save_game_dir=None):
+    from orchestrator.launch_options import build
+    from orchestrator.lines import SECOND, argv_port, launch_argv
+    line = line_of(bridge_port)
+    line_argv = launch_argv(line)
+    if line.number == 1:
+        game = _first_game_info()
+        # Keep offline command previews available when no installation is found.
+        if game.get('path') or game.get('error') or game.get('excluded') or save_game_dir is not None:
+            line_argv += ['--celeste-dir', str(_first_save_game(game))]
+    if save_game_dir is not None and line_argv[line_argv.index('--celeste-dir') + 1] != save_game_dir:
+        raise ValueError('游戏目录已变化，请刷新存档列表后再开始')
+    argv = build(options, profile=profile or _profile()) + line_argv
+    if line.number == 1 and argv_port(argv, '--bridge-port', bridge_port) == SECOND.bridge_port:
+        raise ValueError('该桥接端口属于第二条线，请切换控制线后选择对应存档')
+    return argv
+
+
+def start(options: dict, profile: str | None = None, extra: list[str] | None = None, bridge_port: int = 47774,
+          save_game_dir=None) -> dict:
     """profile：不给时用控制台选中的配置；extra：追加在后面的命令行参数。两者只给实机冒烟
     （tools/smoke_run.py）用：指定内置的“默认”配置、附上停止条件，不改控制台选中的配置。
     bridge_port：在哪条控制线上开（第二条线附上它的端口、AI 副本目录与 --no-record，见 orchestrator/lines.py）。"""
-    from orchestrator.launch_options import build, command_line
-    from orchestrator.lines import LINES, argv_port, launch_argv
-    line_argv = launch_argv(line_of(bridge_port))
-    argv = build(options, profile=profile or _profile()) + line_argv + list(extra or ())
+    from orchestrator.launch_options import command_line
+    from orchestrator.lines import LINES, argv_port
+    if any(arg.partition('=')[0] in ('--bridge-port', '--mcp-port', '--celeste-dir') for arg in extra or ()):
+        raise ValueError('追加参数不能更换控制线的端口或游戏目录')
+    argv = _launch_arguments(options, bridge_port, profile, save_game_dir) + list(extra or ())
     # 第一条线照旧按表单里的端口（高级设置里可以改）；第二条线的端口由 line_argv 附在后面、以它为准
     port = argv_port(argv, "--bridge-port", 47774)
     switches = [a for a in argv if a in ("--record", "--no-record")]
@@ -1485,9 +1532,10 @@ def start(options: dict, profile: str | None = None, extra: list[str] | None = N
     return {**_launch(argv, port), "command": command_line(argv)}
 
 
-def preview(options: dict) -> dict:
-    from orchestrator.launch_options import build, command_line, normalize
-    return {"command": command_line(build(options, profile=_profile())), "options": normalize(options)}
+def preview(options: dict, bridge_port: int = 47774, save_game_dir=None) -> dict:
+    from orchestrator.launch_options import command_line, normalize
+    argv = _launch_arguments(options, bridge_port, save_game_dir=save_game_dir)
+    return {"command": command_line(argv), "options": normalize(options)}
 
 
 def resume(run_dir: str, fresh_session: bool = False, new_recording: bool = False) -> dict:
@@ -1519,7 +1567,7 @@ def instance_create(data: dict | None = None) -> dict:
     if any_running():
         raise ValueError("主控还在运行，结束后再创建 AI 副本")
     name = (data or {}).get("name") or "main"
-    marker = game_instance.create(name)
+    marker = game_instance.create(name, source=_first_save_game(_first_game_info()))
     game_instance.select(marker["dir"])
     return {**marker, "prefs": load_prefs()}
 
@@ -1528,8 +1576,8 @@ def instance_launch(bridge_port: int = 47774) -> dict:
     """启动这条控制线的 AI 副本（第一条线是现在选中的游戏位置，第二条线是指定给它的副本；Steam 没开时先静默启动），
     窗口出现后在后台改好标题。"""
     from orchestrator import game_instance
-    directory = _second_line_game(bridge_port)
-    return game_instance.launch(background=True) if directory is None else game_instance.launch(directory, background=True)
+    directory = _second_line_game(bridge_port) or _first_save_game(_first_game_info())
+    return game_instance.launch(directory, background=True)
 
 
 def line_assign(data: dict) -> dict:
@@ -1547,7 +1595,9 @@ def line_assign(data: dict) -> dict:
 def release(bridge_port: int = 47774, *, expected_target=None) -> dict:
     """交还游戏控制（游戏恢复正常运行）：只在确认这条控制线没有主控在运行时连一次桥接。"""
     global _manual_release_target
-    directory, state, _ = line_view(bridge_port)
+    directory, state, controller = line_view(bridge_port)
+    if controller["running"]:
+        raise ValueError("主控还在运行，不能从控制台交还控制")
     run_path = str(directory) if directory else None
     target, _ = _release_target(directory, state, bridge_port)
     if expected_target is not None and expected_target != target:

@@ -31,6 +31,9 @@ class ConsoleLinesPageTests(unittest.TestCase):
             if url.netloc != 'console.test':
                 return await route.abort()
             line = int(parse_qs(url.query).get('line', [FIRST])[0])
+            if url.path == '/map_task_controls.js':
+                return await route.fulfill(content_type='text/javascript; charset=utf-8',
+                    body=(Path(__file__).resolve().parents[1] / 'overlay/map_task_controls.js').read_text(encoding='utf-8'))
             if url.path == '/console':
                 return await route.fulfill(content_type='text/html; charset=utf-8',
                     body=(Path(__file__).resolve().parents[1] / 'overlay/console.html').read_text(encoding='utf-8'))
@@ -120,6 +123,150 @@ class ConsoleLinesPageTests(unittest.TestCase):
             await page.evaluate('document.getElementById("refreshSaves").click()')
             await page.wait_for_function('!document.getElementById("refreshSaves").disabled')
             await self.expect(page.locator('#save')).to_have_value('slot:0')
+        self.run_page(check)
+
+    def test_banner_resumes_the_displayed_run_when_both_are_frozen(self):
+        async def check(page):
+            async def status(route):
+                line = int(parse_qs(urlparse(route.request.url).query).get('line', [FIRST])[0])
+                await route.fulfill(json={'game': {'running': True, 'active': True}, 'obs': {}, 'lines': ROWS,
+                    'orchestrator': {'running': False}, 'release_target': {'run': f'runs/{line}', 'bridge_port': line}})
+            async def runs(route):
+                await route.fulfill(json=[{'dir': f'runs/{port}', 'agent': name, 'stamp': f'20261224-0004{number}0',
+                    'bridge_port': port, 'line': number, 'resumable': True, 'finished': True}
+                    for number, port, name in ((2, SECOND, 'b'), (1, FIRST, 'a'))])
+            await page.route('**/api/console/runs', runs)
+            await page.route('**/api/console/status*', status)
+            await page.evaluate('async () => { await refreshRuns(); await refreshStatus(); }')
+            for number, port, name in ((1, FIRST, 'a'), (2, SECOND, 'b')):
+                await self.switch(page, number)
+                await self.expect(page.locator('#frozenText')).to_contain_text(f' {name} ')
+                async with page.expect_request('**/api/console/resume') as sent:
+                    await page.click('#resumeLatest')
+                self.assertEqual((await sent.value).post_data_json['run'], f'runs/{port}')
+        self.run_page(check)
+
+    def test_receipt_survives_poll_while_sending_and_switch_away(self):
+        async def check(page):
+            status = await page.evaluate("""async () => {
+                let accept;
+                const c = createMapTaskControls({submit: () => new Promise(resolve => accept = resolve),
+                    changed: () => {}, report: toast});
+                const map = {sid:"Collab/Map",mode:0};
+                const task = {goal:{map, kind:"clear"}, total:1, index:0, started:true,
+                    requests:[{name:"外图",id:"request",map,reason:"解锁"}]};
+                const snapshot = {connected:true,chapter_plan:{map_task:task}};
+                c.update("first", snapshot, true);
+                document.querySelector("#mapTaskRequests button").click();
+                c.update("first", snapshot, true);
+                c.update("second", {}, false);
+                accept({id:41});
+                await Promise.resolve();
+                c.update("first", snapshot, true);
+                const id = c.pendingId();
+                c.update("first", {connected:false,map_action_receipt:{id:41,status:"error",detail:"运行已停止"}}, false);
+                return [id, c.pendingId(), document.getElementById("toast").textContent];
+            }""")
+            self.assertEqual(status, [41, None, '运行已停止'])
+        self.run_page(check)
+
+    def test_remote_game_directory_change_invalidates_the_selected_save(self):
+        async def check(page):
+            await self.switch(page, 2)
+            await self.expect(page.locator('#save')).to_have_value('slot:3')
+            await page.evaluate('loadMapTaskCatalog()')
+            await page.route('**/api/console/options?line=47784',
+                             lambda r: r.fulfill(json={'saves': [{'name': 'other', 'slot': 4}], 'save_game_dir': 'new'}))
+            await page.route('**/api/console/status?line=47784', lambda r: r.fulfill(json={
+                'lines': [ROWS[0], {**ROWS[1], 'game_dir': 'new'}], 'game': {}, 'obs': {}, 'orchestrator': {}}))
+            await page.evaluate('refreshStatus()')
+            await self.expect(page.locator('#save')).to_have_value('slot:4')
+            await self.expect(page.locator('#mapTaskMap option')).to_have_count(0)
+            await self.expect(page.locator('#start')).to_be_enabled()
+            async with page.expect_request('**/api/console/start') as sent:
+                await page.click('#start')
+            self.assertEqual((await sent.value).post_data_json['save_game_dir'], 'new')
+        self.run_page(check)
+
+    def test_reassigning_active_copy_reloads_catalog_saves_and_preview(self):
+        async def check(page):
+            await self.switch(page, 2)
+            await self.expect(page.locator('#save')).to_have_value('slot:3')
+            await page.evaluate('loadMapTaskCatalog()')
+            await page.eval_on_selector('#secondLineDir', 'e => e.value = "new"')
+            await page.route('**/api/console/lines/assign', lambda r: r.fulfill(json={'dir': 'new', 'lines': ROWS}))
+            await page.route('**/api/console/options?line=47784',
+                             lambda r: r.fulfill(json={'saves': [{'name': 'other', 'slot': 4}]}))
+            async with page.expect_request('**/api/console/preview') as sent:
+                await page.evaluate('assignLine(2)')
+                await self.expect(page.locator('#save')).to_have_value('slot:4')
+            self.assertEqual((await sent.value).post_data_json['line'], SECOND)
+            await self.expect(page.locator('#mapTaskMap option')).to_have_count(0)
+        self.run_page(check)
+
+    def test_stop_needs_a_fresh_confirmation_on_the_new_line(self):
+        async def check(page):
+            await page.evaluate('confirmTwice("stopRun", "确认第一条线")')
+            await self.switch(page, 2)
+            self.assertFalse(await page.evaluate('confirmTwice("stopRun", "确认第二条线")'))
+        self.run_page(check)
+
+    def test_switch_back_cannot_accept_options_from_an_earlier_visit(self):
+        async def check(page):
+            blocked, release, ready = asyncio.Event(), asyncio.Event(), asyncio.Event()
+            async def old_saves(route):
+                blocked.set()
+                await release.wait()
+                await route.fulfill(json={'saves': [{'name': 'old', 'slot': 8}]})
+            async def stale_status(route):
+                await ready.wait()
+                await route.fallback()
+            await page.route('**/api/console/options?line=47784', old_saves, times=1)
+            await page.evaluate('() => { window.firstSwitch = selectLine(47784); }')
+            try:
+                await asyncio.wait_for(blocked.wait(), 10)
+                await page.route('**/api/console/status*', stale_status)
+                await page.evaluate('() => { selectLine(47774); window.secondSwitch = selectLine(47784); }')
+                release.set()
+                await page.evaluate('window.firstSwitch')
+                await self.expect(page.locator('#save option')).to_have_count(0)
+                await self.expect(page.locator('#start')).to_be_disabled()
+            finally:
+                release.set()
+                ready.set()
+            await page.evaluate('window.secondSwitch')
+            await self.expect(page.locator('#save')).to_have_value('slot:3')
+            await self.expect(page.locator('#start')).to_be_enabled()
+        self.run_page(check)
+
+    def test_switch_invalidates_previous_save_until_a_successful_refresh(self):
+        async def check(page):
+            blocked, release = asyncio.Event(), asyncio.Event()
+            async def hold(route):
+                blocked.set()
+                await release.wait()
+                await route.fulfill(status=503, json={'error': 'fixture'})
+            await page.route('**/api/console/options?line=47784', hold, times=1)
+            await self.expect(page.locator('#start')).to_be_enabled()
+            await self.switch(page, 2)
+            try:
+                await asyncio.wait_for(blocked.wait(), 10)
+                await self.expect(page.locator('#start')).to_be_disabled()
+                await self.expect(page.locator('#save option')).to_have_count(0)
+            finally:
+                release.set()
+            await self.expect(page.locator('#saveNote')).to_contain_text('失败')
+            await self.expect(page.locator('#command')).to_have_text('')
+            await self.expect(page.locator('#sumSave')).to_contain_text('失败')
+            await self.expect(page.locator('#start')).to_be_disabled()
+            await page.click('[data-page="saves"]')
+            await page.click('#refreshSaves')
+            await page.click('[data-page="run"]')
+            await self.expect(page.locator('#start')).to_be_enabled()
+            async with page.expect_request('**/api/console/start') as sent:
+                await page.click('#start')
+            data = (await sent.value).post_data_json
+            self.assertEqual((data['line'], data['options']['save']['slot']), (SECOND, 3))
         self.run_page(check)
 
     def test_runs_on_both_lines_are_listed_as_running(self):

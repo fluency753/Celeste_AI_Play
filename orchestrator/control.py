@@ -262,7 +262,7 @@ class RunControl:
                 db.execute("UPDATE actions SET status='error',detail=? WHERE kind='map_task_append' AND status='queued'",
                            ('原主控已停止，地图目标未追加',))
 
-    def snapshot(self, *, map_append_id=None):
+    def snapshot(self, *, map_append_id=None, map_action_id=None):
         with self._db() as db:
             state = self._state(db)
             actions = [dict(row) for row in db.execute("SELECT * FROM actions ORDER BY id DESC LIMIT 60")]
@@ -279,6 +279,10 @@ class RunControl:
             snapshot = {**state, "cutscene_mode":mode, "effort_manual":manual_effort, "connected": connected,
                         "fast_pending":bool(connected and state.get('fast_pending')),
                         "messages": messages[-60:], "actions": actions[:10]}
+            if map_action_id is not None:
+                row = db.execute("SELECT id,status,detail FROM actions WHERE id=? "
+                                 "AND kind IN ('map_task_entry', 'map_task_append')", (map_action_id,)).fetchone()
+                snapshot['map_action_receipt'] = dict(row) if row else None
             if map_append_id is not None:
                 row = db.execute("SELECT id,status,detail FROM actions WHERE id=? AND kind='map_task_append'",
                                  (map_append_id,)).fetchone()

@@ -158,6 +158,13 @@
   #sessionModel { flex:1; width:0; }
   #modelChoiceStatus { font-size:calc(11 * var(--px)); color:var(--warn); overflow-wrap:anywhere; }
   #sessionOperation { color:var(--label); overflow-wrap:anywhere; white-space:pre-wrap; }
+  #mapTaskBox { overflow-wrap:anywhere; }
+  #mapTaskBox .control-buttons { flex-wrap:wrap; }
+  #mapTaskBox .control-buttons span { flex:1 1 50%; }
+  #mapTaskBox .field:not([hidden]) { display:block; margin-bottom:calc(5 * var(--px)); }
+  #mapTaskBox select, #mapTaskBox input { box-sizing:border-box; width:100%; background:#1b2436; color:var(--text); border:1px solid #52678e; padding:calc(4 * var(--px)); font:inherit; }
+  #mapActionStatus { color:var(--label); }
+  #mapActionStatus:empty { display:none; }
   #goalPanel { max-height:38vh; overflow:auto; }
   #goalText { box-sizing:border-box; width:100%; height:calc(45 * var(--px)); resize:vertical; font:inherit; color:var(--text); background:#1b2436; border:1px solid #52678e; border-radius:5px; }
   #goalPanel select, #goalPanel input { min-width:0; font:inherit; color:var(--text); background:#1b2436; border:1px solid #52678e; border-radius:4px; padding:calc(3 * var(--px)); }
@@ -241,6 +248,7 @@
   <!-- novalidate：面板里的数字框（动作帧数、推演、目标等）各自在“应用”时校验，不能拦住聊天发送 -->
   <form id="agentControls" novalidate>
     <select id="sessionSelect" aria-label="独立 agent 会话" title="选择本项目的 agent 会话；试玩结束后可切换聊天" disabled><option>正在读取会话…</option></select>
+    <details id="mapTaskBox" hidden open></details>
     <details id="sessionPanel">
       <summary>会话管理</summary>
       <select id="sessionRuntime" aria-label="新会话执行器与提供方"><option value="codex:codex">Codex</option></select>
@@ -306,10 +314,11 @@
 <div class="resize-handle" data-resize="w"></div><div class="resize-handle" data-resize="e"></div>
 <div class="resize-handle" data-resize="nw"></div><div class="resize-handle" data-resize="ne"></div>
 <div class="resize-handle" data-resize="sw"></div><div class="resize-handle" data-resize="se"></div>
+<script src="map_task_controls.js"></script>
 <script>
 "use strict";
 const params = new URLSearchParams(location.search);
-const PAGE_VERSION = 89;   // 与 configs/hud.json 的 page_version 一致（calibration/mod_hud_test.py 检查）
+const PAGE_VERSION = 90;   // 与 configs/hud.json 的 page_version 一致（calibration/mod_hud_test.py 检查）
 const UNLIMITED_BUDGET_MINUTES = 999999;   // 现实时间上限不小于它时剩余预算显示“不限”（与 overlay/modhud.py 一致）
 const OBS_SURFACE = params.get('surface') === 'obs';
 window.addEventListener('pywebviewready', () => window.pywebview?.api?.player_ready?.());
@@ -1030,11 +1039,35 @@ async function loadModelChoices(refresh=false) {
   finally {if(requestId===modelRequest){modelsLoading=false;$('modelChoiceStatus').textContent=modelCatalogError || (modelCatalog.source==='provider_config'?'模型列表来自本机提供方配置。':'');await pollControl();}}
 }
 let controlPollRequested=0, controlPollApplied=0;
+let mapControls;
+function renderPrivateMapTask(c) {
+  if (!mapControls && c.private_hud_control && c.chapter_plan?.map_task) {
+    mapControls = createMapTaskControls({
+      readCatalog: async () => {
+        const response = await fetch(CONTROL_URL + '/map-catalog', {cache:'no-store'});
+        const data = await response.json();
+        if (!response.ok) throw Error(data.error || '读取地图目录失败');
+        return data;
+      },
+      submit: async (run, kind, text) => {
+        if (controlData.run !== run || !controlData.control.private_hud_control) throw Error('当前运行已变化');
+        const response = await playerControlRequest(run, kind, text);
+        const result = await response.json();
+        if (!response.ok) throw Error(result.error || '提交失败');
+        return result;
+      },
+      changed: pollControl,
+    });
+  }
+  mapControls?.update(controlData.run, c.private_hud_control ? c : {}, !!window.pywebview?.api?.player_control);
+}
+
 async function pollControl() {
   if (OBS_SURFACE) return;
   const request=++controlPollRequested;
   try {
-    const response = await fetch(CONTROL_URL, {cache:'no-store'});
+    const id = mapControls?.pendingId();
+    const response = await fetch(id ? CONTROL_URL + '?map_action_id=' + id : CONTROL_URL, {cache:'no-store'});
     if (!response.ok) throw Error('主控暂未连接');
     const snapshot=await response.json();
     if(request<controlPollApplied) return;
@@ -1049,6 +1082,7 @@ async function pollControl() {
       if(runtimeOptions.some(item=>item.id===previous))runtimeSelect.value=previous;
     }
     const c = controlData.control;
+    renderPrivateMapTask(c);
     renderGoal(c);
     renderSimulation(c);
     renderActLimit(c);

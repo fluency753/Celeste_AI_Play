@@ -20,7 +20,10 @@ def serve(run_dir, requests, replies, ready=None, restored=None):
             run, kind, text = request
             if run != str(run_dir) or not control.snapshot()['connected']:
                 raise ValueError('主控尚未接管此试玩会话，指令未提交。')
-            result = {'id': control.enqueue(kind, text)}
+            if kind in {'map_task_entry', 'map_task_append'}:
+                result = {'id': control.enqueue(kind, text, connected_mode=False)}
+            else:
+                result = {'id': control.enqueue(kind, text)}
         except (ValueError, TypeError, OSError, sqlite3.Error) as error:
             result = {'error': str(error)}
         try:

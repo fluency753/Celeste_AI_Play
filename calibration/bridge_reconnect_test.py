@@ -60,6 +60,43 @@ class ReconnectTests(unittest.TestCase):
         self.assertEqual(self.client.reconnects, 1)
         self.assertEqual(self.bridge.received, ["observe"])
 
+    def test_admission_timeout_reconnects_only_on_next_submission(self):
+        self.client.call('observe')
+        previous = self.client.reconnects
+        self.client.close()
+        client, peer = socket.socketpair()
+        self.addCleanup(peer.close)
+        client.settimeout(.1)
+        self.client.sock = client
+        self.client.file = client.makefile('rwb')
+        with self.assertRaises(TimeoutError), redirect_stderr(StringIO()):
+            self.client.call('map_task_admission', maps=[])
+        self.assertEqual(self.client.reconnects, previous)
+        self.assertEqual(json.loads(peer.recv(4096))['cmd'], 'map_task_admission')
+        self.assertTrue(self.client.call('map_task_admission', maps=[{'sid': 'new', 'mode': 0}])['ok'])
+        self.assertEqual(self.client.reconnects, previous + 1)
+        self.assertEqual(self.bridge.received, ['observe', 'map_task_admission'])
+
+    def test_admission_retry_survives_a_failed_reconnect_during_send(self):
+        self.addCleanup(self.client.file.close)
+        self.client.file = Mock()
+        self.client.file.write.side_effect = ConnectionAbortedError('interrupted')
+        with patch('socket.create_connection', side_effect=ConnectionRefusedError('offline')), redirect_stderr(StringIO()):
+            with self.assertRaises(ConnectionRefusedError):
+                self.client.call('map_task_admission', maps=[])
+        self.assertTrue(self.client.call('map_task_admission', maps=[])['ok'])
+        self.assertEqual(self.bridge.received, ['map_task_admission'])
+
+    def test_truncated_admission_recovers_on_read_only_recheck(self):
+        self.addCleanup(self.client.file.close)
+        self.client.file = Mock()
+        self.client.file.readline.return_value = b'{"id":1,"ok"'
+        with self.assertRaisesRegex(ConnectionError, '回复损坏'), redirect_stderr(StringIO()):
+            self.client.call('map_task_admission', maps=[])
+        self.assertFalse(self.client.reconnects)
+        self.assertTrue(self.client.call('observe')['ok'])
+        self.assertEqual(self.bridge.received, ['observe'])
+
     def test_failed_send_is_resent_after_reconnecting(self):
         original = self.client.file
 

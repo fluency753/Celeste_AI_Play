@@ -3,11 +3,12 @@
 import asyncio
 import json
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
-from calibration.map_task_test import CATALOG, MAP_B, OTHER, goal
+from calibration.map_task_test import CATALOG, MAP_B, OTHER, SIDE, goal
 from orchestrator.agent import ClaudeRunner
 from orchestrator.codex_agent import CodexRunner
 from orchestrator.config import RunConfig
@@ -162,6 +163,7 @@ class MapRequestCases:
         self.decide(approve)
         await self.until(lambda: len(self.messages) > 1)
         self.assertIn(wording, self.messages[1])
+        self.assertIn('第 1 个目标', self.messages[1])
         self.assertIn(OTHER['sid'], self.messages[1])
         self.assertNotIn('{tool:', self.messages[1])
         self.assertGreater(self.runner.paused_seconds, .5)
@@ -204,6 +206,43 @@ class MapRequestCases:
         self.assertIn('用户已恢复试玩', self.messages[1])
         self.assertIn('用户批准了范围外地图的申请', self.messages[1])
 
+    async def test_interrupted_refusal_is_reported_as_history_on_resume(self):
+        await self.play([[ASK]])
+        await self.waits(1)
+        self.runner.control.enqueue('pause')
+        await self.until(lambda: self.runner.paused and not self.runner.pausing)
+        ident = self.decide(False)
+        await self.until(lambda: any(row['id'] == ident and row['status'] == 'submitted'
+                                     for row in self.runner.control.snapshot()['actions']))
+        self.runner.control.enqueue('interrupt')
+        self.assertIn('用户中断', await asyncio.wait_for(self.run_task, 15))
+        self.assertEqual(len(self.messages), 1)
+        self.session.map_task = None  # Exclusive host acquires the thread first.
+        self.runner = self.make_runner()
+        self.addCleanup(self.runner.close_events)
+        self.session.map_task = MapTask(self.cfg.map_task, CATALOG, self.root, 4)
+        await self.play([['observe']])
+        await self.until(lambda: len(self.messages) >= 3)  # Both turns started after turn/start acknowledgment.
+        history = self.messages[1]
+        self.assertIn('历史决定', history)
+        self.assertIn('用户拒绝了范围外地图的申请', history)
+        self.assertIn(OTHER['sid'], history)
+        self.assertNotIn('历史决定', self.messages[2])
+        self.assertFalse(self.runner.note_reminders.has_turn_message())
+
+    async def test_answer_while_paused_keeps_the_map_wait_on_resume(self):
+        await self.play([[ASK]])
+        await self.waits(1)
+        self.runner.control.enqueue('pause')
+        await self.until(lambda: self.runner.paused and not self.runner.pausing)
+        self.runner.control.enqueue('message', '说说目前进度')
+        await self.until(lambda: len(self.messages) == 2 and not self.runner.turn_active)
+        self.runner.control.enqueue('resume')
+        await self.waits(2)
+        self.decide(False)
+        await self.until(lambda: len(self.messages) >= 3)
+        self.assertIn('用户拒绝了', self.messages[2])
+
     async def test_interrupt_ends_the_wait_without_another_turn(self):
         await self.play([[ASK]])
         await self.waits(1)
@@ -213,6 +252,67 @@ class MapRequestCases:
         self.assertIn('用户中断', reason)
         self.assertEqual(len(self.messages), 1)
 
+    async def test_wait_preserves_clock_across_redundant_and_paired_resume(self):
+        await self.play([[ASK]])
+        await self.until(lambda: self.metrics.state.status == 'map_wait')
+        elapsed = self.metrics.elapsed()
+        for commands in [('resume',), ('pause', 'resume'), ('pause',)]:
+            for kind in commands:
+                ident = self.runner.control.enqueue(kind)
+            await self.until(lambda: any(r['id'] == ident and r['status'] == 'submitted'
+                                         for r in self.runner.control.snapshot()['actions']))
+            if commands == ('pause',):
+                self.assertEqual(self.metrics.state.status, 'paused')
+                ident = self.runner.control.enqueue('resume')
+                await self.until(lambda: not self.runner.paused)
+            self.assertEqual((self.metrics.state.status, len(self.messages)), ('map_wait', 1))
+            self.assertEqual(self.metrics.elapsed(), elapsed)
+        self.decide(False)
+        await self.until(lambda: len(self.messages) >= 2)
+        self.assertIn(OTHER['sid'], self.messages[1])
+        self.assertIsNone(self.runner.pause_at)
+
+    async def test_another_pending_request_does_not_hide_ready_decision(self):
+        async def decide_first():
+            [first] = self.session.map_task.pending_requests()
+            await self.call(ASK, {**SIDE, 'reason': '另一个入口'})
+            self.runner.control.enqueue('map_task_entry', json.dumps({'id': first['id'], 'approve': True}))
+            await self.until(lambda: self.runner.note_reminders.has_turn_message())
+
+        await self.play([[ASK, decide_first]])
+        await self.until(lambda: self.metrics.state.status == 'map_wait')
+        self.assertEqual(len(self.messages), 2)
+        self.assertIn(OTHER['sid'], self.messages[1])
+        self.decide(False)
+        await self.until(lambda: len(self.messages) >= 3)
+        self.assertIn(SIDE['sid'], self.messages[2])
+        self.assertNotIn(OTHER['sid'], self.messages[2])
+
+    async def test_turn_boundary_waits_for_last_bridge_decision(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def bridge(command, **options):
+            if command == 'map_task_admission':
+                entered.set()
+                if not release.wait(15):
+                    raise TimeoutError('未释放桥接测试边界')
+            return {}
+
+        async def decide_now():
+            self.decide(True)
+            await self.until(entered.is_set)
+
+        self.session.client.call.side_effect = bridge
+        try:
+            await self.play([[ASK, decide_now]])
+            await self.until(lambda: self.metrics.state.status == 'map_wait' or len(self.messages) > 1)
+            self.assertEqual(len(self.messages), 1)
+            self.assertTrue(self.runner._deciding_map_entry)
+        finally:
+            release.set()
+        await self.until(lambda: len(self.messages) > 1)
+        self.assertIn('用户批准了范围外地图的申请', self.messages[1])
+
     async def test_failed_bridge_update_still_releases_the_player(self):
         await self.play([[ASK]])
         await self.waits(1)
@@ -220,7 +320,19 @@ class MapRequestCases:
         ident = self.decide(True)
         await self.until(lambda: len(self.messages) > 1)
         row = next(r for r in self.runner.control.snapshot()['actions'] if r['id'] == ident)
-        self.assertEqual((row['status'], row['detail']), ('error', 'bridge is gone'))
+        self.assertEqual(row['status'], 'error')
+        self.assertIn('bridge is gone', row['detail'])
+        self.assertIn('尚未确认桥接同步', row['detail'])
+        self.assertIn('尚未确认桥接同步', self.messages[1])
+        [saved] = self.session.map_task.status()['sync_pending']
+        self.assertEqual(saved['state'], 'approved')
+        self.session.client.call.side_effect = None
+        self.session._flush_map_task_admission()
+        self.assertFalse(self.session.map_task.status()['sync_pending'])
+        self.assertEqual(len(self.runner.note_reminders.peek()), 1)
+        self.assertIn('用户批准了范围外地图的申请', self.runner.note_reminders.take())
+        self.session.resolve_map_entry(saved['id'], True)
+        self.assertFalse(self.runner.note_reminders.peek())
 
 
 class ClaudeMapRequestTests(MapRequestCases, unittest.IsolatedAsyncioTestCase):
@@ -234,6 +346,20 @@ class ClaudeMapRequestTests(MapRequestCases, unittest.IsolatedAsyncioTestCase):
         with patch.object(ClaudeRunner, '_command', return_value=['claude-fixture']), \
              patch('asyncio.create_subprocess_exec', AsyncMock(return_value=self.process)):
             return await self.runner.run()
+
+    async def test_host_map_reply_reaches_mcp_without_container_hook(self):
+        async def decided():
+            self.decide(False)
+            await self.until(lambda: self.runner.note_reminders.has_turn_message())
+            for _ in range(2):
+                result = await self.server.call_tool('narrate', {'thought': '查看入口'})
+                self.replies.append('\n'.join(block.text for block in result.content))
+
+        await self.play([[ASK, decided]])
+        await self.until(lambda: len(self.replies) == 3)
+        self.assertIn('用户拒绝了范围外地图的申请', self.replies[1])
+        self.assertNotIn('用户拒绝了范围外地图的申请', self.replies[2])
+        self.assertFalse(self.runner.note_reminders.has_turn_message())
 
     async def test_without_a_request_idle_turns_still_end_the_run(self):
         await self.play([['observe']])

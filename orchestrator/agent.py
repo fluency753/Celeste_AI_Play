@@ -254,6 +254,8 @@ class ClaudeRunner(SessionControls):
         self._interrupt_responses = {}
         self._init_controls(disabled=prepare_only, start_paused=start_paused)
         self.action_lock = getattr(session, 'tool_lock', self.action_lock)
+        if session is not None and not self.execution.capabilities.needs_container:
+            session.host_map_decisions = self.note_reminders.take_map_decisions
         from .output_usage import ClaudeUsage
         self.usage_tracker = ClaudeUsage(metrics, run_dir / 'output_usage.json', self.session_id,
                                         self._record_output_usage)
@@ -608,6 +610,7 @@ class ClaudeRunner(SessionControls):
                 self.metrics.pause()
                 self.metrics.update(status='chat_idle' if self.chat_only else 'paused')
             if self.control:
+                self._restore_map_decisions()
                 self.control_task = asyncio.create_task(self._controls())
                 self.heartbeat_task = asyncio.create_task(self._heartbeat())
             self._start_token_worker()

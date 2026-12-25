@@ -59,7 +59,9 @@ class GameStartRejected(RuntimeError):
 
 
 def parse_args() -> tuple[RunConfig, argparse.Namespace]:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    # The lease is acquired from the full flag names before parsing can contact the game.
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 allow_abbrev=False)
     ap.add_argument("--agent", required=True, help="智能体标签，用于日志目录与独立配置目录，如 opus5.5、dev-opus")
     ap.add_argument("--engine", choices=list(RUNTIMES), default=None,
                     help="独立执行器：claude（原有）、codex（原生 GPT，复用 Codex 登录）")
@@ -334,8 +336,8 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
     if previous:
         state = previous["state"]
         inherited = ("model", "effort", "max_minutes", "runtime", "provider", "celeste_dir")
-        if external_player or args.take_over_player:
-            inherited += ('bridge_port', 'mcp_port')
+        from .lines import controller_ports
+        args.bridge_port, args.mcp_port = controller_ports(sys.argv[1:], state=state)
         for key in inherited:
             flag = f"--{key.replace('_', '-')}"
             if not any(a == flag or a.startswith(flag + "=") for a in sys.argv):
@@ -891,9 +893,8 @@ def parse_args() -> tuple[RunConfig, argparse.Namespace]:
 
 def load_previous(path: str, *, inherit_wall_budget=True) -> dict:
     """读出要续跑的那次运行：run_state.json（设置与会话）和 metrics.json（统计）。"""
-    run_dir = Path(path)
-    if not run_dir.is_absolute():
-        run_dir = (Path.cwd() / run_dir) if (Path.cwd() / run_dir).exists() else REPO_ROOT / run_dir
+    from .lines import resume_directory
+    run_dir = resume_directory(path)
     try:
         state = load_json(run_dir / "run_state.json")
         metrics = json.loads((run_dir / "metrics.json").read_text(encoding="utf-8"))
@@ -1019,7 +1020,8 @@ def check_provider(info: dict) -> None:
             raise SystemExit(f"连不上 {info.get('name')} 的接口转换网关（{url}）：{exc}。先在本机启动这个网关（地址见平台配置的 gateway_check）")
 
 
-def make_run_dir(agent: str, *, publish=True, bridge_port=47774, hud_port: int | None = None) -> Path:
+def make_run_dir(agent: str, *, publish=True, bridge_port=47774, hud_port: int | None = None,
+                 publication=None) -> Path:
     started = datetime.now()
     for second in range(60):
         stamp = (started + timedelta(seconds=second)).strftime('%Y%m%d-%H%M%S')
@@ -1033,9 +1035,13 @@ def make_run_dir(agent: str, *, publish=True, bridge_port=47774, hud_port: int |
         raise RuntimeError('无法为本次试玩分配独立运行目录')
     if hud_port is not None:
         write_json(run_dir / 'hud_endpoint.json', {'port': hud_port})
+    from .lines import identify_run, publish_latest
     if publish:
-        from .lines import publish_latest
-        publish_latest(run_dir, bridge_port, root=REPO_ROOT)
+        previous = publish_latest(run_dir, bridge_port, root=REPO_ROOT)
+        if publication is not None:
+            publication.update(previous)
+    else:
+        identify_run(run_dir, bridge_port)
     return run_dir
 
 
@@ -1121,7 +1127,8 @@ def enter_save(cfg: RunConfig, recorder: Recorder | None = None, *, player=True)
             obs = navigate(menu_speed=1)
         elif recorder is not None:
             if not task:
-                to_file_select(client)
+                to_file_select(client, target_save=cfg.save if cfg.chapter is not None and not cfg.create_save else None,
+                               target_slot=cfg.save_slot)
             recorder.call = client.call
             recorder.start()
             if getattr(cfg,'recording_mode','continuous') == 'chapter':
@@ -2501,10 +2508,10 @@ def _main(cfg, args) -> int:
     from .runtimes import runtime
     token = None if args.no_agent or cfg.external_player else runtime(cfg.engine).token(cfg)
     hud_port = None if args.no_hud else args.hud_port
-    run_dir = (make_run_dir(cfg.agent, publish=False, hud_port=hud_port) if exclusive_host
-               else make_run_dir(cfg.agent, bridge_port=cfg.bridge_port, hud_port=hud_port))
-    if not exclusive_host:
-        start_map_task(cfg, run_dir)
+    publication = {}
+    deferred = not exclusive_host and bool(getattr(cfg, 'map_task', None))
+    run_dir = make_run_dir(cfg.agent, publish=not (exclusive_host or deferred), bridge_port=cfg.bridge_port,
+                           hud_port=hud_port, publication=publication)
     run_log.attach(run_dir)   # Timestamped copy of this process's output, including what came before.
     from .pause_callback import owner
     callback = owner(cfg, run_dir, args.previous['dir'] if args.previous else None)
@@ -2573,6 +2580,11 @@ def _main(cfg, args) -> int:
         return recorder
 
     try:
+        if deferred:
+            # Keep the previous frozen run reachable until validation and both files succeed.
+            from .lines import publish_latest
+            start_map_task(cfg, run_dir)
+            publication = publish_latest(run_dir, cfg.bridge_port, root=REPO_ROOT)
         if exclusive_host:
             summary = asyncio.run(run_async(cfg, args, run_dir, token, previous, open_game=open_game))
         else:
@@ -2629,9 +2641,12 @@ def _main(cfg, args) -> int:
         finally:
             if recorder is not None and getattr(cfg,'recording_mode','continuous') == 'chapter' and recorder._recovery_start is not None:
                 cfg._recording_retained = True
-            if getattr(cfg, '_recording_resume_manifest', None) and not getattr(cfg, '_recording_adopted', False):
+            if publication and getattr(cfg, '_recording_resume_manifest', None) and not getattr(cfg, '_recording_adopted', False):
                 from .lines import restore_latest
-                restore_latest(run_dir, previous['dir'], cfg.bridge_port, root=REPO_ROOT)
+                try:
+                    restore_latest(run_dir, previous['dir'], cfg.bridge_port, root=REPO_ROOT, publication=publication)
+                except OSError as error:
+                    print(f'[run] 恢复录像交接前的运行指针失败：{error}', flush=True)
             if mod_hud is not None:
                 mod_hud.close()
             obs_launched = obs_launched or getattr(cfg, '_speedrun_obs_launched', False)
@@ -2660,10 +2675,14 @@ def _main(cfg, args) -> int:
 def claim_controller_lease():
     """命令行启动时持有主控互斥锁（后台宿主已代为持有时跳过），供维护与重启工具核验归属。"""
     from .game_process import hold_cli_controller_lease
-    from .lines import argv_port
+    from .lines import controller_ports
     try:
-        return hold_cli_controller_lease(bridge_port=argv_port(sys.argv[1:], '--bridge-port', 47774))
-    except RuntimeError as exc:
+        bridge_port, mcp_port = controller_ports(sys.argv[1:])
+        lease = hold_cli_controller_lease(bridge_port=bridge_port)
+        if any(arg == '--resume' or arg.startswith('--resume=') for arg in sys.argv[1:]):
+            sys.argv.extend(['--bridge-port', str(bridge_port), '--mcp-port', str(mcp_port)])
+        return lease
+    except (RuntimeError, ValueError, OSError) as exc:
         raise SystemExit(str(exc)) from None
 
 

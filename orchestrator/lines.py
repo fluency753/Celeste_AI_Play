@@ -125,34 +125,87 @@ def argv_port(argv, flag: str, default: int) -> int:
     return found
 
 
+def resume_directory(path, *, root=None):
+    directory = Path(path)
+    if not directory.is_absolute():
+        base = root or Path.cwd()
+        directory = base / directory if (base / directory).exists() else REPO_ROOT / directory
+    return directory
+
+
+def controller_ports(argv, *, root=None, state=None):
+    """锁与实际连接按同一组参数决定端口。后台宿主的相对运行路径以子进程的工作目录为准。"""
+    if state is None:
+        resume = None
+        for i, arg in enumerate(argv):
+            if arg == '--resume' and i + 1 < len(argv):
+                resume = argv[i + 1]
+            elif arg.startswith('--resume='):
+                resume = arg.partition('=')[2]
+        if resume:
+            from .session_store import load_json
+            state = load_json(resume_directory(resume, root=root) / 'run_state.json')
+        else:
+            state = {}
+    return (argv_port(argv, '--bridge-port', state.get('bridge_port', DEFAULT_BRIDGE_PORT)),
+            argv_port(argv, '--mcp-port', state.get('mcp_port', 47780)))
+
+
 # ---------------------------------------------------------------- 每条线的最新运行
 
 def pointer(bridge_port: int, root: Path | None = None) -> Path:
     return (root or REPO_ROOT) / 'runs' / 'lines' / f'{int(bridge_port)}.txt'
 
 
-def publish_latest(run_dir, bridge_port: int = DEFAULT_BRIDGE_PORT, *, root: Path | None = None) -> None:
-    """记下这次运行是它那条线的最新运行。第二条线以外的运行同时写 runs/latest.txt（网页 HUD、OBS 浏览器源、
-    聊天会话与控制台默认视图都跟随它），所以第二条线开跑不会把第一条线上的这些东西带走。"""
-    text = str(run_dir)
-    runs = (root or REPO_ROOT) / 'runs'
-    runs.mkdir(parents=True, exist_ok=True)
-    if bridge_port != SECOND.bridge_port:
-        (runs / 'latest.txt').write_text(text, encoding='utf-8')
-    path = pointer(bridge_port, root)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding='utf-8')
-    _scan_cache.clear()
+def identify_run(run_dir, bridge_port):
+    """Mark pointer-managed runs before run_state exists, including failed startups."""
+    from .session_store import write_json
+    write_json(Path(run_dir) / 'control_line.json', {'bridge_port': bridge_port})
 
 
-def restore_latest(run_dir, previous_dir, bridge_port: int = DEFAULT_BRIDGE_PORT, *, root: Path | None = None) -> None:
-    """把仍指向 run_dir 的指针改回 previous_dir（续接录像失败、本次运行作废时用）。"""
-    for path in ((root or REPO_ROOT) / 'runs' / 'latest.txt', pointer(bridge_port, root)):
+def publish_latest(run_dir, bridge_port: int = DEFAULT_BRIDGE_PORT, *, root: Path | None = None) -> dict:
+    """发布本线指针和适用的共享指针。返回各自的旧值，供录制交接失败时撤销。"""
+    from .session_store import locked_write
+    root = root or REPO_ROOT
+    runs = root / 'runs'
+    if not (Path(run_dir) / 'control_line.json').exists():
+        identify_run(run_dir, bridge_port)
+    line = pointer(bridge_port, root)
+    paths = [line] if bridge_port == SECOND.bridge_port else [line, runs / 'latest.txt']
+    previous = {}
+    with locked_write(runs / 'lines' / 'publish.lock'):
         try:
-            if path.read_text(encoding='utf-8').strip() == str(run_dir):
-                path.write_text(str(previous_dir), encoding='utf-8')
+            for path in paths:
+                old = path.read_text(encoding='utf-8') if path.exists() else None
+                _write_text(path, str(run_dir))
+                previous[path] = old
         except OSError:
-            pass
+            _restore_pointers(run_dir, previous)
+            raise
+        finally:
+            _scan_cache.clear()
+    return previous
+
+
+def _restore_pointers(run_dir, previous):
+    for path, value in previous.items():
+        if path.exists() and path.read_text(encoding='utf-8').strip() == str(run_dir):
+            if value is None:
+                path.unlink()
+            else:
+                _write_text(path, value)
+
+
+def restore_latest(run_dir, previous_dir, bridge_port: int = DEFAULT_BRIDGE_PORT, *, root: Path | None = None,
+                   publication=None) -> None:
+    """只撤回本次发布仍持有的指针，不影响其他线的更新。"""
+    from .session_store import locked_write
+    runs = (root or REPO_ROOT) / 'runs'
+    if publication is None:
+        publication = {path: str(previous_dir) for path in (runs / 'latest.txt', pointer(bridge_port, root))}
+    with locked_write(runs / 'lines' / 'publish.lock'):
+        _restore_pointers(run_dir, publication)
+        _scan_cache.clear()
 
 
 def _read_dir(path: Path) -> Path | None:
@@ -166,7 +219,10 @@ def _read_dir(path: Path) -> Path | None:
 def run_bridge_port(run_dir) -> int:
     """一次运行用的桥接端口（run_state.json 没写时是默认端口）。"""
     try:
-        state = json.loads((Path(run_dir) / 'run_state.json').read_text(encoding='utf-8-sig'))
+        path = Path(run_dir) / 'run_state.json'
+        if not path.exists():
+            path = Path(run_dir) / 'control_line.json'
+        state = json.loads(path.read_text(encoding='utf-8-sig'))
     except (OSError, ValueError):
         return DEFAULT_BRIDGE_PORT
     port = state.get('bridge_port', DEFAULT_BRIDGE_PORT) if isinstance(state, dict) else DEFAULT_BRIDGE_PORT
@@ -188,18 +244,24 @@ def latest_run(bridge_port: int | None = None, *, root: Path | None = None) -> P
         return latest
     if latest is not None and run_bridge_port(latest) == bridge_port:
         return latest
-    own = _read_dir(pointer(bridge_port, root))
+    path = pointer(bridge_port, root)
+    own = _read_dir(path)
     if own is not None:
         return own
     key = (str(root), bridge_port)
     cached = _scan_cache.get(key)
     if cached and time.monotonic() - cached[0] < SCAN_CACHE_S:
         return cached[1]
-    found = sorted((p.parent for p in (root / 'runs').glob('*/*/run_state.json') if p.parent.name[:8].isdigit()),
-                   key=lambda d: d.name, reverse=True)
-    result = next((d for d in found[:SCAN_LIMIT] if run_bridge_port(d) == bridge_port), None)
+    result = _scan_legacy(root, bridge_port)
     _scan_cache[key] = (time.monotonic(), result)
     return result
+
+
+def _scan_legacy(root, bridge_port):
+    found = sorted((p.parent for p in (root / 'runs').glob('*/*/run_state.json')
+                    if p.parent.name[:8].isdigit()), key=lambda d: d.name, reverse=True)
+    return next((d for d in found[:SCAN_LIMIT] if not (d / 'control_line.json').exists()
+                 and run_bridge_port(d) == bridge_port), None)
 
 
 # ---------------------------------------------------------------- 游戏目录与常驻核心端口

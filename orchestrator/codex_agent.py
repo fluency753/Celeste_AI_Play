@@ -1296,6 +1296,7 @@ class CodexRunner(ModelRecovery, SessionControls):
             await self.claim_thread()
             self.persist_thread_state()
             if self.control:
+                self._restore_map_decisions()
                 if self.paused:
                     self.pause_at = time.monotonic()
                     self.metrics.pause()

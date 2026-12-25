@@ -98,7 +98,13 @@ def anchor_run(pinned: Path | None, line: int | None = None) -> Path | None:
         from orchestrator.lines import latest_run as line_latest
         return line_latest(line)
     from orchestrator.session_store import idle_anchor, latest_run
-    return latest_run(REPO_ROOT) or idle_anchor(REPO_ROOT)
+    directory = latest_run(REPO_ROOT)
+    if directory:
+        from orchestrator.lines import by_bridge, run_bridge_port
+        if by_bridge(run_bridge_port(directory)) is None:
+            from .console_api import line_view
+            directory, _, _ = line_view()
+    return directory or idle_anchor(REPO_ROOT)
 
 
 def current_run(pinned: Path | None, line: int | None = None) -> Path | None:
@@ -206,8 +212,12 @@ def make_handler(pinned: Path | None):
                     self.send_header("Access-Control-Allow-Origin", origin)
                     self.send_header("Vary", "Origin")
             self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.end_headers()
+                self.wfile.write(body)
+            except ConnectionError:
+                # The polling page was closed or navigated away during the response.
+                self.close_connection = True
 
         def _local_request(self) -> bool:
             """请求头的 Host 必须是本机名字。网页把自己的域名解析到 127.0.0.1 再来访问时，
@@ -225,6 +235,8 @@ def make_handler(pinned: Path | None):
             path = self.path.split("?", 1)[0]
             if path in ("/", "/hud", "/hud/"):
                 self._send(200, PAGE.read_bytes(), "text/html; charset=utf-8")
+            elif path in ("/map_task_controls.js", "/console/map_task_controls.js", "/hud/map_task_controls.js"):
+                self._send(200, PAGE.with_name("map_task_controls.js").read_bytes(), "text/javascript; charset=utf-8", cors=False)
             elif path in ("/console", "/console/"):
                 self._send(200, CONSOLE_PAGE.read_bytes(), "text/html; charset=utf-8")
             elif path.startswith("/api/console/"):
@@ -288,12 +300,14 @@ def make_handler(pinned: Path | None):
                     self._json(400, {"error": str(exc)})
                     return
                 from urllib.parse import parse_qs
-                append_id = parse_qs(urlparse(self.path).query).get('map_append_id', [None])[0]
+                query = parse_qs(urlparse(self.path).query)
+                append_id = query.get('map_append_id', [None])[0]
+                action_id = query.get('map_action_id', [None])[0]
                 directory = current_run(pinned, line)
                 anchor = anchor_run(pinned, line)
                 metrics = read_metrics(directory) or {}
                 payload = {"run": str(directory), "model": metrics.get("model"), "room": metrics.get("room"),
-                           "control": (RunControl(directory).snapshot(map_append_id=append_id)
+                           "control": (RunControl(directory).snapshot(map_append_id=append_id, map_action_id=action_id)
                                        if directory else {"connected": False})}
                 if directory:
                     state = payload['control']
@@ -411,9 +425,11 @@ def make_handler(pinned: Path | None):
                         return
                     with _wake_lock:
                         if self.path == "/api/console/start":
-                            result = console_api.start(data.get("options"), bridge_port=line_port(data.get("line")))
+                            result = console_api.start(data.get("options"), bridge_port=line_port(data.get("line")),
+                                                       save_game_dir=data.get("save_game_dir"))
                         elif self.path == "/api/console/preview":
-                            result = console_api.preview(data.get("options"))
+                            result = console_api.preview(data.get("options"), bridge_port=line_port(data.get("line")),
+                                                         save_game_dir=data.get("save_game_dir"))
                         elif self.path == "/api/console/campaign-catalog":
                             result = console_api.campaign_catalog(data.get("bridge_port", 47774), data.get("mcp_port", 47780))
                         elif self.path == "/api/console/resume":

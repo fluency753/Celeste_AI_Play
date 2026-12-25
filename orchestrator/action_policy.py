@@ -57,6 +57,15 @@ def block_note(block, *, detour=False):
     if action == 'enter_pico8':
         return ('主控拦下了小游戏入口：这是内置的 PICO-8 小游戏，暂不支持。未进入小游戏，'
                 '本次输入在触发入口的这一帧停止，后续按键没有执行；请继续本体关卡。')
+    if rule in {'map_task.lobby_return', 'map_task.scope'}:
+        target = block.get('actual') or {}
+        where = '返回大厅' if rule == 'map_task.lobby_return' else '进入地图'
+        if isinstance(target, dict) and target.get('sid') and type(target.get('mode')) is int:
+            detail = (f"目的地 {target['sid']}（mode {target['mode']}）不在当前放行范围。"
+                      "如需进入，可用 request_map_entry 提交该 SID、mode 和理由。")
+        else:
+            detail = '目的地未能核验或不在放行范围。请先核实实际 SID 和 mode，再按需用 request_map_entry 申请。'
+        return f'主控拦下了{where}，未进入目的地，剩余输入未执行。' + detail
     if action == 'enter_map' and detour and rule in {'target.maps', 'target.new_save'}:
         actual = block.get('actual') or {}
         what = ('新建存档' if rule == 'target.new_save' else
