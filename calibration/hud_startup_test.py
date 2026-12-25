@@ -271,6 +271,28 @@ class HudStartupTests(unittest.TestCase):
                 default_console_port()
         ensure.assert_called_once_with(blocked, expected_run=self.run.resolve())
 
+    def test_dynamic_hud_port_excludes_browser_blocked_ports_before_listening(self):
+        from overlay.server import HudServer
+        rejected = []
+        actual = socket.socket.getsockname
+
+        def assigned(sock):
+            host, port = actual(sock)
+            if len(rejected) < 2:
+                rejected.append(sock)
+                return host, (6566, 6667)[len(rejected) - 1]
+            return host, port
+
+        with patch.object(socket.socket, 'getsockname', assigned):
+            server = HudServer(('127.0.0.1', 0), BaseHTTPRequestHandler)
+        with server:
+            self.assertNotIn(server.server_port, (6566, 6667))
+            self.assertEqual(server.socket.getsockname(), server.server_address)
+            self.assertEqual(server.server_port, server.server_address[1])
+            self.assertEqual([s.fileno() for s in rejected], [-1, -1])
+            with socket.create_connection(server.server_address, timeout=3):
+                pass
+
     def test_hud_child_reports_address_in_use_as_a_distinct_exit(self):
         from overlay.server import main as serve, HudServer
         with HudServer(('127.0.0.1', 0), BaseHTTPRequestHandler) as occupied:

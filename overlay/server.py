@@ -23,6 +23,7 @@ import socket
 import sys
 import threading
 import time
+from contextlib import ExitStack
 from functools import lru_cache
 from urllib.parse import urlparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -594,11 +595,32 @@ def make_handler(pinned: Path | None):
     return Handler
 
 
+# Fetch §2.9 (https://fetch.spec.whatwg.org/#port-blocking), 非特权端口。
+# Windows 的动态端口范围可从 1024 开始，系统分配成功不代表 WebView2 能访问。
+_BLOCKED_HUD_PORTS = {1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000,
+                      6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080}
+
+
 class HudServer(ThreadingHTTPServer):
     """Windows 上 SO_REUSEADDR 允许第二个进程绑定同一个端口（两个 HUD 服务同时监听，请求随机落到旧版本上），
     所以在 Windows 上不设它：端口被占用时绑定失败，调用方据此沿用已有的服务。"""
     allow_reuse_address = sys.platform != "win32"
     daemon_threads = True
+
+    def server_bind(self):
+        requested = self.server_address
+        if requested[1] != 0:
+            return super().server_bind()
+        # 只为动态端口筛选。保留不合适的绑定，避免系统再分配同一端口。
+        # 最终选中的套接字直接用于监听，中间没有释放再抢占的窗口。
+        with ExitStack() as rejected:
+            while True:
+                super().server_bind()
+                if self.server_port >= 1024 and self.server_port not in _BLOCKED_HUD_PORTS:
+                    return
+                rejected.enter_context(self.socket)
+                self.socket = socket.socket(self.address_family, self.socket_type)
+                self.server_address = requested
 
 
 def start_in_thread(port: int = DEFAULT_PORT, pinned: Path | None = None) -> ThreadingHTTPServer | None:
@@ -639,7 +661,7 @@ def main() -> int:
     except OSError as exc:
         print(f"HUD 无法监听 127.0.0.1:{args.port}：{exc}", file=sys.stderr, flush=True)
         return HUD_PORT_IN_USE_EXIT if _port_in_use(exc, args.port) else 1
-    print(f"HUD：http://127.0.0.1:{args.port}/hud（Ctrl+C 结束）", flush=True)
+    print(f"HUD：http://127.0.0.1:{server.server_port}/hud（Ctrl+C 结束）", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
